@@ -12,6 +12,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
@@ -22,20 +23,32 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          
 
       - name: Install root dependencies, build UI & bundle desktop server
+        shell: bash
         run: |
-          npm install
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
           npm run build:desktop-server
 
       - name: Install desktop dependencies
         working-directory: desktop
-        run: npm install
+        shell: bash
+        run: npm install --no-audit --no-fund
 
       - name: Package installer & publish release
         working-directory: desktop
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --publish always
+
+      - name: Upload installer artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maverick-installer-${{ matrix.os }}
+          path: |
+            desktop/release/*.exe
+            desktop/release/*.dmg
+            desktop/release/*.AppImage
+          if-no-files-found: ignore
