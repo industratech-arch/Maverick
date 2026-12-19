@@ -1,0 +1,78 @@
+{
+  "name": "maverick-desktop",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Fullscreen desktop shell, auto-updater, and local app-control host for Maverick.",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:server": "node build-server.mjs",
+    "dist": "node build-server.mjs && electron-builder",
+    "dist:win": "node build-server.mjs && electron-builder --win",
+    "dist:mac": "node build-server.mjs && electron-builder --mac",
+    "dist:linux": "node build-server.mjs && electron-builder --linux"
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.maverick.voice.desktop",
+    "productName": "Maverick",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "apps.config.json",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "..",
+        "to": "app",
+        "filter": [
+          "dist/**/*",
+          "public/**/*",
+          "desktop/apps.config.json",
+          "desktop/bundled-server/**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "../public/pwa-512x512.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "mac": {
+      "target": ["dmg", "zip"],
+      "category": "public.app-category.productivity",
+      "icon": "../public/pwa-512x512.png"
+    },
+    "linux": {
+      "target": ["AppImage"],
+      "category": "Utility",
+      "icon": "../public/pwa-512x512.png"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "releaseType": "release"
+      }
+    ]
+  }
+}

@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-canvas: #060a12;
+  --color-surface: #0c121e;
+  --color-surface-elevated: #111a2b;
+  --color-hairline: #1b283f;
+  --color-ink: #eaf2fb;
+  --color-ink-muted: #8ea3be;
+  --color-ink-subtle: #5d728f;
+  --color-accent: #3b9eff;
+  --color-accent-bright: #7ec8ff;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #060a12;
+    color: #eaf2fb;
+    font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: "Manrope", system-ui, -apple-system, sans-serif;
+  }
+}
+
+.quiet-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.quiet-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.quiet-scroll::-webkit-scrollbar-thumb {
+  background: #1b2a42;
+  border-radius: 9999px;
+}
+
+.quiet-scroll::-webkit-scrollbar-thumb:hover {
+  background: #284066;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

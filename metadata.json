@@ -1,0 +1,6 @@
+{
+  "name": "Maverick",
+  "description": "A voice-first personal AI assistant with real-time web grounding, task and note management, timers, and daily briefings.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

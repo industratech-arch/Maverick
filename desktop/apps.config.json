@@ -1,0 +1,108 @@
+{
+  "apps": [
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "category": "Media",
+      "darwin": "Spotify",
+      "win32": "spotify",
+      "linux": "spotify"
+    },
+    {
+      "id": "vscode",
+      "name": "VS Code",
+      "category": "Work",
+      "darwin": "Visual Studio Code",
+      "win32": "code",
+      "linux": "code"
+    },
+    {
+      "id": "chrome",
+      "name": "Google Chrome",
+      "category": "Browser",
+      "darwin": "Google Chrome",
+      "win32": "chrome",
+      "linux": "google-chrome"
+    },
+    {
+      "id": "safari",
+      "name": "Safari",
+      "category": "Browser",
+      "darwin": "Safari",
+      "win32": "",
+      "linux": ""
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "category": "Communication",
+      "darwin": "Slack",
+      "win32": "slack",
+      "linux": "slack"
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "category": "Communication",
+      "darwin": "Discord",
+      "win32": "discord",
+      "linux": "discord"
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "category": "Work",
+      "darwin": "Notion",
+      "win32": "notion",
+      "linux": "notion"
+    },
+    {
+      "id": "zoom",
+      "name": "Zoom",
+      "category": "Communication",
+      "darwin": "zoom.us",
+      "win32": "zoom",
+      "linux": "zoom"
+    },
+    {
+      "id": "terminal",
+      "name": "Terminal",
+      "category": "System",
+      "darwin": "Terminal",
+      "win32": "wt",
+      "linux": "x-terminal-emulator"
+    },
+    {
+      "id": "files",
+      "name": "Files",
+      "category": "System",
+      "darwin": "Finder",
+      "win32": "explorer",
+      "linux": "xdg-open"
+    },
+    {
+      "id": "notes",
+      "name": "Notes",
+      "category": "Work",
+      "darwin": "Notes",
+      "win32": "notepad",
+      "linux": "gedit"
+    },
+    {
+      "id": "calculator",
+      "name": "Calculator",
+      "category": "System",
+      "darwin": "Calculator",
+      "win32": "calc",
+      "linux": "gnome-calculator"
+    },
+    {
+      "id": "calendar",
+      "name": "Calendar",
+      "category": "Work",
+      "darwin": "Calendar",
+      "win32": "outlookcal:",
+      "linux": "gnome-calendar"
+    }
+  ]
+}
