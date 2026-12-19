@@ -38,9 +38,12 @@ jobs:
 
       - name: Package installer & publish release
         working-directory: desktop
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --publish always
+        run: |
+          node -e 'const fs=require("fs");const [owner,repo]=process.env.GITHUB_REPOSITORY.split("/");const p=JSON.parse(fs.readFileSync("package.json","utf8"));p.repository="github:"+owner+"/"+repo;p.build.publish=[{provider:"github",owner,repo,releaseType:"release"}];fs.writeFileSync("package.json",JSON.stringify(p,null,2));'
+          npx electron-builder --publish always
 
       - name: Upload installer artifact
         if: success()
