@@ -13,6 +13,7 @@ import type {
   SystemMetrics,
   WeatherData,
 } from "./types";
+import type { DesktopDisplaysState } from "./global";
 
 type HudMode =
   | "standby"
@@ -157,6 +158,9 @@ export default function App() {
   const [freecadArtifacts, setFreecadArtifacts] = useState<FreecadArtifact[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [audioMeters, setAudioMeters] = useState({ mic: 0, out: 0 });
+  const [displayState, setDisplayState] = useState<DesktopDisplaysState | null>(
+    null
+  );
 
   const usageTracker = useUsageTracker();
 
@@ -245,9 +249,23 @@ export default function App() {
       }
     });
 
+    if (bridge?.getDisplays) {
+      void bridge
+        .getDisplays()
+        .then((ds) => {
+          if (active && ds) setDisplayState(ds);
+        })
+        .catch(() => {});
+    }
+
+    const unsubscribeDisplay = bridge?.onDisplayChange?.((payload) => {
+      if (active) setDisplayState(payload);
+    });
+
     return () => {
       active = false;
       unsubscribe?.();
+      unsubscribeDisplay?.();
     };
   }, [bridge, showNotice]);
 
@@ -309,6 +327,31 @@ export default function App() {
     showNotice("AUTO-UPDATES RUN IN MAVERICK DESKTOP");
   }, [bridge, isElectron, showNotice]);
 
+  const handleMoveScreenCommand = useCallback(
+    (screenNumber: number) => {
+      if (isElectron && bridge?.moveToDisplay) {
+        void bridge
+          .moveToDisplay(screenNumber)
+          .then((res) => {
+            if (res) {
+              setDisplayState({
+                displays: res.displays,
+                activeDisplayIndex: res.activeDisplayIndex,
+                workDisplayIndex: res.workDisplayIndex,
+              });
+              if (res.message) showNotice(res.message.toUpperCase());
+            }
+          })
+          .catch(() => {
+            showNotice("COULD NOT SWITCH DISPLAY");
+          });
+        return;
+      }
+      showNotice("MULTI-SCREEN SWITCHING RUNS IN MAVERICK DESKTOP");
+    },
+    [bridge, isElectron, showNotice]
+  );
+
   const handleVoiceChange = useCallback(
     (nextVoice: string) => {
       setSelectedVoice(nextVoice);
@@ -327,6 +370,7 @@ export default function App() {
     onTranscriptPanelCommand: handleTranscriptPanelCommand,
     onHudModeCommand: handleHudModeCommand,
     onCheckUpdatesCommand: handleCheckUpdatesCommand,
+    onMoveScreenCommand: handleMoveScreenCommand,
     onUsage: usageTracker.recordUsage,
     onWeatherUpdate: handleWeatherUpdate,
     onSearchUpdate: handleSearchUpdate,
@@ -491,7 +535,9 @@ export default function App() {
   );
 
   const locationLabel = weather
-    ? `${weather.location}${weather.country ? `, ${weather.country}` : ""}`
+    ? `${weather.location.split(",")[0].trim()}${
+        weather.country ? `, ${weather.country}` : ""
+      }`
     : `${DEFAULT_CITY}, SOUTH AFRICA`;
 
   return (
@@ -596,6 +642,33 @@ export default function App() {
               {usageTracker.sessionTotals.totalTokens.toLocaleString()}
             </dd>
           </div>
+          {displayState && displayState.displays.length > 1 && (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#4EC6EA]/15">
+              <dt className={dimText}>SCREEN</dt>
+              <dd className="flex items-center gap-1.5">
+                {displayState.displays.map((d) => {
+                  const active = d.index === displayState.activeDisplayIndex;
+                  return (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => handleMoveScreenCommand(d.index)}
+                      title={`Run Maverick on Screen ${d.index} (${d.width}×${d.height})`}
+                      className={`px-1.5 py-0.5 text-[10px] leading-none border cursor-pointer transition-colors ${
+                        active
+                          ? isSpeaking
+                            ? "border-[#C97A76] text-[#F0C2BE] bg-[#2D1719]"
+                            : "border-[#70D9F5] text-[#EAF5FC] bg-[#0D2434]"
+                          : "border-[#214056] text-[#5F8BA3] hover:text-[#D8EEFA]"
+                      }`}
+                    >
+                      {d.index}
+                    </button>
+                  );
+                })}
+              </dd>
+            </div>
+          )}
         </dl>
       </aside>
 

@@ -81,6 +81,7 @@ interface UseLiveVoiceOptions {
   onTranscriptPanelCommand: (open: boolean) => void;
   onHudModeCommand?: (mode: string) => void;
   onCheckUpdatesCommand?: () => void;
+  onMoveScreenCommand?: (screenNumber: number) => void;
   onUsage?: (usage: TurnUsage) => void;
   onWeatherUpdate?: (weather: WeatherData) => void;
   onSearchUpdate?: (search: SearchEntry) => void;
@@ -96,6 +97,7 @@ export function useLiveVoice({
   onTranscriptPanelCommand,
   onHudModeCommand,
   onCheckUpdatesCommand,
+  onMoveScreenCommand,
   onUsage,
   onWeatherUpdate,
   onSearchUpdate,
@@ -137,6 +139,7 @@ export function useLiveVoice({
   const onEngineeringArtifactRef = useRef(onEngineeringArtifact);
   const onHudModeCommandRef = useRef(onHudModeCommand);
   const onCheckUpdatesCommandRef = useRef(onCheckUpdatesCommand);
+  const onMoveScreenCommandRef = useRef(onMoveScreenCommand);
 
   useEffect(() => {
     onUsageRef.current = onUsage;
@@ -156,6 +159,9 @@ export function useLiveVoice({
   useEffect(() => {
     onCheckUpdatesCommandRef.current = onCheckUpdatesCommand;
   }, [onCheckUpdatesCommand]);
+  useEffect(() => {
+    onMoveScreenCommandRef.current = onMoveScreenCommand;
+  }, [onMoveScreenCommand]);
 
   useEffect(() => {
     voiceRef.current = voiceName;
@@ -571,6 +577,11 @@ export function useLiveVoice({
             onHudModeCommandRef.current?.(msg.args.mode);
           } else if (msg.name === "check_updates") {
             onCheckUpdatesCommandRef.current?.();
+          } else if (msg.name === "move_to_screen") {
+            const num = Number(msg.args?.screenNumber);
+            if (Number.isFinite(num) && num >= 1) {
+              onMoveScreenCommandRef.current?.(Math.trunc(num));
+            }
           } else if (msg.name === "change_voice" && typeof msg.args?.voiceName === "string") {
             const next = msg.args.voiceName;
             onVoiceChange(next);

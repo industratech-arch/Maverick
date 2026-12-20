@@ -4,6 +4,7 @@ const {
   dialog,
   globalShortcut,
   ipcMain,
+  screen,
   session,
   shell,
   Tray,
@@ -32,6 +33,183 @@ const APP_URL = `http://127.0.0.1:${PORT}`;
 let mainWindow = null;
 let serverProcess = null;
 let tray = null;
+
+function getSettingsPath() {
+  return path.join(app.getPath("userData"), "settings.json");
+}
+
+function getDisplayTargetPath() {
+  return path.join(app.getPath("userData"), "display-target.json");
+}
+
+function loadSettings() {
+  try {
+    const raw = fs.readFileSync(getSettingsPath(), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSettings(patch) {
+  try {
+    const next = { ...loadSettings(), ...patch };
+    fs.mkdirSync(path.dirname(getSettingsPath()), { recursive: true });
+    fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), "utf8");
+  } catch {
+    // Ignore non-fatal settings write errors.
+  }
+}
+
+function getOrderedDisplays() {
+  const primaryId = screen.getPrimaryDisplay().id;
+  const all = screen.getAllDisplays().slice();
+  // Sort left-to-right (top-to-bottom on tie) so Screen 1 / Screen 2 match physical desk order.
+  all.sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y);
+  return all.map((d, i) => ({
+    index: i + 1,
+    id: d.id,
+    width: d.bounds.width,
+    height: d.bounds.height,
+    isPrimary: d.id === primaryId,
+    bounds: d.bounds,
+    workArea: d.workArea,
+  }));
+}
+
+function resolveActiveDisplay(ordered) {
+  if (!ordered.length) return null;
+  const settings = loadSettings();
+  if (typeof settings.displayId === "number") {
+    const byId = ordered.find((d) => d.id === settings.displayId);
+    if (byId) return byId;
+  }
+  if (
+    typeof settings.displayIndex === "number" &&
+    settings.displayIndex >= 1 &&
+    settings.displayIndex <= ordered.length
+  ) {
+    return ordered[settings.displayIndex - 1];
+  }
+  return ordered.find((d) => d.isPrimary) || ordered[0];
+}
+
+function getDisplaysState() {
+  const ordered = getOrderedDisplays();
+  const active = resolveActiveDisplay(ordered);
+  const work =
+    ordered.find((d) => active && d.id !== active.id) || active || null;
+  return {
+    displays: ordered.map(({ index, id, width, height, isPrimary }) => ({
+      index,
+      id,
+      width,
+      height,
+      isPrimary,
+    })),
+    activeDisplayIndex: active ? active.index : 1,
+    workDisplayIndex: work ? work.index : 1,
+    activeDisplay: active,
+    workDisplay: work,
+  };
+}
+
+function writeDisplayTargetFile(state) {
+  try {
+    const targetPath = getDisplayTargetPath();
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(
+      targetPath,
+      JSON.stringify(
+        {
+          maverickPid: process.pid,
+          activeDisplayIndex: state.activeDisplayIndex,
+          workDisplayIndex: state.workDisplayIndex,
+          hasSeparateWorkDisplay: Boolean(
+            state.activeDisplay &&
+              state.workDisplay &&
+              state.activeDisplay.id !== state.workDisplay.id
+          ),
+          activeBounds: state.activeDisplay ? state.activeDisplay.bounds : null,
+          workBounds: state.workDisplay ? state.workDisplay.workArea : null,
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+  } catch {
+    // Ignore non-fatal write errors.
+  }
+}
+
+function broadcastDisplayState() {
+  const state = getDisplaysState();
+  writeDisplayTargetFile(state);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("maverick:display-change", {
+      displays: state.displays,
+      activeDisplayIndex: state.activeDisplayIndex,
+      workDisplayIndex: state.workDisplayIndex,
+    });
+  }
+  refreshTrayMenu();
+  return state;
+}
+
+function moveWindowToDisplay(displayNumber) {
+  const ordered = getOrderedDisplays();
+  if (!ordered.length) {
+    return {
+      ok: false,
+      displays: [],
+      activeDisplayIndex: 1,
+      workDisplayIndex: 1,
+      message: "No displays detected.",
+    };
+  }
+  const idx = Math.trunc(Number(displayNumber));
+  if (!Number.isFinite(idx) || idx < 1 || idx > ordered.length) {
+    const cur = getDisplaysState();
+    return {
+      ok: false,
+      displays: cur.displays,
+      activeDisplayIndex: cur.activeDisplayIndex,
+      workDisplayIndex: cur.workDisplayIndex,
+      message: `Screen ${displayNumber} not found. Connected screens: 1 to ${ordered.length}.`,
+    };
+  }
+  const target = ordered[idx - 1];
+  saveSettings({ displayId: target.id, displayIndex: target.index });
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const wasFull = mainWindow.isFullScreen();
+    if (wasFull) mainWindow.setFullScreen(false);
+    mainWindow.setBounds({
+      x: target.bounds.x,
+      y: target.bounds.y,
+      width: target.bounds.width,
+      height: target.bounds.height,
+    });
+    mainWindow.show();
+    mainWindow.setFullScreen(true);
+    mainWindow.focus();
+  }
+
+  const next = broadcastDisplayState();
+  const extra =
+    next.displays.length > 1
+      ? ` Apps open on Screen ${next.workDisplayIndex}.`
+      : "";
+  return {
+    ok: true,
+    displays: next.displays,
+    activeDisplayIndex: next.activeDisplayIndex,
+    workDisplayIndex: next.workDisplayIndex,
+    message: `Moved to Screen ${next.activeDisplayIndex}.${extra}`,
+  };
+}
 
 function parseEnvFile(filePath) {
   const result = {};
@@ -229,6 +407,20 @@ function configureAutoUpdater() {
   ipcMain.handle("maverick:open-config", () => {
     openConfigFile();
   });
+
+  ipcMain.handle("maverick:get-displays", () => {
+    const state = getDisplaysState();
+    writeDisplayTargetFile(state);
+    return {
+      displays: state.displays,
+      activeDisplayIndex: state.activeDisplayIndex,
+      workDisplayIndex: state.workDisplayIndex,
+    };
+  });
+
+  ipcMain.handle("maverick:move-to-display", (_event, displayNumber) => {
+    return moveWindowToDisplay(displayNumber);
+  });
 }
 
 function waitForServer(retries = 60) {
@@ -267,6 +459,7 @@ function startLocalServer(geminiApiKey) {
     MAVERICK_DESKTOP_MODE: "true",
     MAVERICK_ROOT_DIR: ROOT_DIR,
     MAVERICK_APPS_CONFIG: APPS_CONFIG_PATH,
+    MAVERICK_DISPLAY_TARGET_FILE: getDisplayTargetPath(),
     ...(geminiApiKey ? { GEMINI_API_KEY: geminiApiKey } : {}),
   };
 
@@ -315,11 +508,18 @@ function startLocalServer(geminiApiKey) {
 }
 
 function createWindow() {
+  const state = getDisplaysState();
+  writeDisplayTargetFile(state);
+  const target = state.activeDisplay;
+  const bounds = target ? target.bounds : { x: undefined, y: undefined, width: 1440, height: 900 };
+
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
     fullscreen: true,
-    backgroundColor: "#060A12",
+    backgroundColor: "#020508",
     autoHideMenuBar: true,
     title: "Maverick",
     webPreferences: {
@@ -362,16 +562,25 @@ function toggleWindow() {
   }
 }
 
-function setupTray() {
-  const iconPath = path.resolve(ROOT_DIR, "public", "pwa-192x192.png");
-  const icon = nativeImage
-    .createFromPath(iconPath)
-    .resize({ width: 18, height: 18 });
-  tray = new Tray(icon);
-  tray.setToolTip("Maverick");
+function refreshTrayMenu() {
+  if (!tray) return;
+  const state = getDisplaysState();
+  const screenItems = state.displays.map((d) => ({
+    label: `Screen ${d.index} (${d.width}×${d.height}${d.isPrimary ? " · Primary" : ""})`,
+    type: "radio",
+    checked: d.index === state.activeDisplayIndex,
+    click: () => {
+      moveWindowToDisplay(d.index);
+    },
+  }));
+
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: "Show / Hide Maverick", click: toggleWindow },
+      {
+        label: "Display Screen",
+        submenu: screenItems,
+      },
       {
         label: "Toggle Fullscreen",
         click: () => {
@@ -398,6 +607,16 @@ function setupTray() {
       { label: "Quit", click: () => app.quit() },
     ])
   );
+}
+
+function setupTray() {
+  const iconPath = path.resolve(ROOT_DIR, "public", "pwa-192x192.png");
+  const icon = nativeImage
+    .createFromPath(iconPath)
+    .resize({ width: 18, height: 18 });
+  tray = new Tray(icon);
+  tray.setToolTip("Maverick");
+  refreshTrayMenu();
   tray.on("click", toggleWindow);
 }
 
@@ -451,6 +670,18 @@ if (!gotSingleInstanceLock) {
 
     createWindow();
     setupTray();
+
+    screen.on("display-added", () => {
+      broadcastDisplayState();
+    });
+    screen.on("display-removed", () => {
+      const next = broadcastDisplayState();
+      if (mainWindow && !mainWindow.isDestroyed() && next.activeDisplay) {
+        mainWindow.setFullScreen(false);
+        mainWindow.setBounds(next.activeDisplay.bounds);
+        mainWindow.setFullScreen(true);
+      }
+    });
 
     // Global shortcut to summon Maverick over any 3rd-party desktop app.
     globalShortcut.register("CommandOrControl+Shift+M", toggleWindow);

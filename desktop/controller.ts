@@ -160,6 +160,88 @@ function getAllAvailableApps(): DesktopAppEntry[] {
   return merged;
 }
 
+interface DisplayTargetConfig {
+  maverickPid?: number;
+  hasSeparateWorkDisplay?: boolean;
+  workBounds?: { x: number; y: number; width: number; height: number } | null;
+}
+
+function readWorkDisplayTarget(): DisplayTargetConfig | null {
+  const filePath = process.env.MAVERICK_DISPLAY_TARGET_FILE;
+  if (!filePath) return null;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as DisplayTargetConfig;
+    if (
+      !parsed?.hasSeparateWorkDisplay ||
+      !parsed.workBounds ||
+      typeof parsed.workBounds.x !== "number" ||
+      typeof parsed.workBounds.y !== "number" ||
+      typeof parsed.workBounds.width !== "number" ||
+      typeof parsed.workBounds.height !== "number"
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * On Windows multi-monitor setups, gently repositions the newly opened
+ * application window onto the opposite monitor so Maverick stays visible.
+ * Uses strictly validated integer coordinates and shell: false.
+ */
+function scheduleMoveForegroundToWorkMonitor() {
+  if (process.platform !== "win32" || !isDesktopModeEnabled()) return;
+  const target = readWorkDisplayTarget();
+  if (!target?.workBounds) return;
+
+  const x = Math.trunc(target.workBounds.x);
+  const y = Math.trunc(target.workBounds.y);
+  const w = Math.trunc(target.workBounds.width);
+  const h = Math.trunc(target.workBounds.height);
+  const mavPid = Math.trunc(Number(target.maverickPid) || 0);
+  if (![x, y, w, h].every(Number.isFinite) || w < 300 || h < 200) return;
+
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    "using System;",
+    "using System.Runtime.InteropServices;",
+    "public class MavWin {",
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+    '  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);',
+    "}",
+    '"@',
+    `for ($i = 0; $i -lt 10; $i++) {`,
+    `  Start-Sleep -Milliseconds 450`,
+    `  $hwnd = [MavWin]::GetForegroundWindow()`,
+    `  if ($hwnd -eq [IntPtr]::Zero) { continue }`,
+    `  [uint32]$winPid = 0`,
+    `  [MavWin]::GetWindowThreadProcessId($hwnd, [ref]$winPid) | Out-Null`,
+    `  if ($winPid -eq ${mavPid} -or $winPid -eq 0) { continue }`,
+    `  [MavWin]::ShowWindow($hwnd, 9) | Out-Null`,
+    `  [MavWin]::MoveWindow($hwnd, ${x}, ${y}, ${w}, ${h}, $true) | Out-Null`,
+    `  [MavWin]::ShowWindow($hwnd, 3) | Out-Null`,
+    `  break`,
+    `}`,
+  ].join("\n");
+
+  try {
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+      { timeout: 8000, windowsHide: true },
+      () => {}
+    );
+  } catch {
+    // Non-fatal: app already opened normally.
+  }
+}
+
 export function getDesktopApps(): Array<{
   id: string;
   name: string;
@@ -250,6 +332,7 @@ export async function openDesktopApp(requestedApp: string): Promise<DesktopActio
       };
     }
 
+    scheduleMoveForegroundToWorkMonitor();
     return {
       ok: true,
       executed: true,
@@ -293,6 +376,7 @@ export async function openSafeUrl(rawUrl: string): Promise<DesktopActionResult> 
     } else {
       await runExecFile("xdg-open", [safeUrl]);
     }
+    scheduleMoveForegroundToWorkMonitor();
     return {
       ok: true,
       executed: true,
@@ -429,6 +513,7 @@ export async function runSystemWindowAction(
       } else {
         await runExecFile("xdg-open", [docsDir]);
       }
+      scheduleMoveForegroundToWorkMonitor();
       return {
         ok: true,
         executed: true,
@@ -511,6 +596,7 @@ export async function saveAndOpenEngineeringFile(
     } else {
       await runExecFile(kind === "kicad" ? "kicad" : "freecad", [targetPath]);
     }
+    scheduleMoveForegroundToWorkMonitor();
     return {
       ok: true,
       executed: true,

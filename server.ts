@@ -279,6 +279,21 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "move_to_screen",
+    description:
+      "Moves the Maverick fullscreen HUD window to a specific monitor when the user asks to run or move Maverick onto screen 1, screen 2, monitor 2, etc. Apps and files open automatically on the opposite monitor.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        screenNumber: {
+          type: Type.NUMBER,
+          description: "1-based display number (e.g. 1 for Screen 1, 2 for Screen 2).",
+        },
+      },
+      required: ["screenNumber"],
+    },
+  },
+  {
     name: "change_voice",
     description:
       "Switches the assistant speaking voice when the user explicitly asks to switch voices.",
@@ -298,7 +313,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 
 const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, capable fullscreen voice-driven engineering cockpit assistant built for real work.",
-  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, open_desktop_app for launching installed apps (prioritizing KiCad and FreeCAD, plus other allowed desktop apps), create_kicad_schematic for real .kicad_sch files, create_freecad_macro for real .FCMacro scripts, set_hud_mode to open or dismiss HUD overlays purely by voice ('standby', 'kicad', 'freecad', 'weather', 'intel', 'system', 'tokens'), check_updates to check for desktop app updates, media_control, open_website, and window_action.",
+  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, open_desktop_app for launching installed apps (prioritizing KiCad and FreeCAD, plus other allowed desktop apps), create_kicad_schematic for real .kicad_sch files, create_freecad_macro for real .FCMacro scripts, set_hud_mode to open or dismiss HUD overlays purely by voice ('standby', 'kicad', 'freecad', 'weather', 'intel', 'system', 'tokens'), move_to_screen to move Maverick between connected monitors ('screen 1', 'screen 2'), check_updates to check for desktop app updates, media_control, open_website, and window_action.",
   "The interface has no dashboard tabs or buttons — operate panels purely by calling set_hud_mode when the user asks to inspect schematics, FreeCAD macros, weather, search results, system telemetry, or token usage, and call set_hud_mode with 'standby' when asked to clear or close the panel.",
   "ALWAYS call the appropriate tool instead of saying you cannot check the weather, search the web, control apps, or check updates.",
   "Speak naturally and concisely — usually 1 to 3 crisp sentences without markdown, bullet symbols, emojis, or asterisks.",
@@ -994,6 +1009,26 @@ async function createApp() {
                           id: call.id,
                           name: call.name,
                           response: { ok: true, result: "Checking for Maverick updates." },
+                        };
+                      }
+
+                      if (call.name === "move_to_screen") {
+                        const raw = Number(args.screenNumber);
+                        const screenNumber =
+                          Number.isFinite(raw) && raw >= 1 ? Math.trunc(raw) : 1;
+                        sendJson(clientWs, {
+                          type: "command",
+                          name: "move_to_screen",
+                          args: { screenNumber },
+                        });
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            screenNumber,
+                            result: `Moving Maverick to screen ${screenNumber}. Apps will open on the other screen.`,
+                          },
                         };
                       }
 
