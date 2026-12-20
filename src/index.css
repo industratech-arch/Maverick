@@ -4,15 +4,15 @@
   --font-display: "Manrope", system-ui, -apple-system, sans-serif;
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
-  --color-canvas: #060a12;
-  --color-surface: #0c121e;
-  --color-surface-elevated: #111a2b;
-  --color-hairline: #1b283f;
-  --color-ink: #eaf2fb;
-  --color-ink-muted: #8ea3be;
-  --color-ink-subtle: #5d728f;
-  --color-accent: #3b9eff;
-  --color-accent-bright: #7ec8ff;
+  --color-canvas: #020508;
+  --color-surface: #050c14;
+  --color-surface-elevated: #0a1522;
+  --color-hairline: #214056;
+  --color-ink: #e4f3fc;
+  --color-ink-muted: #7ea3b8;
+  --color-ink-subtle: #446478;
+  --color-accent: #4ec6ea;
+  --color-accent-bright: #8ee6ff;
 }
 
 @layer base {
@@ -20,8 +20,8 @@
   body,
   #root {
     height: 100%;
-    background-color: #060a12;
-    color: #eaf2fb;
+    background-color: #020508;
+    color: #e4f3fc;
     font-family: "DM Sans", system-ui, -apple-system, sans-serif;
   }
 
@@ -33,8 +33,49 @@
   }
 }
 
+/* Chamfered corner-cut HUD framing inspired by technical cockpit optics */
+.hud-frame {
+  position: relative;
+  background: rgba(4, 10, 17, 0.78);
+  border: 1px solid rgba(94, 198, 232, 0.34);
+  clip-path: polygon(
+    0 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% 100%,
+    14px 100%,
+    0 calc(100% - 14px)
+  );
+  backdrop-filter: blur(8px);
+}
+
+.hud-frame-speaking {
+  border-color: rgba(201, 122, 118, 0.48);
+}
+
+.hud-frame::before,
+.hud-frame::after {
+  content: "";
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  pointer-events: none;
+}
+
+.hud-frame::before {
+  top: -1px;
+  left: -1px;
+  border-top: 1px solid rgba(142, 230, 255, 0.72);
+  border-left: 1px solid rgba(142, 230, 255, 0.72);
+}
+
+.hud-frame-speaking::before {
+  border-top-color: rgba(214, 138, 134, 0.85);
+  border-left-color: rgba(214, 138, 134, 0.85);
+}
+
 .quiet-scroll::-webkit-scrollbar {
-  width: 6px;
+  width: 5px;
 }
 
 .quiet-scroll::-webkit-scrollbar-track {
@@ -42,12 +83,12 @@
 }
 
 .quiet-scroll::-webkit-scrollbar-thumb {
-  background: #1b2a42;
+  background: #1b3648;
   border-radius: 9999px;
 }
 
 .quiet-scroll::-webkit-scrollbar-thumb:hover {
-  background: #284066;
+  background: #2b546f;
 }
 
 @media (prefers-reduced-motion: reduce) {

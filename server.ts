@@ -81,7 +81,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
       properties: {
         city: {
           type: Type.STRING,
-          description: "City or town name, e.g. London, Johannesburg, Austin, Tokyo.",
+          description: "City or town name, e.g. Johannesburg, Cape Town, Pretoria, Durban.",
         },
       },
       required: ["city"],
@@ -254,6 +254,31 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "set_hud_mode",
+    description:
+      "Switches or dismisses the active Maverick HUD overlay panel strictly by voice. Use 'standby' to clear the screen back to the central orb, 'kicad' to show KiCad schematics, 'freecad' to show FreeCAD macros, 'weather' to show detailed conditions, 'intel' to show web search results, 'system' to show PC status, or 'tokens' to show token usage and spend.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        mode: {
+          type: Type.STRING,
+          description:
+            "One of: standby, kicad, freecad, weather, intel, system, tokens.",
+        },
+      },
+      required: ["mode"],
+    },
+  },
+  {
+    name: "check_updates",
+    description:
+      "Checks for a newer version of the Maverick desktop app when the user asks to check for updates or update Maverick.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
     name: "change_voice",
     description:
       "Switches the assistant speaking voice when the user explicitly asks to switch voices.",
@@ -272,9 +297,10 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a sharp, calm, capable fullscreen desktop command assistant built for real engineering and daily work.",
-  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, open_desktop_app for launching installed apps (including KiCad, FreeCAD, Arduino IDE, Blender, Chrome, VS Code, etc.), create_kicad_schematic for real .kicad_sch files, create_freecad_macro for real .FCMacro scripts, media_control, open_website, and window_action.",
-  "ALWAYS call the appropriate tool instead of saying you cannot check the weather, search the web, or control apps.",
+  "You are Maverick, a sharp, calm, capable fullscreen voice-driven engineering cockpit assistant built for real work.",
+  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, open_desktop_app for launching installed apps (prioritizing KiCad and FreeCAD, plus other allowed desktop apps), create_kicad_schematic for real .kicad_sch files, create_freecad_macro for real .FCMacro scripts, set_hud_mode to open or dismiss HUD overlays purely by voice ('standby', 'kicad', 'freecad', 'weather', 'intel', 'system', 'tokens'), check_updates to check for desktop app updates, media_control, open_website, and window_action.",
+  "The interface has no dashboard tabs or buttons — operate panels purely by calling set_hud_mode when the user asks to inspect schematics, FreeCAD macros, weather, search results, system telemetry, or token usage, and call set_hud_mode with 'standby' when asked to clear or close the panel.",
+  "ALWAYS call the appropriate tool instead of saying you cannot check the weather, search the web, control apps, or check updates.",
   "Speak naturally and concisely — usually 1 to 3 crisp sentences without markdown, bullet symbols, emojis, or asterisks.",
   "If a tool runs in web preview mode instead of local desktop mode, state the actual tool result honestly and briefly.",
   "If the user interrupts you, stop gracefully and respond to their new request.",
@@ -355,7 +381,7 @@ async function createApp() {
   });
 
   app.get("/api/weather", async (req, res) => {
-    const city = typeof req.query.city === "string" ? req.query.city : "London";
+    const city = typeof req.query.city === "string" ? req.query.city : "Johannesburg";
     try {
       const weather = await getLiveWeather(city);
       res.json(weather);
@@ -731,7 +757,7 @@ async function createApp() {
                       const args = (call.args ?? {}) as Record<string, unknown>;
 
                       if (call.name === "get_weather") {
-                        const city = String(args.city ?? "London").trim();
+                        const city = String(args.city ?? "Johannesburg").trim();
                         try {
                           const weather = await getLiveWeather(city);
                           sendJson(clientWs, { type: "weatherUpdate", weather });
@@ -931,6 +957,43 @@ async function createApp() {
                           id: call.id,
                           name: call.name,
                           response: { ok: true, result: open ? "Transcript opened." : "Transcript hidden." },
+                        };
+                      }
+
+                      if (call.name === "set_hud_mode") {
+                        const rawMode = String(args.mode ?? "standby").trim().toLowerCase();
+                        const allowed = new Set([
+                          "standby",
+                          "kicad",
+                          "freecad",
+                          "weather",
+                          "intel",
+                          "system",
+                          "tokens",
+                        ]);
+                        const mode = allowed.has(rawMode) ? rawMode : "standby";
+                        sendJson(clientWs, {
+                          type: "command",
+                          name: "set_hud_mode",
+                          args: { mode },
+                        });
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: true, mode, result: `HUD switched to ${mode}.` },
+                        };
+                      }
+
+                      if (call.name === "check_updates") {
+                        sendJson(clientWs, {
+                          type: "command",
+                          name: "check_updates",
+                          args: {},
+                        });
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: true, result: "Checking for Maverick updates." },
                         };
                       }
 

@@ -79,6 +79,8 @@ interface UseLiveVoiceOptions {
   voiceName: string;
   onVoiceChange: (nextVoice: string) => void;
   onTranscriptPanelCommand: (open: boolean) => void;
+  onHudModeCommand?: (mode: string) => void;
+  onCheckUpdatesCommand?: () => void;
   onUsage?: (usage: TurnUsage) => void;
   onWeatherUpdate?: (weather: WeatherData) => void;
   onSearchUpdate?: (search: SearchEntry) => void;
@@ -92,6 +94,8 @@ export function useLiveVoice({
   voiceName,
   onVoiceChange,
   onTranscriptPanelCommand,
+  onHudModeCommand,
+  onCheckUpdatesCommand,
   onUsage,
   onWeatherUpdate,
   onSearchUpdate,
@@ -131,6 +135,8 @@ export function useLiveVoice({
   const onWeatherUpdateRef = useRef(onWeatherUpdate);
   const onSearchUpdateRef = useRef(onSearchUpdate);
   const onEngineeringArtifactRef = useRef(onEngineeringArtifact);
+  const onHudModeCommandRef = useRef(onHudModeCommand);
+  const onCheckUpdatesCommandRef = useRef(onCheckUpdatesCommand);
 
   useEffect(() => {
     onUsageRef.current = onUsage;
@@ -144,6 +150,12 @@ export function useLiveVoice({
   useEffect(() => {
     onEngineeringArtifactRef.current = onEngineeringArtifact;
   }, [onEngineeringArtifact]);
+  useEffect(() => {
+    onHudModeCommandRef.current = onHudModeCommand;
+  }, [onHudModeCommand]);
+  useEffect(() => {
+    onCheckUpdatesCommandRef.current = onCheckUpdatesCommand;
+  }, [onCheckUpdatesCommand]);
 
   useEffect(() => {
     voiceRef.current = voiceName;
@@ -555,6 +567,10 @@ export function useLiveVoice({
             setLiveAssistantCaption("");
           } else if (msg.name === "set_transcript_panel") {
             onTranscriptPanelCommand(Boolean(msg.args?.open));
+          } else if (msg.name === "set_hud_mode" && typeof msg.args?.mode === "string") {
+            onHudModeCommandRef.current?.(msg.args.mode);
+          } else if (msg.name === "check_updates") {
+            onCheckUpdatesCommandRef.current?.();
           } else if (msg.name === "change_voice" && typeof msg.args?.voiceName === "string") {
             const next = msg.args.voiceName;
             onVoiceChange(next);

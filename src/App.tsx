@@ -1,101 +1,133 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Activity,
-  Box,
-  CheckCircle2,
-  Cloud,
-  CloudRain,
-  CloudSnow,
-  Cpu,
-  ExternalLink,
-  Globe,
-  Info,
-  Loader2,
-  Maximize2,
-  MessageSquare,
-  Mic,
-  MicOff,
-  Minimize2,
-  Minus,
-  Monitor,
-  Pencil,
-  PhoneOff,
-  RefreshCw,
-  Send,
-  Square,
-  Sun,
-  Wind,
-  X,
-} from "lucide-react";
-import { DesktopHardwareView } from "./components/DesktopHardwareView";
-import { EngineeringStudio } from "./components/EngineeringStudio";
+import { Download, ExternalLink, X } from "lucide-react";
 import { OfflineIndicator } from "./components/OfflineIndicator";
-import { SearchIntelView } from "./components/SearchIntelView";
 import { TranscriptDrawer } from "./components/TranscriptDrawer";
-import { UsagePanel } from "./components/UsagePanel";
 import { VoiceField } from "./components/VoiceField";
-import { VoicePicker } from "./components/VoicePicker";
 import { useLiveVoice } from "./hooks/useLiveVoice";
 import { useUsageTracker } from "./hooks/useUsageTracker";
 import type {
   DesktopStatus,
   FreecadArtifact,
-  HardwareDevice,
   KicadArtifact,
   SearchEntry,
   SystemMetrics,
-  VoiceOption,
   WeatherData,
-  WorkspaceTab,
 } from "./types";
 
-const FALLBACK_VOICES: VoiceOption[] = [
-  { id: "Zephyr", name: "Zephyr", tone: "Warm, clear, natural" },
-  { id: "Charon", name: "Charon", tone: "Calm, composed, low" },
-  { id: "Aoede", name: "Aoede", tone: "Smooth, expressive, bright" },
-  { id: "Puck", name: "Puck", tone: "Lively, crisp, conversational" },
-  { id: "Kore", name: "Kore", tone: "Balanced, steady, articulate" },
-  { id: "Fenrir", name: "Fenrir", tone: "Rich, grounded, reassuring" },
-  { id: "Leda", name: "Leda", tone: "Soft, gentle, unhurried" },
-  { id: "Orus", name: "Orus", tone: "Focused, resonant, direct" },
-];
+type HudMode =
+  | "standby"
+  | "kicad"
+  | "freecad"
+  | "weather"
+  | "intel"
+  | "system"
+  | "tokens";
 
-const QUICK_LAUNCH_APPS = [
-  { id: "kicad", label: "KiCad" },
-  { id: "freecad", label: "FreeCAD" },
-  { id: "vscode", label: "VS Code" },
-  { id: "chrome", label: "Chrome" },
-  { id: "calculator", label: "Calculator" },
-  { id: "terminal", label: "Terminal" },
-];
+const VALID_HUD_MODES = new Set<HudMode>([
+  "standby",
+  "kicad",
+  "freecad",
+  "weather",
+  "intel",
+  "system",
+  "tokens",
+]);
 
-const BACKDROP_IMAGE_SRC =
-  "/src/assets/images/blue_liquid_backdrop_1797685713304.jpg";
-const CITY_STORAGE_KEY = "maverick_weather_city_v1";
-const DEVICES_STORAGE_KEY = "maverick_hardware_devices_v1";
+const CITY_STORAGE_KEY = "maverick_weather_city_v2";
+const DEFAULT_CITY = "Johannesburg";
+
+function svgToDataUri(svg: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function safeHttpUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:"
+      ? parsed.toString()
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 function formatUptime(seconds: number): string {
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   if (h >= 24) {
     const d = Math.floor(h / 24);
-    return `${d}d ${h % 24}h`;
+    return `${d}D ${h % 24}H`;
   }
-  return `${h}h ${m}m`;
+  return `${h}H ${m}M`;
 }
 
-function WeatherIcon({ condition }: { condition: string }) {
-  const c = condition.toLowerCase();
-  if (c.includes("rain") || c.includes("drizzle") || c.includes("thunder")) {
-    return <CloudRain className="w-5 h-5 text-[#60B8FF]" />;
-  }
-  if (c.includes("snow")) {
-    return <CloudSnow className="w-5 h-5 text-[#B4D8FF]" />;
-  }
-  if (c.includes("clear")) {
-    return <Sun className="w-5 h-5 text-[#7EC8FF]" />;
-  }
-  return <Cloud className="w-5 h-5 text-[#8EA3BE]" />;
+function formatClock(date: Date): { time: string; period: string } {
+  const hours24 = date.getHours();
+  const period = hours24 >= 12 ? "PM" : "AM";
+  const hours12 = hours24 % 12 || 12;
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return { time: `${hours12}:${minutes}`, period };
+}
+
+function formatDateUpper(date: Date): string {
+  return date
+    .toLocaleDateString([], {
+      weekday: "long",
+      month: "long",
+      day: "numeric",
+      year: "numeric",
+    })
+    .toUpperCase();
+}
+
+function triggerDownload(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+interface SegmentedBarProps {
+  label: string;
+  valuePct: number;
+  speaking: boolean;
+}
+
+function SegmentedBar({ label, valuePct, speaking }: SegmentedBarProps) {
+  const segments = 20;
+  const clamped = Math.max(0, Math.min(100, Math.round(valuePct)));
+  const activeCount = Math.round((clamped / 100) * segments);
+  const activeClass = speaking ? "bg-[#C97A76]" : "bg-[#70D9F5]";
+  const dimClass = speaking ? "bg-[#2C1819]" : "bg-[#0F2433]";
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between font-mono text-[10px] tracking-[0.14em] tabular-nums">
+        <span className={speaking ? "text-[#C79C99]" : "text-[#6EA8C2]"}>
+          {label}
+        </span>
+        <span className="text-[#D8EEFA]">{clamped}%</span>
+      </div>
+      <div
+        className="grid gap-[2px]"
+        style={{ gridTemplateColumns: `repeat(${segments}, minmax(0, 1fr))` }}
+      >
+        {Array.from({ length: segments }).map((_, i) => (
+          <span
+            key={i}
+            className={`h-[7px] transition-colors duration-150 ${
+              i < activeCount ? activeClass : dimClass
+            }`}
+          />
+        ))}
+      </div>
+    </div>
+  );
 }
 
 export default function App() {
@@ -103,96 +135,64 @@ export default function App() {
     typeof window !== "undefined" ? window.maverickDesktop : undefined;
   const isElectron = Boolean(bridge?.isDesktopApp);
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("command");
-  const [voices, setVoices] = useState<VoiceOption[]>(FALLBACK_VOICES);
+  const [hudMode, setHudMode] = useState<HudMode>("standby");
   const [selectedVoice, setSelectedVoice] = useState("Zephyr");
-  const [voicePickerOpen, setVoicePickerOpen] = useState(false);
-  const [usageOpen, setUsageOpen] = useState(false);
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
 
   const [now, setNow] = useState(() => new Date());
-  const [city, setCity] = useState(() => {
+  const [city] = useState(() => {
     try {
-      return window.localStorage.getItem(CITY_STORAGE_KEY) || "London";
+      return window.localStorage.getItem(CITY_STORAGE_KEY) || DEFAULT_CITY;
     } catch {
-      return "London";
+      return DEFAULT_CITY;
     }
   });
-  const [editingCity, setEditingCity] = useState(false);
-  const [cityDraft, setCityDraft] = useState(city);
   const [weather, setWeather] = useState<WeatherData | null>(null);
-  const [weatherError, setWeatherError] = useState<string | null>(null);
-  const [weatherLoading, setWeatherLoading] = useState(false);
-
   const [systemMetrics, setSystemMetrics] = useState<SystemMetrics | null>(null);
   const [searches, setSearches] = useState<SearchEntry[]>([]);
   const [kicadArtifacts, setKicadArtifacts] = useState<KicadArtifact[]>([]);
   const [freecadArtifacts, setFreecadArtifacts] = useState<FreecadArtifact[]>([]);
-  const [quickPrompt, setQuickPrompt] = useState("");
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-
-  const [devices, setDevices] = useState<HardwareDevice[]>(() => {
-    try {
-      const raw = window.localStorage.getItem(DEVICES_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as HardwareDevice[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [notice, setNotice] = useState<string | null>(null);
+  const [audioMeters, setAudioMeters] = useState({ mic: 0, out: 0 });
 
   const usageTracker = useUsageTracker();
 
-  const showToast = useCallback((message: string) => {
-    setToastMessage(message);
-    window.setTimeout(() => {
-      setToastMessage((cur) => (cur === message ? null : cur));
+  const noticeTimerRef = useRef<number | null>(null);
+  const showNotice = useCallback((message: string) => {
+    setNotice(message);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setNotice((cur) => (cur === message ? null : cur));
     }, 4500);
   }, []);
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(DEVICES_STORAGE_KEY, JSON.stringify(devices));
-    } catch {
-      // Ignore storage errors.
-    }
-  }, [devices]);
-
-  // Live clock tick
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(id);
   }, []);
 
   const fetchWeather = useCallback(async (targetCity: string) => {
-    setWeatherLoading(true);
-    setWeatherError(null);
     try {
       const res = await fetch(
         `/api/weather?city=${encodeURIComponent(targetCity.trim())}`
       );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Weather unavailable");
-      setWeather(data as WeatherData);
-    } catch (err) {
-      setWeatherError(
-        err instanceof Error ? err.message : "Could not load weather"
-      );
-    } finally {
-      setWeatherLoading(false);
+      if (!res.ok) return;
+      const data = (await res.json()) as WeatherData;
+      setWeather(data);
+    } catch {
+      // Quietly retry on next interval.
     }
   }, []);
 
   useEffect(() => {
     void fetchWeather(city);
-    const interval = window.setInterval(() => void fetchWeather(city), 15 * 60_000);
-    return () => window.clearInterval(interval);
+    const id = window.setInterval(() => void fetchWeather(city), 15 * 60_000);
+    return () => window.clearInterval(id);
   }, [city, fetchWeather]);
 
-  // Real host telemetry
   useEffect(() => {
     let active = true;
     const loadSystem = () => {
@@ -204,67 +204,118 @@ export default function App() {
         .catch(() => {});
     };
     loadSystem();
-    const id = window.setInterval(loadSystem, 10_000);
+    const id = window.setInterval(loadSystem, 8_000);
     return () => {
       active = false;
       window.clearInterval(id);
     };
   }, []);
 
-  // Load voices & desktop status
   useEffect(() => {
     let active = true;
-    fetch("/api/voices")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { voices?: VoiceOption[] } | null) => {
-        if (active && data?.voices && data.voices.length > 0) {
-          setVoices(data.voices);
-        }
-      })
-      .catch(() => {});
     fetch("/api/desktop/status")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: DesktopStatus | null) => {
         if (active && data) setDesktopStatus(data);
       })
       .catch(() => {});
+
+    if (bridge?.getVersion) {
+      void bridge
+        .getVersion()
+        .then((v) => {
+          if (active && v) setAppVersion(v);
+        })
+        .catch(() => {});
+    }
+
+    const unsubscribe = bridge?.onUpdateStatus?.((payload) => {
+      if (payload.status === "checking") {
+        showNotice("CHECKING FOR UPDATES...");
+      } else if (payload.status === "available") {
+        showNotice(`UPDATE ${payload.nextVersion ?? ""} FOUND`);
+      } else if (payload.status === "downloading") {
+        showNotice(`DOWNLOADING UPDATE ${Math.round(payload.percent ?? 0)}%`);
+      } else if (payload.status === "downloaded") {
+        showNotice("UPDATE READY — RESTART TO APPLY");
+      } else if (payload.status === "up-to-date") {
+        showNotice("MAVERICK IS UP TO DATE");
+      } else if (payload.status === "error") {
+        showNotice(payload.message || "UPDATE CHECK UNAVAILABLE");
+      }
+    });
+
     return () => {
       active = false;
+      unsubscribe?.();
     };
-  }, []);
-
-  const toggleFullscreen = useCallback(() => {
-    if (!document.fullscreenElement) {
-      void document.documentElement.requestFullscreen?.().catch(() => {});
-    } else {
-      void document.exitFullscreen?.().catch(() => {});
-    }
-  }, []);
+  }, [bridge, showNotice]);
 
   const handleWeatherUpdate = useCallback((next: WeatherData) => {
     setWeather(next);
-    setWeatherError(null);
+    try {
+      window.localStorage.setItem(CITY_STORAGE_KEY, next.location);
+    } catch {
+      // Ignore storage errors.
+    }
   }, []);
 
   const handleSearchUpdate = useCallback((entry: SearchEntry) => {
-    setSearches((prev) => [entry, ...prev].slice(0, 20));
+    setSearches((prev) => [entry, ...prev].slice(0, 12));
+    setHudMode("intel");
   }, []);
 
   const handleEngineeringArtifact = useCallback(
     (kind: "kicad" | "freecad", artifact: KicadArtifact | FreecadArtifact) => {
       if (kind === "kicad") {
-        setKicadArtifacts((prev) => [artifact as KicadArtifact, ...prev].slice(0, 10));
+        setKicadArtifacts((prev) =>
+          [artifact as KicadArtifact, ...prev].slice(0, 8)
+        );
+        setHudMode("kicad");
+        showNotice(`KICAD · ${artifact.filename}`);
       } else {
-        setFreecadArtifacts((prev) => [artifact as FreecadArtifact, ...prev].slice(0, 10));
+        setFreecadArtifacts((prev) =>
+          [artifact as FreecadArtifact, ...prev].slice(0, 8)
+        );
+        setHudMode("freecad");
+        showNotice(`FREECAD · ${artifact.filename}`);
       }
-      setActiveTab("engineering");
     },
-    []
+    [showNotice]
   );
 
-  const handleVoiceChange = useCallback((nextVoice: string) => {
-    setSelectedVoice(nextVoice);
+  const handleHudModeCommand = useCallback((mode: string) => {
+    const normalized = mode.trim().toLowerCase() as HudMode;
+    if (VALID_HUD_MODES.has(normalized)) {
+      setHudMode(normalized);
+    }
   }, []);
+
+  const handleCheckUpdatesCommand = useCallback(() => {
+    if (isElectron && bridge?.checkForUpdates) {
+      showNotice("CHECKING FOR UPDATES...");
+      void bridge
+        .checkForUpdates()
+        .then((res) => {
+          if (res && "message" in res && res.message) {
+            showNotice(res.message);
+          }
+        })
+        .catch(() => {
+          showNotice("UPDATE CHECK FAILED");
+        });
+      return;
+    }
+    showNotice("AUTO-UPDATES RUN IN MAVERICK DESKTOP");
+  }, [bridge, isElectron, showNotice]);
+
+  const handleVoiceChange = useCallback(
+    (nextVoice: string) => {
+      setSelectedVoice(nextVoice);
+      showNotice(`VOICE · ${nextVoice.toUpperCase()}`);
+    },
+    [showNotice]
+  );
 
   const handleTranscriptPanelCommand = useCallback((open: boolean) => {
     setTranscriptOpen(open);
@@ -274,66 +325,30 @@ export default function App() {
     voiceName: selectedVoice,
     onVoiceChange: handleVoiceChange,
     onTranscriptPanelCommand: handleTranscriptPanelCommand,
+    onHudModeCommand: handleHudModeCommand,
+    onCheckUpdatesCommand: handleCheckUpdatesCommand,
     onUsage: usageTracker.recordUsage,
     onWeatherUpdate: handleWeatherUpdate,
     onSearchUpdate: handleSearchUpdate,
     onEngineeringArtifact: handleEngineeringArtifact,
   });
 
-  const handleLaunchApp = useCallback(
-    async (appName: string) => {
-      try {
-        const res = await fetch("/api/desktop/launch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ appName }),
-        });
-        const data = (await res.json()) as { message?: string };
-        showToast(data.message || `Launch requested for ${appName}.`);
-      } catch {
-        showToast(`Could not send launch request for ${appName}.`);
-      }
-    },
-    [showToast]
-  );
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const mic = Math.min(100, Math.round(voice.inputLevelRef.current * 145));
+      const out = Math.min(100, Math.round(voice.outputLevelRef.current * 135));
+      setAudioMeters((prev) =>
+        prev.mic === mic && prev.out === out ? prev : { mic, out }
+      );
+    }, 125);
+    return () => window.clearInterval(id);
+  }, [voice.inputLevelRef, voice.outputLevelRef]);
 
-  const handleWindowAction = useCallback(
-    async (action: "lock" | "open_documents") => {
-      try {
-        const res = await fetch("/api/desktop/window", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
-        });
-        const data = (await res.json()) as { message?: string };
-        showToast(data.message || "Action complete.");
-      } catch {
-        showToast("Could not run system action.");
-      }
-    },
-    [showToast]
-  );
-
-  const handleTriggerDevice = useCallback(
-    async (device: HardwareDevice) => {
-      try {
-        const res = await fetch("/api/hardware/trigger", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url: device.url,
-            method: device.method,
-            body: device.body,
-          }),
-        });
-        const data = (await res.json()) as { message?: string };
-        showToast(data.message || `Triggered ${device.name}.`);
-      } catch {
-        showToast(`Failed to reach ${device.name}.`);
-      }
-    },
-    [showToast]
-  );
+  useEffect(() => {
+    if (voice.latestDesktopAction?.message) {
+      showNotice(voice.latestDesktopAction.message);
+    }
+  }, [voice.latestDesktopAction, showNotice]);
 
   const handleCloseButton = useCallback(() => {
     voice.stop();
@@ -341,31 +356,24 @@ export default function App() {
       void bridge.closeApp();
       return;
     }
-    setUsageOpen(false);
-    setVoicePickerOpen(false);
+    setHudMode("standby");
     setTranscriptOpen(false);
-    showToast("Session stopped. In Maverick Desktop, × closes the app completely.");
-  }, [bridge, isElectron, showToast, voice]);
+  }, [bridge, isElectron, voice]);
 
-  // Global hotkey refs
   const voiceStateRef = useRef(voice.state);
-  const voicePickerOpenRef = useRef(voicePickerOpen);
-  const usageOpenRef = useRef(usageOpen);
+  const hudModeRef = useRef(hudMode);
   const transcriptOpenRef = useRef(transcriptOpen);
   useEffect(() => {
     voiceStateRef.current = voice.state;
   }, [voice.state]);
   useEffect(() => {
-    voicePickerOpenRef.current = voicePickerOpen;
-  }, [voicePickerOpen]);
-  useEffect(() => {
-    usageOpenRef.current = usageOpen;
-  }, [usageOpen]);
+    hudModeRef.current = hudMode;
+  }, [hudMode]);
   useEffect(() => {
     transcriptOpenRef.current = transcriptOpen;
   }, [transcriptOpen]);
 
-  const handlePrimaryAction = useCallback(() => {
+  const handleOrbActivate = useCallback(() => {
     const s = voiceStateRef.current;
     if (s === "idle" || s === "error") {
       void voice.start();
@@ -393,16 +401,12 @@ export default function App() {
           target.isContentEditable);
 
       if (e.key === "Escape") {
-        if (usageOpenRef.current) {
-          setUsageOpen(false);
-          return;
-        }
-        if (voicePickerOpenRef.current) {
-          setVoicePickerOpen(false);
-          return;
-        }
         if (transcriptOpenRef.current) {
           setTranscriptOpen(false);
+          return;
+        }
+        if (hudModeRef.current !== "standby") {
+          setHudMode("standby");
           return;
         }
         if (voiceStateRef.current !== "idle") {
@@ -414,14 +418,17 @@ export default function App() {
       if (isTyping || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
 
       if (e.code === "Space") {
-        if (voicePickerOpenRef.current || usageOpenRef.current) return;
         e.preventDefault();
-        handlePrimaryAction();
+        handleOrbActivate();
         return;
       }
 
       if (e.key.toLowerCase() === "f") {
-        toggleFullscreen();
+        if (!document.fullscreenElement) {
+          void document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          void document.exitFullscreen?.().catch(() => {});
+        }
       }
     };
 
@@ -431,773 +438,634 @@ export default function App() {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [handlePrimaryAction, toggleFullscreen, voice]);
+  }, [handleOrbActivate, voice]);
 
-  const handleQuickPromptSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = quickPrompt.trim();
-    if (!text) return;
-    setQuickPrompt("");
+  const isSpeaking = voice.state === "speaking";
+  const clock = formatClock(now);
+  const accentText = isSpeaking ? "text-[#D49490]" : "text-[#70D9F5]";
+  const dimText = isSpeaking ? "text-[#9C6C69]" : "text-[#4E8099]";
+  const bracketColor = isSpeaking
+    ? "border-[#C97A76]/55"
+    : "border-[#7BDDF7]/45";
 
-    if (voice.isConnected) {
-      voice.sendText(text);
-      return;
-    }
-
-    if (/kicad|schematic|circuit|pcb/i.test(text)) {
-      setActiveTab("engineering");
-      showToast("Open Engineering Studio to generate and launch your KiCad schematic.");
-      return;
-    }
-
-    if (/freecad|macro|enclosure|bracket|3d/i.test(text)) {
-      setActiveTab("engineering");
-      showToast("Open Engineering Studio to generate your FreeCAD macro.");
-      return;
-    }
-
-    if (/weather/i.test(text)) {
-      const m = text.match(/in\s+([a-zA-Z\s,]+)$/i);
-      const targetCity = m ? m[1].trim() : city;
-      setCity(targetCity);
-      await fetchWeather(targetCity);
-      showToast(`Updated weather for ${targetCity}.`);
-      return;
-    }
-
-    // Default quick command when voice isn't connected: real Google web search!
-    showToast("Searching the live web…");
-    try {
-      const res = await fetch("/api/search", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: text }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Search failed.");
-      handleSearchUpdate(data as SearchEntry);
-      setActiveTab("search");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Could not search the web.");
-    }
-  };
-
-  const stateHeadline =
+  const statusCode =
     voice.state === "connecting"
-      ? "Connecting"
-      : voice.state === "speaking"
-      ? "Speaking"
+      ? "CONNECTING"
+      : isSpeaking
+      ? "SPEAKING"
       : voice.state === "listening" && voice.muted
-      ? "Muted"
+      ? "MUTED"
       : voice.state === "listening"
-      ? "Listening"
+      ? "LISTENING"
       : voice.state === "error"
-      ? "Connection interrupted"
-      : "Ready when you are";
+      ? "ERROR"
+      : "STANDBY";
 
-  const activeCaption =
-    voice.state === "speaking" && voice.liveAssistantCaption
-      ? voice.liveAssistantCaption
-      : voice.liveAssistantCaption && voice.state === "listening"
-      ? voice.liveAssistantCaption
-      : "";
+  const audioInStatus = !voice.isConnected
+    ? "OFFLINE"
+    : voice.muted
+    ? "MUTED"
+    : "ARMED";
 
-  const userLine =
-    voice.state === "listening" || voice.state === "speaking"
-      ? voice.liveUserCaption
-      : "";
+  const cpuLoadPct = systemMetrics
+    ? Math.min(
+        100,
+        Math.round(
+          (systemMetrics.loadAvg1m / Math.max(1, systemMetrics.cpuCores)) * 100
+        )
+      )
+    : 0;
+  const memPct = systemMetrics?.memoryPercent ?? 0;
 
-  const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
-    { id: "command", label: "Command" },
-    { id: "engineering", label: "Engineering" },
-    { id: "search", label: "Search" },
-    { id: "desktop", label: "Desktop" },
-  ];
+  const latestKicad = kicadArtifacts[0] ?? null;
+  const latestFreecad = freecadArtifacts[0] ?? null;
+  const latestSearch = searches[0] ?? null;
 
-  const activeNotice = toastMessage || voice.latestDesktopAction?.message || null;
+  const kicadInstalled = Boolean(
+    desktopStatus?.apps.some((a) => a.id === "kicad" || /kicad/i.test(a.name))
+  );
+  const freecadInstalled = Boolean(
+    desktopStatus?.apps.some(
+      (a) => a.id === "freecad" || /freecad/i.test(a.name)
+    )
+  );
+
+  const locationLabel = weather
+    ? `${weather.location}${weather.country ? `, ${weather.country}` : ""}`
+    : `${DEFAULT_CITY}, SOUTH AFRICA`;
 
   return (
-    <div className="relative h-dvh w-full flex flex-col bg-[#060A12] text-[#EAF2FB] overflow-hidden">
-      {/* Dark-blue acoustic backdrop with soft dull-red wash when Maverick speaks */}
-      <div className="pointer-events-none absolute inset-0 z-0" aria-hidden="true">
-        <img
-          src={BACKDROP_IMAGE_SRC}
-          alt=""
-          referrerPolicy="no-referrer"
-          className="w-full h-full object-cover object-center opacity-35"
+    <div className="relative h-dvh w-full overflow-hidden bg-[#020508] text-[#E4F3FC] select-none">
+      {/* Optical ambient backdrop */}
+      <div
+        className="pointer-events-none absolute inset-0 z-0"
+        aria-hidden="true"
+      >
+        <div
+          className="absolute inset-0 opacity-18"
+          style={{
+            backgroundImage:
+              "linear-gradient(rgba(78,198,234,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(78,198,234,0.06) 1px, transparent 1px)",
+            backgroundSize: "64px 64px",
+          }}
         />
         <div
-          className={`absolute inset-0 transition-opacity duration-700 bg-[radial-gradient(circle_at_50%_46%,rgba(142,62,62,0.22)_0%,rgba(54,22,26,0.42)_48%,rgba(6,8,12,0.92)_100%)] ${
-            voice.state === "speaking" ? "opacity-100" : "opacity-0"
+          className={`absolute inset-0 transition-opacity duration-700 bg-[radial-gradient(circle_at_50%_54%,rgba(34,126,162,0.16)_0%,rgba(4,12,20,0.42)_44%,rgba(2,5,8,0.96)_100%)] ${
+            isSpeaking ? "opacity-0" : "opacity-100"
           }`}
         />
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_45%,rgba(6,10,18,0.42)_0%,rgba(6,10,18,0.82)_65%,rgba(6,10,18,0.96)_100%)]" />
+        <div
+          className={`absolute inset-0 transition-opacity duration-700 bg-[radial-gradient(circle_at_50%_54%,rgba(148,58,58,0.22)_0%,rgba(40,14,16,0.46)_46%,rgba(2,5,8,0.96)_100%)] ${
+            isSpeaking ? "opacity-100" : "opacity-0"
+          }`}
+        />
       </div>
 
-      {/* Sleek Single-Row Window Header with REAL Close (×) & Minimize (−) */}
-      <header className="relative z-20 h-14 px-4 lg:px-6 flex items-center justify-between gap-4 border-b border-[#1B283F]/80 bg-[#060A12]/80 backdrop-blur-md shrink-0">
-        {/* Left: Brand + Live Clock */}
-        <div className="flex items-center gap-4 min-w-0 shrink-0">
-          <button
-            type="button"
-            onClick={() => setActiveTab("command")}
-            className="font-display text-base font-semibold tracking-tight text-[#EAF2FB] cursor-pointer whitespace-nowrap"
-          >
-            Maverick
-          </button>
-          <span
-            className="hidden sm:inline-block h-4 w-px bg-[#1B283F]"
-            aria-hidden="true"
-          />
-          <div className="hidden sm:flex items-baseline gap-2 font-mono tabular-nums text-xs text-[#8EA3BE] whitespace-nowrap">
-            <span className="text-[#EAF2FB]">
-              {now.toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-              })}
-            </span>
-            <span className="text-[#5D728F]">
-              {now.toLocaleDateString([], {
-                weekday: "short",
-                month: "short",
-                day: "numeric",
-              })}
-            </span>
-          </div>
-        </div>
+      {/* Four subtle viewport corner L-brackets */}
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-3 left-3 z-20 w-7 h-7 border-t border-l transition-colors duration-500 ${bracketColor}`}
+      />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute top-3 right-3 z-20 w-7 h-7 border-t border-r transition-colors duration-500 ${bracketColor}`}
+      />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute bottom-3 left-3 z-20 w-7 h-7 border-b border-l transition-colors duration-500 ${bracketColor}`}
+      />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute bottom-3 right-3 z-20 w-7 h-7 border-b border-r transition-colors duration-500 ${bracketColor}`}
+      />
 
-        {/* Center: Clean Workspace Switcher */}
-        <nav
-          aria-label="Maverick workspaces"
-          className="flex items-center gap-1 sm:gap-2 overflow-x-auto no-scrollbar"
-        >
-          {NAV_ITEMS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`min-h-[36px] px-3 sm:px-3.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer relative ${
-                activeTab === item.id
-                  ? "text-[#EAF2FB]"
-                  : "text-[#8EA3BE] hover:text-[#EAF2FB]"
-              }`}
-            >
-              {item.label}
-              {activeTab === item.id && (
-                <span
-                  aria-hidden="true"
-                  className={`absolute left-3 right-3 -bottom-[9px] h-[2px] rounded-full transition-colors ${
-                    voice.state === "speaking" ? "bg-[#C97A76]" : "bg-[#3B9EFF]"
-                  }`}
-                />
-              )}
-            </button>
-          ))}
-        </nav>
-
-        {/* Right: Quiet Utilities + Real Close (×) */}
-        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setUsageOpen(true)}
-            title="Usage & Spend"
-            className="min-h-[36px] px-2.5 rounded-lg text-xs font-mono tabular-nums text-[#8EA3BE] hover:text-[#EAF2FB] hover:bg-[#111A2B] transition-colors cursor-pointer hidden md:inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Activity className="w-3.5 h-3.5 text-[#60B8FF]" />
-            <span>{usageTracker.sessionTotals.totalTokens.toLocaleString()}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setVoicePickerOpen(true)}
-            title="Change Voice"
-            className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-[#8EA3BE] hover:text-[#EAF2FB] hover:bg-[#111A2B] transition-colors cursor-pointer hidden md:inline-flex items-center whitespace-nowrap"
-          >
-            {selectedVoice}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setTranscriptOpen((prev) => !prev)}
-            aria-label="Toggle transcript"
-            title="Transcript"
-            className={`min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-              transcriptOpen
-                ? "text-[#EAF2FB] bg-[#14233B]"
-                : "text-[#8EA3BE] hover:text-[#EAF2FB] hover:bg-[#111A2B]"
-            }`}
-          >
-            <MessageSquare className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleFullscreen}
-            aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
-            title="Fullscreen (F)"
-            className="min-w-[36px] min-h-[36px] hidden sm:inline-flex items-center justify-center rounded-lg text-[#8EA3BE] hover:text-[#EAF2FB] hover:bg-[#111A2B] transition-colors cursor-pointer"
-          >
-            {isFullscreen ? (
-              <Minimize2 className="w-4 h-4" />
-            ) : (
-              <Maximize2 className="w-4 h-4" />
-            )}
-          </button>
-
-          {isElectron && bridge?.minimizeWindow && (
-            <button
-              type="button"
-              onClick={() => void bridge.minimizeWindow?.()}
-              aria-label="Minimize Maverick"
-              title="Minimize"
-              className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg text-[#8EA3BE] hover:text-[#EAF2FB] hover:bg-[#111A2B] transition-colors cursor-pointer"
-            >
-              <Minus className="w-4 h-4" />
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={handleCloseButton}
-            aria-label={isElectron ? "Close Maverick" : "Stop session"}
-            title={isElectron ? "Close Maverick" : "Stop session"}
-            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg text-[#8EA3BE] hover:text-[#F4C4BE] hover:bg-[#3A1E21] transition-colors cursor-pointer ml-0.5"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+      {/* Top-Center: Wide-tracked brand wordmark */}
+      <header className="pointer-events-none absolute top-5 inset-x-0 z-20 flex flex-col items-center text-center">
+        <h1 className="font-display text-base sm:text-xl font-medium tracking-[0.44em] text-[#EAF5FC] pl-[0.44em] whitespace-nowrap">
+          M.A.V.E.R.I.C.K.
+        </h1>
       </header>
 
-      {/* Main Content Stage + Collapsible Transcript Drawer */}
-      <div className="relative z-10 flex-1 min-h-0 flex">
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-          {activeTab === "command" && (
-            <main className="h-full min-h-0 grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)_272px] gap-4 p-4 lg:p-5 overflow-y-auto lg:overflow-hidden">
-              {/* LEFT RAIL: Live Weather + Host PC Status */}
-              <aside className="flex flex-col gap-4 min-h-0 order-2 lg:order-1">
-                {/* Live Weather Panel */}
-                <section className="rounded-2xl bg-[#0A101B]/85 border border-[#1B283F] p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-[#8EA3BE]">
-                      Weather
-                    </span>
-                    <div className="flex items-center gap-1">
+      {/* Top-Left: Compact MAVERICK SYSTEM readout */}
+      <aside
+        className={`hidden md:block absolute top-6 left-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${
+          isSpeaking ? "hud-frame-speaking" : ""
+        }`}
+      >
+        <p
+          className={`font-mono text-[10px] tracking-[0.22em] pb-2 mb-2 border-b ${
+            isSpeaking
+              ? "text-[#C79491] border-[#C97A76]/25"
+              : "text-[#6EA8C2] border-[#4EC6EA]/20"
+          }`}
+        >
+          MAVERICK SYSTEM
+        </p>
+        <dl className="space-y-1 font-mono text-[10px] tracking-[0.12em] tabular-nums">
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>MODE</dt>
+            <dd className={accentText}>{statusCode}</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>AUDIO IN</dt>
+            <dd className="text-[#D8EEFA]">{audioInStatus}</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>KICAD</dt>
+            <dd className="text-[#D8EEFA]">
+              {kicadArtifacts.length > 0
+                ? `${kicadArtifacts.length} READY`
+                : kicadInstalled
+                ? "LINKED"
+                : "STANDBY"}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>FREECAD</dt>
+            <dd className="text-[#D8EEFA]">
+              {freecadArtifacts.length > 0
+                ? `${freecadArtifacts.length} READY`
+                : freecadInstalled
+                ? "LINKED"
+                : "STANDBY"}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>TOKENS</dt>
+            <dd className="text-[#D8EEFA]">
+              {usageTracker.sessionTotals.totalTokens.toLocaleString()}
+            </dd>
+          </div>
+        </dl>
+      </aside>
+
+      {/* Bottom-Left: Compact TELEMETRY segmented LED bars */}
+      <aside
+        className={`hidden md:block absolute bottom-6 left-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${
+          isSpeaking ? "hud-frame-speaking" : ""
+        }`}
+      >
+        <p
+          className={`font-mono text-[10px] tracking-[0.22em] pb-2 mb-2.5 border-b ${
+            isSpeaking
+              ? "text-[#C79491] border-[#C97A76]/25"
+              : "text-[#6EA8C2] border-[#4EC6EA]/20"
+          }`}
+        >
+          TELEMETRY
+        </p>
+        <div className="space-y-2.5">
+          <SegmentedBar
+            label="PROCESSOR"
+            valuePct={cpuLoadPct}
+            speaking={isSpeaking}
+          />
+          <SegmentedBar
+            label="MEMORY"
+            valuePct={memPct}
+            speaking={isSpeaking}
+          />
+          <SegmentedBar
+            label="MIC GAIN"
+            valuePct={audioMeters.mic}
+            speaking={isSpeaking}
+          />
+          <SegmentedBar
+            label="VOICE OUT"
+            valuePct={audioMeters.out}
+            speaking={isSpeaking}
+          />
+        </div>
+      </aside>
+
+      {/* Top-Right: Clock + Date + South Africa location */}
+      <div className="hidden md:flex flex-col items-end text-right absolute top-6 right-14 z-20 max-w-[230px]">
+        <div className="flex items-baseline gap-1.5 leading-none font-mono tabular-nums">
+          <span className="text-[clamp(1.9rem,3vw,2.75rem)] font-light tracking-tight text-[#EAF5FC]">
+            {clock.time}
+          </span>
+          <span className={`text-xs tracking-[0.18em] ${dimText}`}>
+            {clock.period}
+          </span>
+        </div>
+        <p className={`mt-1.5 font-mono text-[9px] tracking-[0.15em] ${dimText}`}>
+          {formatDateUpper(now)}
+        </p>
+        <p className="mt-0.5 font-mono text-[10px] tracking-[0.16em] uppercase text-[#9DC5D9]">
+          {locationLabel}
+        </p>
+      </div>
+
+      {/* Quiet close button ONLY */}
+      <button
+        type="button"
+        onClick={handleCloseButton}
+        aria-label={isElectron ? "Close Maverick" : "Stop voice session"}
+        title={isElectron ? "Close Maverick" : "Stop session"}
+        className="absolute top-5 right-5 z-40 w-8 h-8 inline-flex items-center justify-center text-[#5A8AA1] hover:text-[#F0B4AE] transition-colors cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#70D9F5]/60"
+      >
+        <X className="w-4 h-4" />
+      </button>
+
+      {/* HERO CENTER: Huge Calibrated Geodesic Talking Globe (color indicates state — zero speech echo, zero instructions) */}
+      <main className="relative z-10 h-full w-full flex items-center justify-center pt-12 pb-4 px-4">
+        <VoiceField
+          state={voice.state}
+          muted={voice.muted}
+          isFullscreen={isFullscreen}
+          inputLevelRef={voice.inputLevelRef}
+          outputLevelRef={voice.outputLevelRef}
+          outputAnalyserRef={voice.outputAnalyserRef}
+          onActivate={handleOrbActivate}
+        />
+      </main>
+
+      {/* Voice-triggered chamfered overlay panel */}
+      {hudMode !== "standby" && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center p-4 pointer-events-none">
+          <section
+            aria-label={`${hudMode} HUD panel`}
+            className={`pointer-events-auto w-[min(680px,92vw)] max-h-[82dvh] overflow-y-auto quiet-scroll p-5 sm:p-6 hud-frame ${
+              isSpeaking ? "hud-frame-speaking" : ""
+            }`}
+          >
+            <div
+              className={`flex items-center justify-between gap-4 pb-3 mb-4 border-b ${
+                isSpeaking ? "border-[#C97A76]/25" : "border-[#4EC6EA]/25"
+              }`}
+            >
+              <p
+                className={`font-mono text-[11px] tracking-[0.28em] uppercase ${accentText}`}
+              >
+                [ • {hudMode} ]
+              </p>
+              <button
+                type="button"
+                onClick={() => setHudMode("standby")}
+                aria-label="Close panel"
+                className="text-[#5A8AA1] hover:text-[#E4F3FC] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {hudMode === "kicad" && (
+              <div className="space-y-4">
+                {latestKicad ? (
+                  <>
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-base font-medium text-[#EAF5FC]">
+                          {latestKicad.name}
+                        </h2>
+                        <p className="font-mono text-[10px] text-[#6EA8C2] mt-0.5">
+                          {latestKicad.filename}
+                          {latestKicad.savedPath
+                            ? ` · ${latestKicad.savedPath}`
+                            : ""}
+                        </p>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => {
-                          setCityDraft(city);
-                          setEditingCity((v) => !v);
-                        }}
-                        aria-label="Change city"
-                        title="Change city"
-                        className="w-7 h-7 rounded-md inline-flex items-center justify-center text-[#5D728F] hover:text-[#EAF2FB] hover:bg-[#142035] cursor-pointer"
+                        onClick={() =>
+                          triggerDownload(
+                            latestKicad.filename,
+                            latestKicad.content,
+                            "text/plain;charset=utf-8"
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 font-mono text-[10px] tracking-[0.14em] px-2.5 py-1.5 border border-[#4EC6EA]/40 text-[#8EE6FF] hover:bg-[#0D2130] cursor-pointer shrink-0"
                       >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void fetchWeather(city)}
-                        aria-label="Refresh weather"
-                        title="Refresh weather"
-                        className="w-7 h-7 rounded-md inline-flex items-center justify-center text-[#5D728F] hover:text-[#EAF2FB] hover:bg-[#142035] cursor-pointer"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${
-                            weatherLoading ? "animate-spin text-[#60B8FF]" : ""
-                          }`}
-                        />
+                        <Download className="w-3 h-3" />
+                        .KICAD_SCH
                       </button>
                     </div>
-                  </div>
 
-                  {editingCity && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const next = cityDraft.trim();
-                        if (!next) return;
-                        setCity(next);
-                        try {
-                          window.localStorage.setItem(CITY_STORAGE_KEY, next);
-                        } catch {}
-                        setEditingCity(false);
-                      }}
-                      className="flex gap-1.5"
-                    >
-                      <input
-                        type="text"
-                        value={cityDraft}
-                        onChange={(e) => setCityDraft(e.target.value)}
-                        placeholder="City name"
-                        autoFocus
-                        className="flex-1 min-w-0 min-h-[32px] px-2.5 rounded-lg bg-[#060A12] border border-[#1B283F] text-xs text-[#EAF2FB] focus:outline-none focus:border-[#3B9EFF]"
+                    <div className="bg-[#030A11] border border-[#214056]/80 p-3 flex items-center justify-center">
+                      <img
+                        src={svgToDataUri(latestKicad.svgPreview)}
+                        alt={`KiCad schematic preview for ${latestKicad.name}`}
+                        className="w-full max-h-[260px] object-contain"
                       />
-                      <button
-                        type="submit"
-                        className="min-h-[32px] px-2.5 rounded-lg bg-[#15243B] text-xs text-[#EAF2FB] hover:bg-[#1D3252] cursor-pointer"
-                      >
-                        Set
-                      </button>
-                    </form>
-                  )}
+                    </div>
 
-                  {weather ? (
-                    <>
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <p className="font-mono tabular-nums text-3xl font-medium text-[#EAF2FB] leading-none">
-                            {Math.round(weather.temperatureC)}°C
-                          </p>
-                          <p className="mt-1 text-xs text-[#EAF2FB]">
-                            {weather.location}
-                          </p>
-                          <p className="text-[11px] text-[#8EA3BE]">
-                            {weather.condition} · H:{Math.round(weather.highC)}° L:
-                            {Math.round(weather.lowC)}°
-                          </p>
-                        </div>
-                        <WeatherIcon condition={weather.condition} />
-                      </div>
+                    <p className="text-xs text-[#BBD7E6] leading-relaxed">
+                      {latestKicad.summary}
+                    </p>
 
-                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#8EA3BE] border-t border-[#1B283F]/75 pt-2.5">
-                        <span className="inline-flex items-center gap-1">
-                          <Wind className="w-3 h-3 text-[#60B8FF]" />
-                          {weather.windKmh} km/h
-                        </span>
-                        <span>RH {weather.humidity}%</span>
-                        <span>Feels {Math.round(weather.feelsLikeC)}°</span>
-                      </div>
-
-                      {weather.hourly.length > 0 && (
-                        <div className="grid grid-cols-5 gap-1 pt-1">
-                          {weather.hourly.map((h) => (
+                    {latestKicad.parts.length > 0 && (
+                      <div className="border-t border-[#214056]/70 pt-3">
+                        <p className="font-mono text-[9px] tracking-[0.22em] text-[#5F95AF] mb-2">
+                          BILL OF MATERIALS ({latestKicad.parts.length})
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 font-mono text-[10px]">
+                          {latestKicad.parts.slice(0, 12).map((part) => (
                             <div
-                              key={h.time}
-                              className="text-center font-mono tabular-nums"
+                              key={`${part.ref}-${part.value}`}
+                              className="flex items-center justify-between gap-2 text-[#B8D7E8] border-b border-[#162C3C]/60 pb-1"
                             >
-                              <p className="text-[10px] text-[#5D728F]">
-                                {h.time.slice(0, 2)}h
-                              </p>
-                              <p className="text-[11px] text-[#EAF2FB]">
-                                {Math.round(h.tempC)}°
-                              </p>
+                              <span className="text-[#70D9F5]">{part.ref}</span>
+                              <span className="truncate">{part.value}</span>
                             </div>
                           ))}
                         </div>
-                      )}
-                    </>
-                  ) : weatherError ? (
-                    <p className="text-xs text-[#F0A097]">{weatherError}</p>
-                  ) : (
-                    <p className="text-xs text-[#5D728F]">Loading live weather…</p>
-                  )}
-                </section>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <p className="py-8 text-center font-mono text-xs tracking-[0.18em] text-[#6EA8C2]">
+                    NO KICAD SCHEMATIC LOADED
+                  </p>
+                )}
+              </div>
+            )}
 
-                {/* Live Host System Status Panel */}
-                <section className="rounded-2xl bg-[#0A101B]/85 border border-[#1B283F] p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-[#8EA3BE]">
-                      System
-                    </span>
-                    <Monitor className="w-3.5 h-3.5 text-[#60B8FF]" />
-                  </div>
-
-                  {systemMetrics ? (
-                    <div className="space-y-3">
+            {hudMode === "freecad" && (
+              <div className="space-y-4">
+                {latestFreecad ? (
+                  <>
+                    <div className="flex items-start justify-between gap-3">
                       <div>
-                        <p className="text-sm font-medium text-[#EAF2FB] truncate">
-                          {systemMetrics.hostname}
-                        </p>
-                        <p className="text-[11px] text-[#5D728F] font-mono">
-                          {systemMetrics.platform} · {systemMetrics.cpuCores} cores · up{" "}
-                          {formatUptime(systemMetrics.uptimeSeconds)}
+                        <h2 className="font-display text-base font-medium text-[#EAF5FC]">
+                          {latestFreecad.name}
+                        </h2>
+                        <p className="font-mono text-[10px] text-[#6EA8C2] mt-0.5">
+                          {latestFreecad.filename}
+                          {latestFreecad.savedPath
+                            ? ` · ${latestFreecad.savedPath}`
+                            : ""}
                         </p>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerDownload(
+                            latestFreecad.filename,
+                            latestFreecad.content,
+                            "text/x-python;charset=utf-8"
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 font-mono text-[10px] tracking-[0.14em] px-2.5 py-1.5 border border-[#4EC6EA]/40 text-[#8EE6FF] hover:bg-[#0D2130] cursor-pointer shrink-0"
+                      >
+                        <Download className="w-3 h-3" />
+                        .FCMACRO
+                      </button>
+                    </div>
 
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
-                          <span className="text-[#8EA3BE]">Memory</span>
-                          <span className="text-[#EAF2FB]">
-                            {systemMetrics.memoryUsedGb} / {systemMetrics.memoryTotalGb} GB (
-                            {systemMetrics.memoryPercent}%)
-                          </span>
-                        </div>
-                        <div className="h-1.5 rounded-full bg-[#131F33] overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all duration-500 ${
-                              voice.state === "speaking"
-                                ? "bg-[#C97A76]"
-                                : "bg-[#3B9EFF]"
-                            }`}
-                            style={{ width: `${systemMetrics.memoryPercent}%` }}
-                          />
-                        </div>
+                    <div className="bg-[#030A11] border border-[#214056]/80 p-3 flex items-center justify-center">
+                      <img
+                        src={svgToDataUri(latestFreecad.svgPreview)}
+                        alt={`FreeCAD blueprint preview for ${latestFreecad.name}`}
+                        className="w-full max-h-[260px] object-contain"
+                      />
+                    </div>
+
+                    <p className="text-xs text-[#BBD7E6] leading-relaxed">
+                      {latestFreecad.summary}
+                    </p>
+
+                    <pre className="bg-[#03080E] border border-[#1E3B4E] p-3 font-mono text-[10px] text-[#9DD3EB] overflow-x-auto max-h-[160px] leading-relaxed">
+                      {latestFreecad.content.slice(0, 1200)}
+                    </pre>
+                  </>
+                ) : (
+                  <p className="py-8 text-center font-mono text-xs tracking-[0.18em] text-[#6EA8C2]">
+                    NO FREECAD MACRO LOADED
+                  </p>
+                )}
+              </div>
+            )}
+
+            {hudMode === "weather" && (
+              <div className="space-y-4">
+                {weather ? (
+                  <>
+                    <div className="flex items-end justify-between gap-4">
+                      <div>
+                        <p className="font-mono text-4xl font-light text-[#EAF5FC] tabular-nums">
+                          {Math.round(weather.temperatureC)}°C
+                        </p>
+                        <p className="font-mono text-xs tracking-[0.16em] uppercase text-[#8EC6DE] mt-1">
+                          {weather.location}
+                          {weather.country ? `, ${weather.country}` : ""}
+                        </p>
                       </div>
-
-                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums border-t border-[#1B283F]/75 pt-2.5 text-[#8EA3BE]">
-                        <span>Load (1m)</span>
-                        <span className="text-[#EAF2FB]">
-                          {systemMetrics.loadAvg1m.toFixed(2)}
-                        </span>
+                      <div className="text-right font-mono text-[10px] tracking-[0.14em] text-[#7FB0C7] space-y-1">
+                        <p className="text-[#D8EEFA] uppercase">
+                          {weather.condition}
+                        </p>
+                        <p>
+                          H {Math.round(weather.highC)}° · L{" "}
+                          {Math.round(weather.lowC)}°
+                        </p>
+                        <p>
+                          WIND {weather.windKmh} KM/H · RH {weather.humidity}%
+                        </p>
                       </div>
                     </div>
-                  ) : (
-                    <p className="text-xs text-[#5D728F]">Reading host status…</p>
-                  )}
-                </section>
-              </aside>
-
-              {/* CENTER STAGE: Geodesic Orb + Always-Visible Start/Stop Dock */}
-              <section className="min-h-0 flex flex-col items-center justify-between py-2 order-1 lg:order-2">
-                <div className="flex-1 min-h-0 flex flex-col items-center justify-center text-center">
-                  <VoiceField
-                    state={voice.state}
-                    muted={voice.muted}
-                    isFullscreen={isFullscreen}
-                    inputLevelRef={voice.inputLevelRef}
-                    outputLevelRef={voice.outputLevelRef}
-                    outputAnalyserRef={voice.outputAnalyserRef}
-                    onActivate={handlePrimaryAction}
-                  />
-
-                  <h1 className="mt-1 font-display text-[clamp(1.35rem,2.1vw,1.8rem)] font-semibold tracking-tight text-[#EAF2FB]">
-                    {stateHeadline}
-                  </h1>
-
-                  <div className="mt-1.5 min-h-[2.75rem] max-w-lg px-2 flex flex-col items-center justify-start gap-1">
-                    {voice.error ? (
-                      <p className="text-xs sm:text-sm text-[#F0A097] line-clamp-2">
-                        {voice.error}
-                      </p>
-                    ) : voice.isConnected ? (
-                      <>
-                        {userLine && (
-                          <p className="text-xs text-[#8EA3BE] line-clamp-1">
-                            “{userLine.trim()}”
-                          </p>
-                        )}
-                        {activeCaption ? (
-                          <p className="text-sm text-[#EAF2FB] line-clamp-2 leading-snug">
-                            {activeCaption.trim()}
-                          </p>
-                        ) : !userLine ? (
-                          <p className="text-xs sm:text-sm text-[#8EA3BE]">
-                            Ask for the weather, search the web, launch apps, or generate KiCad / FreeCAD files.
-                          </p>
-                        ) : null}
-                      </>
-                    ) : (
-                      <p className="text-xs sm:text-sm text-[#8EA3BE]">
-                        Voice command ready · Weather, live web search, PC control, KiCad &amp; FreeCAD
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {/* ALWAYS-VISIBLE Primary Dock + Compact Command Bar */}
-                <div className="w-full max-w-lg flex flex-col items-center gap-2.5 pt-2 shrink-0">
-                  <div className="flex items-center justify-center gap-2.5">
-                    {voice.state === "idle" || voice.state === "error" ? (
-                      <button
-                        type="button"
-                        onClick={() => void voice.start()}
-                        className="min-h-[48px] px-7 rounded-full bg-[#EAF2FB] text-[#060A12] hover:bg-[#60B8FF] font-medium text-sm inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#60B8FF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#060A12]"
-                      >
-                        <Mic className="w-4 h-4" />
-                        <span>
-                          {voice.state === "error" ? "Try again" : "Start talking"}
-                        </span>
-                      </button>
-                    ) : voice.state === "connecting" ? (
-                      <button
-                        type="button"
-                        onClick={voice.stop}
-                        className="min-h-[48px] px-7 rounded-full bg-[#111A2B] border border-[#223452] text-[#EAF2FB] hover:border-[#34507C] font-medium text-sm inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <Loader2 className="w-4 h-4 animate-spin text-[#60B8FF]" />
-                        <span>Cancel</span>
-                      </button>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={voice.toggleMute}
-                          aria-label={
-                            voice.muted ? "Unmute microphone" : "Mute microphone"
-                          }
-                          className={`min-w-[48px] min-h-[48px] rounded-full border inline-flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
-                            voice.muted
-                              ? "bg-[#122238] border-[#3B9EFF]/65 text-[#7EC8FF]"
-                              : "bg-[#0C121E] border-[#1B283F] text-[#EAF2FB] hover:border-[#3B9EFF]"
-                          }`}
-                        >
-                          {voice.muted ? (
-                            <MicOff className="w-4 h-4" />
-                          ) : (
-                            <Mic className="w-4 h-4" />
-                          )}
-                        </button>
-
-                        {voice.state === "speaking" && (
-                          <button
-                            type="button"
-                            onClick={voice.interrupt}
-                            className="min-h-[48px] px-5 rounded-full bg-[#0C121E] border border-[#1B283F] text-[#EAF2FB] hover:border-[#3B9EFF] font-medium text-sm inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
-                          >
-                            <Square className="w-3.5 h-3.5 fill-current text-[#C97A76]" />
-                            <span>Interrupt</span>
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={voice.stop}
-                          className="min-h-[48px] px-6 rounded-full bg-[#2A171A] border border-[#7E423F] text-[#F4C4BE] hover:bg-[#3A1E21] font-medium text-sm inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
-                        >
-                          <PhoneOff className="w-4 h-4" />
-                          <span>Stop</span>
-                        </button>
-                      </>
-                    )}
-                  </div>
-
-                  <form
-                    onSubmit={(e) => void handleQuickPromptSubmit(e)}
-                    className="w-full flex items-center gap-2"
-                  >
-                    <input
-                      type="text"
-                      value={quickPrompt}
-                      onChange={(e) => setQuickPrompt(e.target.value)}
-                      placeholder={
-                        voice.isConnected
-                          ? "Send a typed command to Maverick…"
-                          : "Ask anything (runs live web search) or press Space to talk…"
-                      }
-                      className="flex-1 min-w-0 min-h-[40px] px-3.5 rounded-xl bg-[#0A101B]/90 border border-[#1B283F] text-xs sm:text-sm text-[#EAF2FB] placeholder:text-[#5D728F] focus:outline-none focus:border-[#3B9EFF]"
-                    />
-                    <button
-                      type="submit"
-                      aria-label="Send command"
-                      className="min-w-[40px] min-h-[40px] rounded-xl bg-[#111A2B] border border-[#243552] text-[#EAF2FB] hover:border-[#3B9EFF] inline-flex items-center justify-center cursor-pointer shrink-0"
-                    >
-                      <Send className="w-4 h-4 text-[#60B8FF]" />
-                    </button>
-                  </form>
-
-                  <p className="text-[11px] text-[#5D728F] tracking-wide">
-                    Space to talk / mute · Esc to stop · Ctrl+Shift+M to summon
-                  </p>
-                </div>
-              </section>
-
-              {/* RIGHT RAIL: Quick Engineering Launch + Live Actions Feed */}
-              <aside className="flex flex-col gap-4 min-h-0 order-3">
-                {/* Quick Launch */}
-                <section className="rounded-2xl bg-[#0A101B]/85 border border-[#1B283F] p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-[#8EA3BE]">
-                      Quick Launch
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("desktop")}
-                      className="text-[11px] text-[#60B8FF] hover:underline cursor-pointer"
-                    >
-                      All apps
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    {QUICK_LAUNCH_APPS.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => void handleLaunchApp(item.label)}
-                        className="min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1B283F] hover:border-[#3B9EFF]/70 text-xs font-medium text-[#EAF2FB] text-left transition-colors cursor-pointer truncate"
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#1B283F]/75">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("engineering")}
-                      className="min-h-[34px] px-2.5 rounded-lg bg-[#101C2F] text-[11px] font-medium text-[#7EC8FF] hover:bg-[#172842] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Cpu className="w-3.5 h-3.5" />
-                      KiCad Studio
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("engineering")}
-                      className="min-h-[34px] px-2.5 rounded-lg bg-[#101C2F] text-[11px] font-medium text-[#7EC8FF] hover:bg-[#172842] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Box className="w-3.5 h-3.5" />
-                      FreeCAD
-                    </button>
-                  </div>
-                </section>
-
-                {/* Live Activity & Latest Intel */}
-                <section className="flex-1 min-h-0 rounded-2xl bg-[#0A101B]/85 border border-[#1B283F] p-4 flex flex-col gap-3">
-                  <div className="flex items-center justify-between shrink-0">
-                    <span className="text-xs font-medium text-[#8EA3BE]">
-                      Activity &amp; Intel
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("search")}
-                      className="text-[11px] text-[#60B8FF] hover:underline cursor-pointer inline-flex items-center gap-1"
-                    >
-                      <Globe className="w-3 h-3" />
-                      Web
-                    </button>
-                  </div>
-
-                  <div className="flex-1 min-h-0 overflow-y-auto quiet-scroll space-y-2.5 pr-1">
-                    {searches[0] && (
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab("search")}
-                        className="w-full text-left rounded-xl bg-[#060A12] border border-[#1B283F] hover:border-[#3B9EFF]/60 p-3 space-y-1 cursor-pointer"
-                      >
-                        <p className="text-[11px] font-medium text-[#7EC8FF] flex items-center gap-1">
-                          <ExternalLink className="w-3 h-3" />
-                          Latest search
-                        </p>
-                        <p className="text-xs text-[#EAF2FB] line-clamp-1 font-medium">
-                          {searches[0].query}
-                        </p>
-                        <p className="text-[11px] text-[#8EA3BE] line-clamp-3 leading-relaxed">
-                          {searches[0].answer}
-                        </p>
-                      </button>
-                    )}
-
-                    {voice.desktopActions.length > 0 ? (
-                      voice.desktopActions.slice(0, 6).map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-start gap-2 text-xs"
-                        >
-                          {item.executed ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-[#60B8FF] shrink-0 mt-0.5" />
-                          ) : (
-                            <Info className="w-3.5 h-3.5 text-[#8EA3BE] shrink-0 mt-0.5" />
-                          )}
-                          <div className="min-w-0">
-                            <p className="text-[#D4E2F2] leading-snug">
-                              {item.message}
+                    {weather.hourly.length > 0 && (
+                      <div className="grid grid-cols-5 gap-2 border-t border-[#214056]/70 pt-3 font-mono tabular-nums text-center">
+                        {weather.hourly.map((h) => (
+                          <div key={h.time} className="space-y-0.5">
+                            <p className="text-[10px] text-[#5F95AF]">
+                              {h.time}
                             </p>
-                            <p className="font-mono tabular-nums text-[10px] text-[#5D728F]">
-                              {new Date(item.timestamp).toLocaleTimeString([], {
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })}
+                            <p className="text-sm text-[#EAF5FC]">
+                              {Math.round(h.tempC)}°
+                            </p>
+                            <p className="text-[9px] text-[#78A6BD] truncate">
+                              {h.condition}
                             </p>
                           </div>
-                        </div>
-                      ))
-                    ) : !searches[0] ? (
-                      <div className="text-xs text-[#5D728F] leading-relaxed space-y-2">
-                        <p>Try asking Maverick:</p>
-                        <p className="text-[#8EA3BE]">
-                          “What&apos;s the weather in Cape Town?”
-                        </p>
-                        <p className="text-[#8EA3BE]">
-                          “Search the web for ESP32-S3 pinout.”
-                        </p>
-                        <p className="text-[#8EA3BE]">
-                          “Create a 5V regulator schematic in KiCad.”
-                        </p>
-                        <p className="text-[#8EA3BE]">
-                          “Make an enclosure macro in FreeCAD.”
-                        </p>
+                        ))}
                       </div>
-                    ) : null}
-                  </div>
-                </section>
-              </aside>
-            </main>
-          )}
+                    )}
+                  </>
+                ) : (
+                  <p className="font-mono text-xs text-[#6EA8C2] py-6 text-center">
+                    SYNCING WEATHER...
+                  </p>
+                )}
+              </div>
+            )}
 
-          {activeTab === "engineering" && (
-            <EngineeringStudio
-              desktopMode={Boolean(desktopStatus?.desktopMode)}
-              kicadArtifacts={kicadArtifacts}
-              freecadArtifacts={freecadArtifacts}
-              onKicadCreated={(a) => setKicadArtifacts((prev) => [a, ...prev].slice(0, 10))}
-              onFreecadCreated={(a) => setFreecadArtifacts((prev) => [a, ...prev].slice(0, 10))}
-              onNotify={showToast}
-            />
-          )}
+            {hudMode === "intel" && (
+              <div className="space-y-4">
+                {latestSearch ? (
+                  <>
+                    <div>
+                      <p className="font-mono text-[10px] tracking-[0.18em] text-[#6EA8C2] uppercase">
+                        {latestSearch.query}
+                      </p>
+                      <p className="mt-2 text-xs sm:text-sm text-[#E4F3FC] leading-relaxed">
+                        {latestSearch.answer}
+                      </p>
+                    </div>
+                    {latestSearch.sources.length > 0 && (
+                      <div className="border-t border-[#214056]/70 pt-3 space-y-1.5">
+                        {latestSearch.sources.slice(0, 6).map((src) => {
+                          const href = safeHttpUrl(src.url);
+                          if (!href) return null;
+                          return (
+                            <a
+                              key={href}
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center gap-2 font-mono text-[10px] text-[#84D8F5] hover:text-[#D8F5FF] truncate"
+                            >
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                              <span className="truncate">
+                                {src.title || href}
+                              </span>
+                            </a>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <p className="py-8 text-center font-mono text-xs tracking-[0.18em] text-[#6EA8C2]">
+                    NO SEARCH BRIEFING YET
+                  </p>
+                )}
+              </div>
+            )}
 
-          {activeTab === "search" && (
-            <SearchIntelView
-              entries={searches}
-              onNewSearch={handleSearchUpdate}
-            />
-          )}
+            {hudMode === "system" && (
+              <div className="space-y-4 font-mono text-[11px]">
+                {systemMetrics ? (
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 tabular-nums">
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>HOST</dt>
+                      <dd className="text-[#E4F3FC] truncate">
+                        {systemMetrics.hostname}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>OS</dt>
+                      <dd className="text-[#E4F3FC]">
+                        {systemMetrics.platform} ({systemMetrics.arch})
+                      </dd>
+                    </div>
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>CORES</dt>
+                      <dd className="text-[#E4F3FC]">
+                        {systemMetrics.cpuCores}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>LOAD (1M)</dt>
+                      <dd className="text-[#E4F3FC]">
+                        {systemMetrics.loadAvg1m.toFixed(2)}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>MEMORY</dt>
+                      <dd className="text-[#E4F3FC]">
+                        {systemMetrics.memoryUsedGb} /{" "}
+                        {systemMetrics.memoryTotalGb} GB
+                      </dd>
+                    </div>
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>UPTIME</dt>
+                      <dd className="text-[#E4F3FC]">
+                        {formatUptime(systemMetrics.uptimeSeconds)}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>APPS INDEXED</dt>
+                      <dd className="text-[#E4F3FC]">
+                        {desktopStatus?.apps.length ?? 0}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between border-b border-[#1A3446] pb-1">
+                      <dt className={dimText}>BUILD</dt>
+                      <dd className="text-[#E4F3FC]">
+                        {appVersion ? `v${appVersion}` : "WEB PREVIEW"}
+                      </dd>
+                    </div>
+                  </dl>
+                ) : (
+                  <p className="text-[#6EA8C2] py-6 text-center">
+                    READING HOST TELEMETRY...
+                  </p>
+                )}
+              </div>
+            )}
 
-          {activeTab === "desktop" && (
-            <DesktopHardwareView
-              status={desktopStatus}
-              devices={devices}
-              onAddDevice={(d) => setDevices((prev) => [d, ...prev])}
-              onRemoveDevice={(id) =>
-                setDevices((prev) => prev.filter((d) => d.id !== id))
-              }
-              onLaunchApp={handleLaunchApp}
-              onWindowAction={handleWindowAction}
-              onTriggerDevice={handleTriggerDevice}
-            />
-          )}
-        </div>
-
-        <TranscriptDrawer
-          open={transcriptOpen}
-          entries={voice.transcript}
-          isConnected={voice.isConnected}
-          onClose={() => setTranscriptOpen(false)}
-          onClear={voice.clearTranscript}
-          onSendText={voice.sendText}
-        />
-      </div>
-
-      <VoicePicker
-        open={voicePickerOpen}
-        voices={voices}
-        selectedVoice={selectedVoice}
-        isConnected={voice.isConnected}
-        onSelect={voice.switchVoice}
-        onClose={() => setVoicePickerOpen(false)}
-      />
-
-      <UsagePanel
-        open={usageOpen}
-        sessionTotals={usageTracker.sessionTotals}
-        todayTotals={usageTracker.todayTotals}
-        allTimeTotals={usageTracker.allTimeTotals}
-        rates={usageTracker.rates}
-        estimateCost={usageTracker.estimateCost}
-        onUpdateRates={usageTracker.updateRates}
-        onReset={usageTracker.resetUsage}
-        onClose={() => setUsageOpen(false)}
-      />
-
-      {activeNotice && (
-        <div
-          role="status"
-          className="fixed bottom-4 right-4 z-40 max-w-sm inline-flex items-start gap-2.5 rounded-xl bg-[#0F1727]/95 backdrop-blur-md border border-[#1B283F] px-4 py-3 text-sm text-[#EAF2FB]"
-        >
-          <Info className="w-4 h-4 text-[#60B8FF] shrink-0 mt-0.5" />
-          <span className="leading-snug">{activeNotice}</span>
+            {hudMode === "tokens" && (
+              <div className="grid grid-cols-3 gap-3 text-center font-mono tabular-nums">
+                <div className="border border-[#214056]/80 p-3 bg-[#030A11]">
+                  <p className={`text-[9px] tracking-[0.2em] ${dimText}`}>
+                    SESSION
+                  </p>
+                  <p className="text-lg text-[#EAF5FC] mt-1">
+                    {usageTracker.sessionTotals.totalTokens.toLocaleString()}
+                  </p>
+                  <p className="text-[10px] text-[#70D9F5] mt-0.5">
+                    $
+                    {usageTracker
+                      .estimateCost(usageTracker.sessionTotals)
+                      .toFixed(4)}
+                  </p>
+                </div>
+                <div className="border border-[#214056]/80 p-3 bg-[#030A11]">
+                  <p className={`text-[9px] tracking-[0.2em] ${dimText}`}>
+                    TODAY
+                  </p>
+                  <p className="text-lg text-[#EAF5FC] mt-1">
+                    {usageTracker.todayTotals.totalTokens.toLocaleString()}
+                  </p>
+                  <p className="text-[10px] text-[#70D9F5] mt-0.5">
+                    $
+                    {usageTracker
+                      .estimateCost(usageTracker.todayTotals)
+                      .toFixed(4)}
+                  </p>
+                </div>
+                <div className="border border-[#214056]/80 p-3 bg-[#030A11]">
+                  <p className={`text-[9px] tracking-[0.2em] ${dimText}`}>
+                    ALL TIME
+                  </p>
+                  <p className="text-lg text-[#EAF5FC] mt-1">
+                    {usageTracker.allTimeTotals.totalTokens.toLocaleString()}
+                  </p>
+                  <p className="text-[10px] text-[#70D9F5] mt-0.5">
+                    $
+                    {usageTracker
+                      .estimateCost(usageTracker.allTimeTotals)
+                      .toFixed(4)}
+                  </p>
+                </div>
+              </div>
+            )}
+          </section>
         </div>
       )}
+
+      {/* Brief system notice or error only (never repeated speech or instructions) */}
+      {(voice.error || notice) && (
+        <div className="pointer-events-none absolute bottom-5 inset-x-0 z-20 flex justify-center px-6">
+          <p
+            className={`font-mono text-[10px] tracking-[0.2em] uppercase truncate max-w-[60vw] ${
+              voice.error ? "text-[#E6A29C]" : accentText
+            }`}
+          >
+            {voice.error || notice}
+          </p>
+        </div>
+      )}
+
+      {/* Voice-only Transcript Drawer */}
+      <TranscriptDrawer
+        open={transcriptOpen}
+        entries={voice.transcript}
+        isConnected={voice.isConnected}
+        onClose={() => setTranscriptOpen(false)}
+        onClear={voice.clearTranscript}
+        onSendText={voice.sendText}
+      />
 
       <OfflineIndicator />
     </div>

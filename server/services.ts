@@ -87,7 +87,7 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 8000): Promise<unkn
 }
 
 export async function getLiveWeather(cityInput?: string): Promise<WeatherResult> {
-  const queryCity = (cityInput || "London").trim().slice(0, 80);
+  const queryCity = (cityInput || "Johannesburg").trim().slice(0, 80);
 
   const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
     queryCity

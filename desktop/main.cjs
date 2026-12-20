@@ -87,9 +87,9 @@ function ensureUserEnvTemplate() {
   return envPath;
 }
 
-function resolveGeminiApiKey() {
-  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim()) {
-    return process.env.GEMINI_API_KEY.trim();
+function resolveEnvVar(name) {
+  if (process.env[name] && process.env[name].trim()) {
+    return process.env[name].trim();
   }
 
   const candidateFiles = [
@@ -102,11 +102,15 @@ function resolveGeminiApiKey() {
 
   for (const filePath of candidateFiles) {
     const vars = parseEnvFile(filePath);
-    if (vars.GEMINI_API_KEY && vars.GEMINI_API_KEY.trim()) {
-      return vars.GEMINI_API_KEY.trim();
+    if (vars[name] && vars[name].trim()) {
+      return vars[name].trim();
     }
   }
   return "";
+}
+
+function resolveGeminiApiKey() {
+  return resolveEnvVar("GEMINI_API_KEY");
 }
 
 function openConfigFile() {
@@ -124,6 +128,17 @@ function sendUpdateStatus(payload) {
 function configureAutoUpdater() {
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+
+  const ghToken = resolveEnvVar("GH_TOKEN");
+  if (ghToken) {
+    autoUpdater.setFeedURL({
+      provider: "github",
+      owner: "industratech-arch",
+      repo: "Maverick",
+      private: true,
+      token: ghToken,
+    });
+  }
 
   autoUpdater.on("checking-for-update", () => {
     sendUpdateStatus({ status: "checking", version: app.getVersion() });
@@ -158,10 +173,14 @@ function configureAutoUpdater() {
   });
 
   autoUpdater.on("error", (err) => {
+    const raw = err?.message || "Unable to check for updates right now.";
+    const friendly = /404|releases\.atom|authentication token/i.test(raw)
+      ? "Could not reach GitHub Releases. Set repo to Public or add a read-only GH_TOKEN in your local .env file."
+      : raw.split("\n")[0].slice(0, 180);
     sendUpdateStatus({
       status: "error",
       version: app.getVersion(),
-      message: err?.message || "Unable to check for updates right now.",
+      message: friendly,
     });
   });
 
