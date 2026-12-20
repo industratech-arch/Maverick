@@ -1,12 +1,36 @@
 {
   "apps": [
     {
-      "id": "spotify",
-      "name": "Spotify",
-      "category": "Media",
-      "darwin": "Spotify",
-      "win32": "spotify",
-      "linux": "spotify"
+      "id": "kicad",
+      "name": "KiCad",
+      "category": "Engineering",
+      "darwin": "KiCad",
+      "win32": "kicad",
+      "linux": "kicad"
+    },
+    {
+      "id": "freecad",
+      "name": "FreeCAD",
+      "category": "Engineering",
+      "darwin": "FreeCAD",
+      "win32": "freecad",
+      "linux": "freecad"
+    },
+    {
+      "id": "arduino",
+      "name": "Arduino IDE",
+      "category": "Engineering",
+      "darwin": "Arduino IDE",
+      "win32": "arduino-ide",
+      "linux": "arduino"
+    },
+    {
+      "id": "blender",
+      "name": "Blender",
+      "category": "Engineering",
+      "darwin": "Blender",
+      "win32": "blender",
+      "linux": "blender"
     },
     {
       "id": "vscode",
@@ -25,12 +49,20 @@
       "linux": "google-chrome"
     },
     {
-      "id": "safari",
-      "name": "Safari",
+      "id": "edge",
+      "name": "Microsoft Edge",
       "category": "Browser",
-      "darwin": "Safari",
-      "win32": "",
-      "linux": ""
+      "darwin": "Microsoft Edge",
+      "win32": "msedge",
+      "linux": "microsoft-edge"
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "category": "Media",
+      "darwin": "Spotify",
+      "win32": "spotify",
+      "linux": "spotify"
     },
     {
       "id": "slack",
@@ -71,6 +103,22 @@
       "darwin": "Terminal",
       "win32": "wt",
       "linux": "x-terminal-emulator"
+    },
+    {
+      "id": "powershell",
+      "name": "PowerShell",
+      "category": "System",
+      "darwin": "",
+      "win32": "powershell",
+      "linux": ""
+    },
+    {
+      "id": "taskmgr",
+      "name": "Task Manager",
+      "category": "System",
+      "darwin": "Activity Monitor",
+      "win32": "taskmgr",
+      "linux": "gnome-system-monitor"
     },
     {
       "id": "files",

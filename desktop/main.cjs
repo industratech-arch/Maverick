@@ -196,6 +196,20 @@ function configureAutoUpdater() {
       autoUpdater.quitAndInstall();
     }
   });
+
+  ipcMain.handle("maverick:minimize-window", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.minimize();
+    }
+  });
+
+  ipcMain.handle("maverick:close-app", () => {
+    app.quit();
+  });
+
+  ipcMain.handle("maverick:open-config", () => {
+    openConfigFile();
+  });
 }
 
 function waitForServer(retries = 60) {

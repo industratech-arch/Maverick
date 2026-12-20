@@ -8,6 +8,9 @@ declare global {
       DesktopUpdateStatus | { ok: boolean } | undefined
     >;
     installUpdate: () => Promise<void>;
+    minimizeWindow?: () => Promise<void>;
+    closeApp?: () => Promise<void>;
+    openConfigFile?: () => Promise<void>;
     onUpdateStatus: (
       callback: (payload: DesktopUpdateStatus) => void
     ) => () => void;

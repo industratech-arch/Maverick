@@ -12,7 +12,21 @@ import {
   openDesktopApp,
   openSafeUrl,
   runMediaControl,
+  runSystemWindowAction,
+  saveAndOpenEngineeringFile,
 } from "./desktop/controller.ts";
+import {
+  getHostSystemStatus,
+  getLiveWeather,
+  runLiveWebSearch,
+  triggerLocalHardware,
+} from "./server/services.ts";
+import {
+  generateFreecadMacro,
+  generateKicadSchematic,
+  type FreecadTemplateId,
+  type KicadTemplateId,
+} from "./server/engineering.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,6 +36,16 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === "production";
+
+// Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  },
+});
 
 // Dedicated module-scope Live API client on v1beta (required for BidiGenerateContent & /voices).
 const liveAi = new GoogleGenAI({
@@ -49,49 +73,111 @@ const ALLOWED_VOICE_IDS = new Set(CURATED_VOICES.map((v) => v.id));
 
 const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
-    name: "clear_transcript",
+    name: "get_weather",
     description:
-      "Clears the conversation transcript displayed on the user's screen when the user asks to clear or reset the transcript or chat history.",
+      "Gets real-time current weather conditions, temperature, humidity, wind, and short forecast for any city or town when the user asks about the weather.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        city: {
+          type: Type.STRING,
+          description: "City or town name, e.g. London, Johannesburg, Austin, Tokyo.",
+        },
+      },
+      required: ["city"],
+    },
+  },
+  {
+    name: "web_search",
+    description:
+      "Searches the live web via Google Search for current news, facts, prices, component datasheets, specs, tutorials, sports scores, or anything up-to-date.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: "Concise search query.",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "get_system_info",
+    description:
+      "Gets live information about the host computer including current local time/date, hostname, OS, CPU cores, load, memory usage, and uptime.",
     parameters: {
       type: Type.OBJECT,
       properties: {},
     },
   },
   {
-    name: "set_transcript_panel",
+    name: "create_kicad_schematic",
     description:
-      "Opens or closes the conversation transcript panel on the user's screen when they ask to show, open, hide, or close the transcript.",
+      "Generates a real KiCad 8 schematic file (.kicad_sch) with a visual preview and opens it in KiCad when running on desktop. Use when the user asks to design or draw a circuit, PCB, or schematic.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        open: {
-          type: Type.BOOLEAN,
-          description: "True to show the transcript panel, false to hide it.",
+        template: {
+          type: Type.STRING,
+          description:
+            "One of: led_indicator, regulator_5v, relay_driver, esp32_header, custom.",
+        },
+        name: {
+          type: Type.STRING,
+          description: "Short project name (e.g. 'Status LED' or '5V Regulator').",
+        },
+        description: {
+          type: Type.STRING,
+          description: "Short circuit description, especially when template is custom.",
         },
       },
-      required: ["open"],
+      required: ["template"],
     },
   },
   {
-    name: "change_voice",
+    name: "create_freecad_macro",
     description:
-      "Switches the assistant speaking voice when the user explicitly asks to change or switch to a different voice.",
+      "Generates a real FreeCAD Python parametric macro (.FCMacro) with a blueprint preview and opens it in FreeCAD when running on desktop. Use when the user asks to model or draw a 3D part, enclosure, bracket, spacer, or mount.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        voiceName: {
+        template: {
           type: Type.STRING,
           description:
-            "One of: Zephyr, Charon, Aoede, Puck, Kore, Fenrir, Leda, Orus.",
+            "One of: enclosure, l_bracket, bearing_mount, hex_spacer, custom.",
+        },
+        name: {
+          type: Type.STRING,
+          description: "Short part name.",
+        },
+        description: {
+          type: Type.STRING,
+          description: "Part description and any desired dimensions in millimeters.",
         },
       },
-      required: ["voiceName"],
+      required: ["template"],
+    },
+  },
+  {
+    name: "window_action",
+    description:
+      "Performs safe desktop actions such as locking the computer or opening the Maverick Documents folder.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "One of: lock, open_documents.",
+        },
+      },
+      required: ["action"],
     },
   },
   {
     name: "open_desktop_app",
     description:
-      "Launches an allowlisted 3rd-party desktop application (such as Spotify, VS Code, Chrome, Slack, Discord, Terminal, Notes, Calculator, Calendar, Files, Notion, or Zoom) when the user asks to open or launch an app.",
+      "Launches an installed desktop application (including KiCad, FreeCAD, Arduino IDE, Blender, VS Code, Chrome, Edge, Spotify, Slack, Discord, Terminal, PowerShell, Task Manager, Files, Notes, Calculator, or any auto-detected Start Menu app).",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -137,21 +223,61 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "list_desktop_apps",
     description:
-      "Lists which 3rd-party desktop applications are allowed for voice launch on this computer.",
+      "Lists which desktop applications Maverick can launch on this computer.",
     parameters: {
       type: Type.OBJECT,
       properties: {},
     },
   },
+  {
+    name: "clear_transcript",
+    description:
+      "Clears the conversation transcript displayed on the user's screen.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "set_transcript_panel",
+    description:
+      "Opens or closes the conversation transcript panel on the user's screen.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        open: {
+          type: Type.BOOLEAN,
+          description: "True to show the transcript panel, false to hide it.",
+        },
+      },
+      required: ["open"],
+    },
+  },
+  {
+    name: "change_voice",
+    description:
+      "Switches the assistant speaking voice when the user explicitly asks to switch voices.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        voiceName: {
+          type: Type.STRING,
+          description:
+            "One of: Zephyr, Charon, Aoede, Puck, Kore, Fenrir, Leda, Orus.",
+        },
+      },
+      required: ["voiceName"],
+    },
+  },
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a calm, articulate, deeply natural voice assistant.",
-  "Speak smoothly and fluidly, as if having an effortless face-to-face conversation.",
-  "Keep spoken answers concise, direct, and easy to follow by ear — usually 1 to 3 short sentences unless the user asks for depth.",
-  "Never use markdown, bullet symbols, emojis, asterisks, or code formatting in your spoken replies.",
-  "If the user interrupts you, stop gracefully and respond to their new thought.",
-  "When the user gives a voice command to clear the transcript, show or hide the transcript, switch voices, open an app, open a website, or control media/volume, call the matching tool and confirm the actual tool result briefly and honestly in speech.",
+  "You are Maverick, a sharp, calm, capable fullscreen desktop command assistant built for real engineering and daily work.",
+  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, open_desktop_app for launching installed apps (including KiCad, FreeCAD, Arduino IDE, Blender, Chrome, VS Code, etc.), create_kicad_schematic for real .kicad_sch files, create_freecad_macro for real .FCMacro scripts, media_control, open_website, and window_action.",
+  "ALWAYS call the appropriate tool instead of saying you cannot check the weather, search the web, or control apps.",
+  "Speak naturally and concisely — usually 1 to 3 crisp sentences without markdown, bullet symbols, emojis, or asterisks.",
+  "If a tool runs in web preview mode instead of local desktop mode, state the actual tool result honestly and briefly.",
+  "If the user interrupts you, stop gracefully and respond to their new request.",
 ].join(" ");
 
 interface LiveSession {
@@ -182,15 +308,30 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
 function formatErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   if (/API_KEY_INVALID|API key not valid/i.test(raw)) {
-    return "The Gemini API key appears invalid. Please verify it in Settings > Secrets.";
+    return "The Gemini API key appears invalid. Please verify it in your .env configuration.";
   }
   if (/PERMISSION_DENIED|403/i.test(raw)) {
-    return "Permission denied by the Gemini API. Please check your key in Settings > Secrets.";
+    return "Permission denied by the Gemini API. Please check your key configuration.";
   }
   if (/RESOURCE_EXHAUSTED|429|quota/i.test(raw)) {
     return "Rate limit or quota reached for the Gemini API. Please wait a moment and try again.";
   }
   return raw || "Unable to connect to the live voice session.";
+}
+
+function isSameOriginLocalRequest(req: express.Request): boolean {
+  if (!isDesktopModeEnabled()) return true;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
+      (parsed.port === String(PORT) || !parsed.port)
+    );
+  } catch {
+    return false;
+  }
 }
 
 async function createApp() {
@@ -207,6 +348,146 @@ async function createApp() {
       platform: process.platform,
       apps: getDesktopApps(),
     });
+  });
+
+  app.get("/api/system/status", (_req, res) => {
+    res.json(getHostSystemStatus());
+  });
+
+  app.get("/api/weather", async (req, res) => {
+    const city = typeof req.query.city === "string" ? req.query.city : "London";
+    try {
+      const weather = await getLiveWeather(city);
+      res.json(weather);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not fetch weather.",
+      });
+    }
+  });
+
+  app.post("/api/search", async (req, res) => {
+    const query = typeof req.body?.query === "string" ? req.body.query : "";
+    try {
+      const result = await runLiveWebSearch(ai, query);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Web search failed.",
+      });
+    }
+  });
+
+  app.post("/api/desktop/launch", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, executed: false, message: "Forbidden origin." });
+      return;
+    }
+    const appName = typeof req.body?.appName === "string" ? req.body.appName : "";
+    const result = await openDesktopApp(appName);
+    res.json(result);
+  });
+
+  app.post("/api/desktop/window", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, executed: false, message: "Forbidden origin." });
+      return;
+    }
+    const action = typeof req.body?.action === "string" ? req.body.action : "";
+    const result = await runSystemWindowAction(action);
+    res.json(result);
+  });
+
+  app.post("/api/engineering/kicad", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const template = String(req.body?.template || "led_indicator") as KicadTemplateId;
+      const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+      const description =
+        typeof req.body?.description === "string" ? req.body.description : undefined;
+      const openInApp = Boolean(req.body?.openInApp);
+
+      const artifact = await generateKicadSchematic(ai, {
+        template,
+        name,
+        description,
+      });
+
+      if (openInApp && isDesktopModeEnabled()) {
+        const saved = await saveAndOpenEngineeringFile(
+          "kicad",
+          artifact.filename,
+          artifact.content,
+          true
+        );
+        artifact.savedPath = saved.savedPath;
+      }
+
+      res.json(artifact);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not generate KiCad schematic.",
+      });
+    }
+  });
+
+  app.post("/api/engineering/freecad", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const template = String(req.body?.template || "enclosure") as FreecadTemplateId;
+      const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+      const description =
+        typeof req.body?.description === "string" ? req.body.description : undefined;
+      const dimensions =
+        req.body?.dimensions && typeof req.body.dimensions === "object"
+          ? (req.body.dimensions as Record<string, number>)
+          : undefined;
+      const openInApp = Boolean(req.body?.openInApp);
+
+      const artifact = await generateFreecadMacro(ai, {
+        template,
+        name,
+        description,
+        dimensions,
+      });
+
+      if (openInApp && isDesktopModeEnabled()) {
+        const saved = await saveAndOpenEngineeringFile(
+          "freecad",
+          artifact.filename,
+          artifact.content,
+          true
+        );
+        artifact.savedPath = saved.savedPath;
+      }
+
+      res.json(artifact);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not generate FreeCAD macro.",
+      });
+    }
+  });
+
+  app.post("/api/hardware/trigger", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, executed: false, message: "Forbidden origin." });
+      return;
+    }
+    const url = typeof req.body?.url === "string" ? req.body.url : "";
+    const method = req.body?.method === "POST" ? "POST" : "GET";
+    const body = typeof req.body?.body === "string" ? req.body.body : undefined;
+    const result = await triggerLocalHardware(
+      { url, method, body },
+      isDesktopModeEnabled()
+    );
+    res.json(result);
   });
 
   if (!isProduction) {
@@ -229,7 +510,6 @@ async function createApp() {
     server,
     path: "/api/live",
     verifyClient: ({ origin }: { origin?: string }) => {
-      // In local desktop mode, reject cross-origin browser pages from driving OS tools.
       if (!isDesktopModeEnabled() || !origin) return true;
       try {
         const parsed = new URL(origin);
@@ -252,6 +532,27 @@ async function createApp() {
     let currentVoice = "Zephyr";
     let pendingMessages: ClientMessage[] = [];
 
+    const emitAction = (
+      name: string,
+      target: string | undefined,
+      ok: boolean,
+      executed: boolean,
+      message: string
+    ) => {
+      sendJson(clientWs, {
+        type: "desktopAction",
+        action: {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          target,
+          ok,
+          executed,
+          message,
+          timestamp: Date.now(),
+        },
+      });
+    };
+
     const cleanupSession = () => {
       sessionGeneration += 1;
       isReady = false;
@@ -262,7 +563,7 @@ async function createApp() {
         try {
           old.close();
         } catch {
-          // Ignore close errors on already-closed sessions.
+          // Ignore close errors.
         }
       }
     };
@@ -304,7 +605,7 @@ async function createApp() {
         sendJson(clientWs, {
           type: "error",
           message:
-            "GEMINI_API_KEY is not configured. Please add it in Settings > Secrets to enable live voice.",
+            "GEMINI_API_KEY is not configured. Add it in your .env file and restart Maverick.",
         });
         return;
       }
@@ -344,9 +645,7 @@ async function createApp() {
             systemInstruction: SYSTEM_INSTRUCTION,
           },
           callbacks: {
-            onopen: () => {
-              // Wait for setupComplete + session assignment before emitting ready.
-            },
+            onopen: () => {},
             onmessage: (message: LiveServerMessage) => {
               if (isClosing || myGen !== sessionGeneration) return;
 
@@ -430,27 +729,211 @@ async function createApp() {
                   const functionResponses = await Promise.all(
                     calls.map(async (call) => {
                       const args = (call.args ?? {}) as Record<string, unknown>;
-                      if (call.name === "clear_transcript") {
-                        sendJson(clientWs, { type: "command", name: "clear_transcript", args: {} });
+
+                      if (call.name === "get_weather") {
+                        const city = String(args.city ?? "London").trim();
+                        try {
+                          const weather = await getLiveWeather(city);
+                          sendJson(clientWs, { type: "weatherUpdate", weather });
+                          emitAction(
+                            "get_weather",
+                            weather.location,
+                            true,
+                            true,
+                            `Weather in ${weather.location}: ${weather.temperatureC}°C, ${weather.condition}.`
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: true,
+                              location: weather.location,
+                              temperatureC: weather.temperatureC,
+                              feelsLikeC: weather.feelsLikeC,
+                              condition: weather.condition,
+                              windKmh: weather.windKmh,
+                              humidity: weather.humidity,
+                              highC: weather.highC,
+                              lowC: weather.lowC,
+                            },
+                          };
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : "Weather lookup failed.";
+                          return { id: call.id, name: call.name, response: { ok: false, error: msg } };
+                        }
+                      }
+
+                      if (call.name === "web_search") {
+                        const query = String(args.query ?? "").trim();
+                        try {
+                          const search = await runLiveWebSearch(ai, query);
+                          sendJson(clientWs, { type: "searchUpdate", search });
+                          emitAction(
+                            "web_search",
+                            query,
+                            true,
+                            true,
+                            `Searched web: "${query}"`
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: true,
+                              answer: search.answer,
+                              sources: search.sources.map((s) => s.title).slice(0, 3),
+                            },
+                          };
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : "Web search failed.";
+                          return { id: call.id, name: call.name, response: { ok: false, error: msg } };
+                        }
+                      }
+
+                      if (call.name === "get_system_info") {
+                        const sys = getHostSystemStatus();
+                        const now = new Date();
+                        emitAction(
+                          "get_system_info",
+                          sys.hostname,
+                          true,
+                          true,
+                          `Checked system status (${sys.memoryPercent}% RAM used).`
+                        );
                         return {
                           id: call.id,
                           name: call.name,
-                          response: { ok: true, result: "Transcript cleared." },
+                          response: {
+                            ok: true,
+                            localTime: now.toLocaleTimeString(),
+                            localDate: now.toLocaleDateString(),
+                            hostname: sys.hostname,
+                            platform: sys.platform,
+                            cpuCores: sys.cpuCores,
+                            memoryUsedGb: sys.memoryUsedGb,
+                            memoryTotalGb: sys.memoryTotalGb,
+                            memoryPercent: sys.memoryPercent,
+                            uptimeHours: Math.round((sys.uptimeSeconds / 3600) * 10) / 10,
+                          },
                         };
                       }
+
+                      if (call.name === "create_kicad_schematic") {
+                        const template = String(args.template ?? "led_indicator") as KicadTemplateId;
+                        const name = args.name ? String(args.name) : undefined;
+                        const description = args.description ? String(args.description) : undefined;
+                        const artifact = await generateKicadSchematic(ai, {
+                          template,
+                          name,
+                          description,
+                        });
+                        let openNote = "Ready in the Engineering Studio for preview and download.";
+                        if (isDesktopModeEnabled()) {
+                          const saved = await saveAndOpenEngineeringFile(
+                            "kicad",
+                            artifact.filename,
+                            artifact.content,
+                            true
+                          );
+                          artifact.savedPath = saved.savedPath;
+                          openNote = saved.message;
+                        }
+                        sendJson(clientWs, {
+                          type: "engineeringArtifact",
+                          kind: "kicad",
+                          artifact,
+                        });
+                        emitAction(
+                          "create_kicad_schematic",
+                          artifact.filename,
+                          true,
+                          isDesktopModeEnabled(),
+                          `Created KiCad schematic ${artifact.filename}.`
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            filename: artifact.filename,
+                            title: artifact.name,
+                            summary: artifact.summary,
+                            result: openNote,
+                          },
+                        };
+                      }
+
+                      if (call.name === "create_freecad_macro") {
+                        const template = String(args.template ?? "enclosure") as FreecadTemplateId;
+                        const name = args.name ? String(args.name) : undefined;
+                        const description = args.description ? String(args.description) : undefined;
+                        const artifact = await generateFreecadMacro(ai, {
+                          template,
+                          name,
+                          description,
+                        });
+                        let openNote = "Ready in the Engineering Studio for preview and download.";
+                        if (isDesktopModeEnabled()) {
+                          const saved = await saveAndOpenEngineeringFile(
+                            "freecad",
+                            artifact.filename,
+                            artifact.content,
+                            true
+                          );
+                          artifact.savedPath = saved.savedPath;
+                          openNote = saved.message;
+                        }
+                        sendJson(clientWs, {
+                          type: "engineeringArtifact",
+                          kind: "freecad",
+                          artifact,
+                        });
+                        emitAction(
+                          "create_freecad_macro",
+                          artifact.filename,
+                          true,
+                          isDesktopModeEnabled(),
+                          `Created FreeCAD macro ${artifact.filename}.`
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            filename: artifact.filename,
+                            title: artifact.name,
+                            summary: artifact.summary,
+                            result: openNote,
+                          },
+                        };
+                      }
+
+                      if (call.name === "window_action") {
+                        const action = String(args.action ?? "").trim();
+                        const res = await runSystemWindowAction(action);
+                        emitAction("window_action", res.target || action, res.ok, res.executed, res.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: res.ok, executed: res.executed, result: res.message },
+                        };
+                      }
+
+                      if (call.name === "clear_transcript") {
+                        sendJson(clientWs, { type: "command", name: "clear_transcript", args: {} });
+                        return { id: call.id, name: call.name, response: { ok: true, result: "Transcript cleared." } };
+                      }
+
                       if (call.name === "set_transcript_panel") {
                         const open = Boolean(args.open);
-                        sendJson(clientWs, {
-                          type: "command",
-                          name: "set_transcript_panel",
-                          args: { open },
-                        });
+                        sendJson(clientWs, { type: "command", name: "set_transcript_panel", args: { open } });
                         return {
                           id: call.id,
                           name: call.name,
                           response: { ok: true, result: open ? "Transcript opened." : "Transcript hidden." },
                         };
                       }
+
                       if (call.name === "change_voice") {
                         const nextRaw = String(args.voiceName ?? "").trim();
                         const matched = CURATED_VOICES.find(
@@ -465,10 +948,7 @@ async function createApp() {
                           return {
                             id: call.id,
                             name: call.name,
-                            response: {
-                              ok: true,
-                              result: `Switching voice to ${matched.name}.`,
-                            },
+                            response: { ok: true, result: `Switching voice to ${matched.name}.` },
                           };
                         }
                         return {
@@ -480,89 +960,56 @@ async function createApp() {
                           },
                         };
                       }
+
                       if (call.name === "open_desktop_app") {
                         const appName = String(args.appName ?? "").trim();
                         const res = await openDesktopApp(appName);
-                        sendJson(clientWs, {
-                          type: "desktopAction",
-                          action: {
-                            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                            name: "open_desktop_app",
-                            target: res.target || appName,
-                            ok: res.ok,
-                            executed: res.executed,
-                            message: res.message,
-                            timestamp: Date.now(),
-                          },
-                        });
+                        emitAction("open_desktop_app", res.target || appName, res.ok, res.executed, res.message);
                         return {
                           id: call.id,
                           name: call.name,
                           response: { ok: res.ok, executed: res.executed, result: res.message },
                         };
                       }
+
                       if (call.name === "open_website") {
                         const url = String(args.url ?? "").trim();
                         const res = await openSafeUrl(url);
-                        sendJson(clientWs, {
-                          type: "desktopAction",
-                          action: {
-                            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                            name: "open_website",
-                            target: res.target || url,
-                            ok: res.ok,
-                            executed: res.executed,
-                            message: res.message,
-                            timestamp: Date.now(),
-                          },
-                        });
+                        emitAction("open_website", res.target || url, res.ok, res.executed, res.message);
                         return {
                           id: call.id,
                           name: call.name,
                           response: { ok: res.ok, executed: res.executed, result: res.message },
                         };
                       }
+
                       if (call.name === "media_control") {
                         const action = String(args.action ?? "").trim();
                         const res = await runMediaControl(action);
-                        sendJson(clientWs, {
-                          type: "desktopAction",
-                          action: {
-                            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                            name: "media_control",
-                            target: res.target || action,
-                            ok: res.ok,
-                            executed: res.executed,
-                            message: res.message,
-                            timestamp: Date.now(),
-                          },
-                        });
+                        emitAction("media_control", res.target || action, res.ok, res.executed, res.message);
                         return {
                           id: call.id,
                           name: call.name,
                           response: { ok: res.ok, executed: res.executed, result: res.message },
                         };
                       }
+
                       if (call.name === "list_desktop_apps") {
                         const apps = getDesktopApps();
-                        const names = apps.map((a) => a.name).join(", ");
+                        const names = apps.slice(0, 20).map((a) => a.name).join(", ");
                         return {
                           id: call.id,
                           name: call.name,
                           response: {
                             ok: true,
                             desktopMode: isDesktopModeEnabled(),
-                            result: isDesktopModeEnabled()
-                              ? `You can launch: ${names}.`
-                              : `In the local desktop app, you can launch: ${names}.`,
+                            count: apps.length,
+                            result: `Available apps include: ${names}.`,
                           },
                         };
                       }
-                      return {
-                        id: call.id,
-                        name: call.name,
-                        response: { ok: false, result: "Unknown command." },
-                      };
+
+                      return { id: call.id, name: call.name, response: { ok: false, result: "Unknown command." } };
                     })
                   );
 
@@ -579,10 +1026,7 @@ async function createApp() {
             },
             onerror: (err: unknown) => {
               if (isClosing || myGen !== sessionGeneration) return;
-              sendJson(clientWs, {
-                type: "error",
-                message: formatErrorMessage(err),
-              });
+              sendJson(clientWs, { type: "error", message: formatErrorMessage(err) });
             },
             onclose: (event: { code?: number; reason?: string }) => {
               if (isClosing || myGen !== sessionGeneration) return;
@@ -592,9 +1036,7 @@ async function createApp() {
               if (code && code !== 1000 && code !== 1001) {
                 sendJson(clientWs, {
                   type: "error",
-                  message:
-                    event?.reason ||
-                    `Voice session closed unexpectedly (code ${code}).`,
+                  message: event?.reason || `Voice session closed unexpectedly (code ${code}).`,
                 });
               } else {
                 sendJson(clientWs, { type: "closed" });
@@ -612,14 +1054,10 @@ async function createApp() {
           return;
         }
         session = connected;
-        // Now that session is assigned, emit ready immediately so no messages get dropped.
         emitReady();
       } catch (err) {
         if (myGen === sessionGeneration) {
-          sendJson(clientWs, {
-            type: "error",
-            message: formatErrorMessage(err),
-          });
+          sendJson(clientWs, { type: "error", message: formatErrorMessage(err) });
         }
       } finally {
         if (myGen === sessionGeneration) {

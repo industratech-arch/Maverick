@@ -7,9 +7,13 @@ import {
 } from "../audio/pcmAudio";
 import type {
   DesktopActionLog,
+  FreecadArtifact,
+  KicadArtifact,
+  SearchEntry,
   TranscriptEntry,
   TurnUsage,
   VoiceState,
+  WeatherData,
 } from "../types";
 
 const WORKLET_CODE = `
@@ -52,6 +56,9 @@ interface ServerEvent {
     | "command"
     | "desktopAction"
     | "usage"
+    | "weatherUpdate"
+    | "searchUpdate"
+    | "engineeringArtifact"
     | "closed"
     | "error";
   data?: string;
@@ -62,6 +69,10 @@ interface ServerEvent {
   args?: Record<string, unknown>;
   action?: DesktopActionLog;
   usage?: TurnUsage;
+  weather?: WeatherData;
+  search?: SearchEntry;
+  kind?: "kicad" | "freecad";
+  artifact?: KicadArtifact | FreecadArtifact;
 }
 
 interface UseLiveVoiceOptions {
@@ -69,6 +80,12 @@ interface UseLiveVoiceOptions {
   onVoiceChange: (nextVoice: string) => void;
   onTranscriptPanelCommand: (open: boolean) => void;
   onUsage?: (usage: TurnUsage) => void;
+  onWeatherUpdate?: (weather: WeatherData) => void;
+  onSearchUpdate?: (search: SearchEntry) => void;
+  onEngineeringArtifact?: (
+    kind: "kicad" | "freecad",
+    artifact: KicadArtifact | FreecadArtifact
+  ) => void;
 }
 
 export function useLiveVoice({
@@ -76,6 +93,9 @@ export function useLiveVoice({
   onVoiceChange,
   onTranscriptPanelCommand,
   onUsage,
+  onWeatherUpdate,
+  onSearchUpdate,
+  onEngineeringArtifact,
 }: UseLiveVoiceOptions) {
   const [state, setState] = useState<VoiceState>("idle");
   const [muted, setMuted] = useState(false);
@@ -108,10 +128,22 @@ export function useLiveVoice({
   const workletUrlRef = useRef<string | null>(null);
   const isUserEndingRef = useRef(false);
   const onUsageRef = useRef(onUsage);
+  const onWeatherUpdateRef = useRef(onWeatherUpdate);
+  const onSearchUpdateRef = useRef(onSearchUpdate);
+  const onEngineeringArtifactRef = useRef(onEngineeringArtifact);
 
   useEffect(() => {
     onUsageRef.current = onUsage;
   }, [onUsage]);
+  useEffect(() => {
+    onWeatherUpdateRef.current = onWeatherUpdate;
+  }, [onWeatherUpdate]);
+  useEffect(() => {
+    onSearchUpdateRef.current = onSearchUpdate;
+  }, [onSearchUpdate]);
+  useEffect(() => {
+    onEngineeringArtifactRef.current = onEngineeringArtifact;
+  }, [onEngineeringArtifact]);
 
   useEffect(() => {
     voiceRef.current = voiceName;
@@ -498,6 +530,21 @@ export function useLiveVoice({
 
         if (msg.type === "usage" && msg.usage) {
           onUsageRef.current?.(msg.usage);
+          return;
+        }
+
+        if (msg.type === "weatherUpdate" && msg.weather) {
+          onWeatherUpdateRef.current?.(msg.weather);
+          return;
+        }
+
+        if (msg.type === "searchUpdate" && msg.search) {
+          onSearchUpdateRef.current?.(msg.search);
+          return;
+        }
+
+        if (msg.type === "engineeringArtifact" && msg.kind && msg.artifact) {
+          onEngineeringArtifactRef.current?.(msg.kind, msg.artifact);
           return;
         }
 

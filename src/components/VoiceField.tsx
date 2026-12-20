@@ -641,15 +641,15 @@ export function VoiceField({
       : "Mute microphone";
 
   const sizeClass = isFullscreen
-    ? "w-[320px] h-[320px] sm:w-[460px] sm:h-[460px] lg:w-[560px] lg:h-[560px]"
-    : "w-[300px] h-[300px] sm:w-[410px] sm:h-[410px] lg:w-[480px] lg:h-[480px]";
+    ? "w-[min(430px,49vh,82vw)] h-[min(430px,49vh,82vw)]"
+    : "w-[min(370px,44vh,78vw)] h-[min(370px,44vh,78vw)]";
 
   return (
     <button
       type="button"
       onClick={onActivate}
       aria-label={ariaLabel}
-      className={`group relative flex items-center justify-center ${sizeClass} rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[#48C0E0]/70 focus-visible:ring-offset-4 focus-visible:ring-offset-[#060A12] cursor-pointer transition-transform duration-300 active:scale-[0.985]`}
+      className={`group relative flex items-center justify-center shrink-0 ${sizeClass} rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[#48C0E0]/70 focus-visible:ring-offset-4 focus-visible:ring-offset-[#060A12] cursor-pointer transition-transform duration-300 active:scale-[0.985]`}
     >
       <canvas
         ref={canvasRef}

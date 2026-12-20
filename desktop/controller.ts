@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,6 +14,8 @@ export interface DesktopAppEntry {
   darwin: string;
   win32: string;
   linux: string;
+  source?: "curated" | "discovered";
+  shortcutPath?: string;
 }
 
 export interface DesktopActionResult {
@@ -20,6 +23,7 @@ export interface DesktopActionResult {
   message: string;
   executed: boolean;
   target?: string;
+  savedPath?: string;
 }
 
 export type MediaCommand =
@@ -59,37 +63,124 @@ function loadAppCatalog(): DesktopAppEntry[] {
     const raw = fs.readFileSync(configPath, "utf8");
     const parsed = JSON.parse(raw) as { apps?: DesktopAppEntry[] };
     if (!Array.isArray(parsed.apps)) return [];
-    return parsed.apps.filter(
-      (item): item is DesktopAppEntry =>
-        typeof item?.id === "string" &&
-        typeof item?.name === "string" &&
-        typeof item?.category === "string"
-    );
+    return parsed.apps
+      .filter(
+        (item): item is DesktopAppEntry =>
+          typeof item?.id === "string" &&
+          typeof item?.name === "string" &&
+          typeof item?.category === "string"
+      )
+      .map((item) => ({ ...item, source: "curated" as const }));
   } catch {
     return [];
   }
+}
+
+let cachedDiscovered: { at: number; apps: DesktopAppEntry[] } | null = null;
+
+function walkShortcuts(dir: string, ext: string, out: DesktopAppEntry[], maxDepth = 3, depth = 0) {
+  if (depth > maxDepth || out.length >= 160) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (out.length >= 160) break;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkShortcuts(full, ext, out, maxDepth, depth + 1);
+    } else if (entry.name.toLowerCase().endsWith(ext)) {
+      const base = entry.name.slice(0, -ext.length).trim();
+      if (!base || /uninstall|readme|help|manual|website|updater/i.test(base)) continue;
+      const id = base.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+      if (!id) continue;
+      out.push({
+        id,
+        name: base,
+        category: "Installed",
+        darwin: ext === ".app" ? base : "",
+        win32: ext === ".lnk" ? full : "",
+        linux: ext === ".desktop" ? base : "",
+        source: "discovered",
+        shortcutPath: full,
+      });
+    }
+  }
+}
+
+function scanInstalledApps(): DesktopAppEntry[] {
+  if (!isDesktopModeEnabled()) return [];
+  const now = Date.now();
+  if (cachedDiscovered && now - cachedDiscovered.at < 60_000) {
+    return cachedDiscovered.apps;
+  }
+
+  const found: DesktopAppEntry[] = [];
+  if (process.platform === "win32") {
+    const dirs = [
+      path.join(process.env.ProgramData || "C:\\ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"),
+      path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs"),
+      path.join(os.homedir(), "Desktop"),
+    ].filter(Boolean);
+    for (const d of dirs) walkShortcuts(d, ".lnk", found, 3);
+  } else if (process.platform === "darwin") {
+    walkShortcuts("/Applications", ".app", found, 1);
+    walkShortcuts(path.join(os.homedir(), "Applications"), ".app", found, 1);
+  } else {
+    walkShortcuts("/usr/share/applications", ".desktop", found, 1);
+  }
+
+  const deduped = new Map<string, DesktopAppEntry>();
+  for (const app of found) {
+    if (!deduped.has(app.id)) deduped.set(app.id, app);
+  }
+  const list = Array.from(deduped.values()).sort((a, b) => a.name.localeCompare(b.name));
+  cachedDiscovered = { at: now, apps: list };
+  return list;
 }
 
 export function isDesktopModeEnabled(): boolean {
   return process.env.MAVERICK_DESKTOP_MODE === "true";
 }
 
-export function getDesktopApps(): Array<{ id: string; name: string; category: string }> {
+function getAllAvailableApps(): DesktopAppEntry[] {
+  const curated = loadAppCatalog();
+  const discovered = scanInstalledApps();
+  const seen = new Set(curated.map((a) => a.id.toLowerCase()));
+  const merged = [...curated];
+  for (const item of discovered) {
+    if (!seen.has(item.id.toLowerCase())) {
+      seen.add(item.id.toLowerCase());
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+export function getDesktopApps(): Array<{
+  id: string;
+  name: string;
+  category: string;
+  source?: "curated" | "discovered";
+}> {
   const platform = process.platform;
-  return loadAppCatalog()
+  return getAllAvailableApps()
     .filter((app) => {
       if (platform === "darwin") return Boolean(app.darwin);
       if (platform === "win32") return Boolean(app.win32);
       if (platform === "linux") return Boolean(app.linux);
       return true;
     })
-    .map(({ id, name, category }) => ({ id, name, category }));
+    .map(({ id, name, category, source }) => ({ id, name, category, source }));
 }
 
-function findAllowlistedApp(query: string): DesktopAppEntry | undefined {
+function findAvailableApp(query: string): DesktopAppEntry | undefined {
   const normalized = query.trim().toLowerCase();
   if (!normalized) return undefined;
-  const catalog = loadAppCatalog();
+  const catalog = getAllAvailableApps();
   return (
     catalog.find((app) => app.id.toLowerCase() === normalized) ||
     catalog.find((app) => app.name.toLowerCase() === normalized) ||
@@ -120,15 +211,16 @@ function validateSafeWebUrl(rawUrl: string): string | null {
 }
 
 export async function openDesktopApp(requestedApp: string): Promise<DesktopActionResult> {
-  const app = findAllowlistedApp(requestedApp);
+  const app = findAvailableApp(requestedApp);
   if (!app) {
     const names = loadAppCatalog()
+      .slice(0, 12)
       .map((a) => a.name)
       .join(", ");
     return {
       ok: false,
       executed: false,
-      message: `"${requestedApp}" is not in your allowed apps list. Allowed apps: ${names}.`,
+      message: `"${requestedApp}" was not found in your installed apps list. Try: ${names}.`,
     };
   }
 
@@ -137,7 +229,7 @@ export async function openDesktopApp(requestedApp: string): Promise<DesktopActio
       ok: false,
       executed: false,
       target: app.name,
-      message: `Preview mode cannot control your computer directly. Run the included desktop app locally to open ${app.name}.`,
+      message: `Preview mode cannot control your computer directly. Open Maverick Desktop to launch ${app.name}.`,
     };
   }
 
@@ -189,7 +281,7 @@ export async function openSafeUrl(rawUrl: string): Promise<DesktopActionResult> 
       ok: false,
       executed: false,
       target: safeUrl,
-      message: `Preview mode cannot launch your desktop browser directly. Run the local desktop app to open ${safeUrl}.`,
+      message: `Preview mode cannot launch your desktop browser directly. Open Maverick Desktop to open ${safeUrl}.`,
     };
   }
 
@@ -242,7 +334,8 @@ export async function runMediaControl(command: string): Promise<DesktopActionRes
       ok: false,
       executed: false,
       target: normalized,
-      message: `Preview mode cannot control system media. Run the local desktop app to adjust playback or volume.`,
+      message:
+        "Preview mode cannot control system media. Open Maverick Desktop to adjust playback or volume.",
     };
   }
 
@@ -297,6 +390,141 @@ export async function runMediaControl(command: string): Promise<DesktopActionRes
       executed: false,
       target: normalized,
       message: `Could not execute ${normalized.replace("_", " ")} on this system.`,
+    };
+  }
+}
+
+export async function runSystemWindowAction(
+  action: string
+): Promise<DesktopActionResult> {
+  const normalized = action.trim().toLowerCase();
+  if (!isDesktopModeEnabled()) {
+    return {
+      ok: false,
+      executed: false,
+      target: normalized,
+      message: "Preview mode cannot lock or manage your desktop windows.",
+    };
+  }
+
+  try {
+    if (normalized === "lock") {
+      if (process.platform === "win32") {
+        await runExecFile("rundll32.exe", ["user32.dll,LockWorkStation"]);
+      } else if (process.platform === "darwin") {
+        await runExecFile("pmset", ["displaysleepnow"]);
+      } else {
+        await runExecFile("loginctl", ["lock-session"]);
+      }
+      return { ok: true, executed: true, target: "lock", message: "Locked computer." };
+    }
+
+    if (normalized === "open_documents") {
+      const docsDir = path.join(os.homedir(), "Documents", "Maverick");
+      fs.mkdirSync(docsDir, { recursive: true });
+      if (process.platform === "win32") {
+        await runExecFile("explorer.exe", [docsDir]);
+      } else if (process.platform === "darwin") {
+        await runExecFile("open", [docsDir]);
+      } else {
+        await runExecFile("xdg-open", [docsDir]);
+      }
+      return {
+        ok: true,
+        executed: true,
+        target: docsDir,
+        message: "Opened Maverick project folder.",
+      };
+    }
+
+    return {
+      ok: false,
+      executed: false,
+      message: "Supported actions: lock, open_documents.",
+    };
+  } catch {
+    return {
+      ok: false,
+      executed: false,
+      message: `Could not run window action "${normalized}".`,
+    };
+  }
+}
+
+export async function saveAndOpenEngineeringFile(
+  kind: "kicad" | "freecad",
+  rawFilename: string,
+  content: string,
+  openInApp: boolean
+): Promise<DesktopActionResult> {
+  if (!isDesktopModeEnabled()) {
+    return {
+      ok: false,
+      executed: false,
+      message: `Download the ${kind === "kicad" ? ".kicad_sch" : ".FCMacro"} file here, or open Maverick Desktop to save & launch directly inside ${kind === "kicad" ? "KiCad" : "FreeCAD"}.`,
+    };
+  }
+
+  const ext = kind === "kicad" ? ".kicad_sch" : ".FCMacro";
+  const baseName = path
+    .basename(rawFilename, ext)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48) || `maverick_${kind}`;
+
+  const baseDir = path.resolve(
+    os.homedir(),
+    "Documents",
+    "Maverick",
+    kind === "kicad" ? "KiCad" : "FreeCAD"
+  );
+  fs.mkdirSync(baseDir, { recursive: true });
+
+  const targetPath = path.resolve(baseDir, `${baseName}${ext}`);
+  if (!targetPath.startsWith(baseDir + path.sep)) {
+    return {
+      ok: false,
+      executed: false,
+      message: "Invalid engineering file path.",
+    };
+  }
+
+  fs.writeFileSync(targetPath, content, "utf8");
+
+  if (!openInApp) {
+    return {
+      ok: true,
+      executed: true,
+      target: baseName + ext,
+      savedPath: targetPath,
+      message: `Saved ${baseName}${ext} to Documents/Maverick/${kind === "kicad" ? "KiCad" : "FreeCAD"}.`,
+    };
+  }
+
+  try {
+    if (process.platform === "win32") {
+      await runExecFile("explorer.exe", [targetPath]);
+    } else if (process.platform === "darwin") {
+      const appName = kind === "kicad" ? "KiCad" : "FreeCAD";
+      await runExecFile("open", ["-a", appName, targetPath]);
+    } else {
+      await runExecFile(kind === "kicad" ? "kicad" : "freecad", [targetPath]);
+    }
+    return {
+      ok: true,
+      executed: true,
+      target: baseName + ext,
+      savedPath: targetPath,
+      message: `Saved and opened ${baseName}${ext} in ${kind === "kicad" ? "KiCad" : "FreeCAD"}.`,
+    };
+  } catch {
+    return {
+      ok: true,
+      executed: true,
+      target: baseName + ext,
+      savedPath: targetPath,
+      message: `Saved ${baseName}${ext}, but could not launch ${kind === "kicad" ? "KiCad" : "FreeCAD"} automatically.`,
     };
   }
 }

@@ -11,6 +11,12 @@ export type VoiceState =
   | "speaking"
   | "error";
 
+export type WorkspaceTab =
+  | "command"
+  | "engineering"
+  | "search"
+  | "desktop";
+
 export interface TranscriptEntry {
   id: string;
   role: "user" | "assistant";
@@ -23,6 +29,7 @@ export interface DesktopAppInfo {
   id: string;
   name: string;
   category: string;
+  source?: "curated" | "discovered";
 }
 
 export interface DesktopStatus {
@@ -86,3 +93,78 @@ export interface DesktopUpdateStatus {
   message?: string;
 }
 
+export interface WeatherData {
+  location: string;
+  country?: string;
+  temperatureC: number;
+  feelsLikeC: number;
+  humidity: number;
+  windKmh: number;
+  condition: string;
+  isDay: boolean;
+  highC: number;
+  lowC: number;
+  hourly: Array<{ time: string; tempC: number; condition: string }>;
+  updatedAt: number;
+}
+
+export interface SearchSource {
+  title: string;
+  url: string;
+}
+
+export interface SearchEntry {
+  query: string;
+  answer: string;
+  sources: SearchSource[];
+  timestamp: number;
+}
+
+export interface SystemMetrics {
+  hostname: string;
+  platform: string;
+  arch: string;
+  osRelease: string;
+  cpuModel: string;
+  cpuCores: number;
+  loadAvg1m: number;
+  memoryTotalGb: number;
+  memoryUsedGb: number;
+  memoryPercent: number;
+  uptimeSeconds: number;
+  timestamp: number;
+}
+
+export interface KicadArtifact {
+  id: string;
+  name: string;
+  filename: string;
+  template: string;
+  summary: string;
+  content: string;
+  parts: Array<{ ref: string; value: string; footprint: string }>;
+  svgPreview: string;
+  savedPath?: string;
+  timestamp: number;
+}
+
+export interface FreecadArtifact {
+  id: string;
+  name: string;
+  filename: string;
+  template: string;
+  summary: string;
+  content: string;
+  dimensions: Record<string, number>;
+  svgPreview: string;
+  savedPath?: string;
+  timestamp: number;
+}
+
+export interface HardwareDevice {
+  id: string;
+  name: string;
+  url: string;
+  method: "GET" | "POST";
+  body?: string;
+}
