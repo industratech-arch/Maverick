@@ -191,12 +191,23 @@ export async function runLiveWebSearch(
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
 
-  const interaction = await ai.interactions.create({
-    model: "gemini-helium",
-    input: `Answer concisely and factually in 2 to 4 clear sentences with exact figures or dates when relevant. Query: ${query}`,
-    tools: [{ type: "google_search" }],
-    store: false,
-  });
+  let interaction;
+  try {
+    interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      input: `Answer concisely and factually in 2 to 4 clear sentences with exact figures or dates when relevant. Query: ${query}`,
+      tools: [{ type: "google_search" }],
+      store: false,
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/429|RESOURCE_EXHAUSTED|quota/i.test(raw)) {
+      throw new Error(
+        "Gemini Search quota reached right now. Ask me to open the search in Google Chrome instead."
+      );
+    }
+    throw err;
+  }
 
   const seenUrls = new Set<string>();
   const sources: SearchSource[] = [];

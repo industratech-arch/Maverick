@@ -9,22 +9,41 @@ export type KicadTemplateId =
   | "custom";
 
 export type FreecadTemplateId =
+  | "cube"
+  | "box"
+  | "cylinder"
+  | "tube"
+  | "plate"
+  | "sphere"
   | "enclosure"
   | "l_bracket"
   | "bearing_mount"
   | "hex_spacer"
   | "custom";
 
+export interface KicadPart {
+  ref: string;
+  value: string;
+  footprint: string;
+  lib?: string;
+  notes?: string;
+}
+
 export interface KicadArtifact {
   id: string;
   name: string;
   filename: string;
+  svgFilename: string;
+  bomFilename: string;
   template: KicadTemplateId;
   summary: string;
   content: string;
+  bomCsv: string;
   parts: Array<{ ref: string; value: string; footprint: string }>;
   svgPreview: string;
   savedPath?: string;
+  svgPath?: string;
+  bomPath?: string;
   timestamp: number;
 }
 
@@ -62,9 +81,165 @@ function escapeXml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function buildKicadHeader(title: string): string {
+function csvCell(value: string | number): string {
+  const s = String(value ?? "");
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function buildBomCsv(parts: KicadPart[], title: string): string {
+  const header = ["Reference", "Value", "Quantity", "Footprint", "Symbol", "Notes"];
+  const rows = parts.map((p) =>
+    [p.ref, p.value, 1, p.footprint, p.lib || "", p.notes || title]
+      .map(csvCell)
+      .join(",")
+  );
+  return [header.join(","), ...rows].join("\r\n") + "\r\n";
+}
+
+// ---------------------------------------------------------------------------
+// KiCad 8/9 Embedded lib_symbols (so KiCad renders REAL shapes, not `??` boxes)
+// ---------------------------------------------------------------------------
+function kicadPin(
+  type: "passive" | "power_in" | "power_out" | "input" | "output",
+  x: number,
+  y: number,
+  angle: number,
+  len: number,
+  name: string,
+  num: string
+): string {
+  return [
+    `        (pin ${type} line (at ${x} ${y} ${angle}) (length ${len})`,
+    `          (name "${name}" (effects (font (size 1.0 1.0))))`,
+    `          (number "${num}" (effects (font (size 1.0 1.0))))`,
+    `        )`,
+  ].join("\n");
+}
+
+function buildLibSymbolDef(libId: string): string {
+  const refPrefix = libId.includes("R")
+    ? "R"
+    : libId.includes("C")
+    ? "C"
+    : libId.includes("LED") || libId.includes("D")
+    ? "D"
+    : libId.includes("2N2222")
+    ? "Q"
+    : libId.includes("L7805") || libId.includes("ESP32")
+    ? "U"
+    : libId.includes("Relay")
+    ? "K"
+    : "J";
+
+  let graphics = `        (rectangle (start -1.27 2.54) (end 1.27 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`;
+  let pins = [
+    kicadPin("passive", 0, 3.81, 270, 1.27, "~", "1"),
+    kicadPin("passive", 0, -3.81, 90, 1.27, "~", "2"),
+  ].join("\n");
+
+  if (libId === "Device:R") {
+    graphics = `        (rectangle (start -1.016 2.54) (end 1.016 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`;
+  } else if (libId === "Device:C" || libId === "Device:C_Polarized") {
+    graphics = [
+      `        (polyline (pts (xy -2.032 0.762) (xy 2.032 0.762)) (stroke (width 0.508) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -2.032 -0.762) (xy 2.032 -0.762)) (stroke (width 0.508) (type default)) (fill (type none)))`,
+      ...(libId === "Device:C_Polarized"
+        ? [`        (text "+" (at -1.524 1.778 0) (effects (font (size 1.27 1.27))))`]
+        : []),
+    ].join("\n");
+    pins = [
+      kicadPin("passive", 0, 3.81, 270, 3.048, "~", "1"),
+      kicadPin("passive", 0, -3.81, 90, 3.048, "~", "2"),
+    ].join("\n");
+  } else if (libId === "Device:LED" || libId === "Device:D") {
+    graphics = [
+      `        (polyline (pts (xy -1.27 -1.27) (xy 1.27 -1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 0 -1.27) (xy -1.27 1.27) (xy 1.27 1.27) (xy 0 -1.27)) (stroke (width 0.254) (type default)) (fill (type outline)))`,
+      ...(libId === "Device:LED"
+        ? [
+            `        (polyline (pts (xy 1.778 0.508) (xy 3.302 -1.016)) (stroke (width 0.152) (type default)) (fill (type none)))`,
+            `        (polyline (pts (xy 1.778 1.524) (xy 3.302 0)) (stroke (width 0.152) (type default)) (fill (type none)))`,
+          ]
+        : []),
+    ].join("\n");
+    pins = [
+      kicadPin("passive", 0, 3.81, 270, 2.54, "A", "2"),
+      kicadPin("passive", 0, -3.81, 90, 2.54, "K", "1"),
+    ].join("\n");
+  } else if (libId === "Regulator_Linear:L7805") {
+    graphics = `        (rectangle (start -5.08 3.81) (end 5.08 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = [
+      kicadPin("power_in", -7.62, 1.27, 0, 2.54, "IN", "1"),
+      kicadPin("power_in", 0, -6.35, 90, 2.54, "GND", "2"),
+      kicadPin("power_out", 7.62, 1.27, 180, 2.54, "OUT", "3"),
+    ].join("\n");
+  } else if (libId === "Transistor_BJT:2N2222") {
+    graphics = [
+      `        (circle (center 0 0) (radius 3.048) (stroke (width 0.203) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -0.635 1.905) (xy -0.635 -1.905)) (stroke (width 0.508) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -0.635 0.635) (xy 1.905 2.54)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -0.635 -0.635) (xy 1.905 -2.54)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("input", -5.08, 0, 0, 4.445, "B", "2"),
+      kicadPin("passive", 1.905, 5.08, 270, 2.54, "C", "3"),
+      kicadPin("passive", 1.905, -5.08, 90, 2.54, "E", "1"),
+    ].join("\n");
+  } else if (libId === "Connector:Conn_01x02_Pin") {
+    graphics = `        (rectangle (start -2.54 3.81) (end 2.54 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = [
+      kicadPin("passive", 5.08, 1.27, 180, 2.54, "Pin_1", "1"),
+      kicadPin("passive", 5.08, -1.27, 180, 2.54, "Pin_2", "2"),
+    ].join("\n");
+  } else if (libId === "Connector:Screw_Terminal_01x03") {
+    graphics = `        (rectangle (start -2.54 5.08) (end 2.54 -5.08) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = [
+      kicadPin("passive", -5.08, 2.54, 0, 2.54, "COM", "1"),
+      kicadPin("passive", -5.08, 0, 0, 2.54, "NO", "2"),
+      kicadPin("passive", -5.08, -2.54, 0, 2.54, "NC", "3"),
+    ].join("\n");
+  } else if (libId === "Relay:Relay_SPDT") {
+    graphics = [
+      `        (rectangle (start -5.08 5.08) (end 5.08 -5.08) (stroke (width 0.254) (type default)) (fill (type background)))`,
+      `        (rectangle (start -3.81 2.54) (end -1.27 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 1.27 2.54) (xy 2.54 -2.54)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", -2.54, 7.62, 270, 2.54, "A1", "1"),
+      kicadPin("passive", -2.54, -7.62, 90, 2.54, "A2", "2"),
+      kicadPin("passive", 7.62, 2.54, 180, 2.54, "NO", "3"),
+      kicadPin("passive", 7.62, 0, 180, 2.54, "COM", "4"),
+      kicadPin("passive", 7.62, -2.54, 180, 2.54, "NC", "5"),
+    ].join("\n");
+  } else if (libId === "RF_Module:ESP32-WROOM-32") {
+    graphics = `        (rectangle (start -7.62 8.89) (end 7.62 -8.89) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = [
+      kicadPin("power_in", -10.16, 5.08, 0, 2.54, "3V3", "1"),
+      kicadPin("input", -10.16, 1.27, 0, 2.54, "EN", "2"),
+      kicadPin("power_in", -10.16, -5.08, 0, 2.54, "GND", "3"),
+      kicadPin("output", 10.16, 2.54, 180, 2.54, "IO2", "4"),
+      kicadPin("output", 10.16, -1.27, 180, 2.54, "TX0", "5"),
+    ].join("\n");
+  }
+
+  return [
+    `    (symbol "${escapeSexpr(libId)}" (pin_names (offset 1.016)) (in_bom yes) (on_board yes)`,
+    `      (property "Reference" "${refPrefix}" (at 0 5.08 0) (effects (font (size 1.27 1.27))))`,
+    `      (property "Value" "${escapeSexpr(libId.split(":")[1] || libId)}" (at 0 -5.08 0) (effects (font (size 1.27 1.27))))`,
+    `      (symbol "${escapeSexpr(libId.split(":")[1] || "SYM")}_0_1"`,
+    graphics,
+    `      )`,
+    `      (symbol "${escapeSexpr(libId.split(":")[1] || "SYM")}_1_1"`,
+    pins,
+    `      )`,
+    `    )`,
+  ].join("\n");
+}
+
+function buildKicadHeader(title: string, libIds: string[]): string {
   const uuid = crypto.randomUUID();
   const dateStr = new Date().toISOString().slice(0, 10);
+  const uniqueLibs = Array.from(new Set(libIds));
   return [
     `(kicad_sch (version 20231120) (generator "maverick")`,
     `  (uuid "${uuid}")`,
@@ -74,6 +249,9 @@ function buildKicadHeader(title: string): string {
     `    (date "${dateStr}")`,
     `    (rev "1.0")`,
     `    (company "Generated by Maverick")`,
+    `  )`,
+    `  (lib_symbols`,
+    ...uniqueLibs.map(buildLibSymbolDef),
     `  )`,
   ].join("\n");
 }
@@ -88,66 +266,356 @@ function buildSymbolInstance(
   rotation = 0
 ): string {
   return [
-    `  (symbol (lib_id "${libId}") (at ${x} ${y} ${rotation}) (unit 1)`,
+    `  (symbol (lib_id "${escapeSexpr(libId)}") (at ${x} ${y} ${rotation}) (unit 1)`,
     `    (exclude_from_sim no) (in_bom yes) (on_board yes)`,
     `    (uuid "${crypto.randomUUID()}")`,
-    `    (property "Reference" "${escapeSexpr(ref)}" (at ${x + 3.8} ${y - 2.5} 0) (effects (font (size 1.27 1.27)) (justify left)))`,
-    `    (property "Value" "${escapeSexpr(value)}" (at ${x + 3.8} ${y} 0) (effects (font (size 1.27 1.27)) (justify left)))`,
+    `    (property "Reference" "${escapeSexpr(ref)}" (at ${x + 4.5} ${y - 2.5} 0) (effects (font (size 1.27 1.27)) (justify left)))`,
+    `    (property "Value" "${escapeSexpr(value)}" (at ${x + 4.5} ${y} 0) (effects (font (size 1.27 1.27)) (justify left)))`,
     `    (property "Footprint" "${escapeSexpr(footprint)}" (at ${x} ${y} 0) (effects (font (size 1.27 1.27)) hide))`,
     `  )`,
   ].join("\n");
 }
 
 function buildWire(x1: number, y1: number, x2: number, y2: number): string {
-  return `  (wire (pts (xy ${x1} ${y1}) (xy ${x2} ${y2})) (stroke (width 0) (type default)) (uuid "${crypto.randomUUID()}"))`;
+  return `  (wire (pts (xy ${x1} ${y1}) (xy ${x2} ${y2})) (stroke (width 0.2) (type default)) (uuid "${crypto.randomUUID()}"))`;
+}
+
+function buildJunction(x: number, y: number): string {
+  return `  (junction (at ${x} ${y}) (diameter 1.0) (color 0 0 0 0) (uuid "${crypto.randomUUID()}"))`;
 }
 
 function buildNetLabel(name: string, x: number, y: number): string {
   return `  (label "${escapeSexpr(name)}" (at ${x} ${y} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "${crypto.randomUUID()}"))`;
 }
 
-function buildSchematicSvg(
+// ---------------------------------------------------------------------------
+// REAL IEC/IEEE Vector Schematic SVG (no ugly rectangular placeholder boxes!)
+// ---------------------------------------------------------------------------
+function svgResistorV(x: number, y: number, ref: string, val: string): string {
+  // Connects (x, y-32) to (x, y+32)
+  return `
+    <polyline points="${x},${y - 32} ${x},${y - 20} ${x - 7},${y - 16} ${x + 7},${y - 10} ${x - 7},${y - 4} ${x + 7},${y + 2} ${x - 7},${y + 8} ${x + 7},${y + 14} ${x},${y + 18} ${x},${y + 32}"
+      fill="none" stroke="#62B7FF" stroke-width="2" stroke-linejoin="round"/>
+    <text x="${x + 12}" y="${y - 4}" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="700">${escapeXml(ref)}</text>
+    <text x="${x + 12}" y="${y + 10}" fill="#8FA9C7" font-family="monospace" font-size="9.5">${escapeXml(val)}</text>
+  `;
+}
+
+function svgResistorH(x: number, y: number, ref: string, val: string): string {
+  return `
+    <polyline points="${x - 32},${y} ${x - 20},${y} ${x - 16},${y - 7} ${x - 10},${y + 7} ${x - 4},${y - 7} ${x + 2},${y + 7} ${x + 8},${y - 7} ${x + 14},${y + 7} ${x + 18},${y} ${x + 32},${y}"
+      fill="none" stroke="#62B7FF" stroke-width="2" stroke-linejoin="round"/>
+    <text x="${x}" y="${y - 13}" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="700">${escapeXml(ref)}</text>
+    <text x="${x}" y="${y + 21}" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="9.5">${escapeXml(val)}</text>
+  `;
+}
+
+function svgCapV(x: number, y: number, ref: string, val: string, polar = false): string {
+  return `
+    <line x1="${x}" y1="${y - 32}" x2="${x}" y2="${y - 5}" stroke="#62B7FF" stroke-width="2"/>
+    <line x1="${x - 12}" y1="${y - 5}" x2="${x + 12}" y2="${y - 5}" stroke="#62B7FF" stroke-width="2.4"/>
+    ${
+      polar
+        ? `<path d="M ${x - 12} ${y + 8} Q ${x} ${y + 2} ${x + 12} ${y + 8}" fill="none" stroke="#62B7FF" stroke-width="2.2"/>
+           <text x="${x - 18}" y="${y - 9}" fill="#E0948F" font-family="monospace" font-size="11" font-weight="700">+</text>`
+        : `<line x1="${x - 12}" y1="${y + 5}" x2="${x + 12}" y2="${y + 5}" stroke="#62B7FF" stroke-width="2.4"/>`
+    }
+    <line x1="${x}" y1="${y + 5}" x2="${x}" y2="${y + 32}" stroke="#62B7FF" stroke-width="2"/>
+    <text x="${x + 17}" y="${y - 3}" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="700">${escapeXml(ref)}</text>
+    <text x="${x + 17}" y="${y + 11}" fill="#8FA9C7" font-family="monospace" font-size="9.5">${escapeXml(val)}</text>
+  `;
+}
+
+function svgLedV(x: number, y: number, ref: string, val: string, isLed = true): string {
+  return `
+    <line x1="${x}" y1="${y - 32}" x2="${x}" y2="${y - 9}" stroke="#62B7FF" stroke-width="2"/>
+    <polygon points="${x - 10},${y - 9} ${x + 10},${y - 9} ${x},${y + 9}" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+    <line x1="${x - 11}" y1="${y + 9}" x2="${x + 11}" y2="${y + 9}" stroke="#62B7FF" stroke-width="2.4"/>
+    <line x1="${x}" y1="${y + 9}" x2="${x}" y2="${y + 32}" stroke="#62B7FF" stroke-width="2"/>
+    ${
+      isLed
+        ? `<line x1="${x + 13}" y1="${y - 4}" x2="${x + 23}" y2="${y - 12}" stroke="#E0948F" stroke-width="1.5"/>
+           <polygon points="${x + 24},${y - 13} ${x + 18},${y - 12} ${x + 21},${y - 7}" fill="#E0948F"/>
+           <line x1="${x + 15}" y1="${y + 4}" x2="${x + 25}" y2="${y - 4}" stroke="#E0948F" stroke-width="1.5"/>
+           <polygon points="${x + 26},${y - 5} ${x + 20},${y - 4} ${x + 23},${y + 1}" fill="#E0948F"/>`
+        : ""
+    }
+    <text x="${x + (isLed ? 29 : 16)}" y="${y}" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="700">${escapeXml(ref)}</text>
+    <text x="${x + (isLed ? 29 : 16)}" y="${y + 13}" fill="#8FA9C7" font-family="monospace" font-size="9.5">${escapeXml(val)}</text>
+  `;
+}
+
+function svgGnd(x: number, y: number): string {
+  return `
+    <line x1="${x}" y1="${y}" x2="${x}" y2="${y + 12}" stroke="#62B7FF" stroke-width="2"/>
+    <line x1="${x - 13}" y1="${y + 12}" x2="${x + 13}" y2="${y + 12}" stroke="#62B7FF" stroke-width="2.2"/>
+    <line x1="${x - 8}" y1="${y + 17}" x2="${x + 8}" y2="${y + 17}" stroke="#62B7FF" stroke-width="1.8"/>
+    <line x1="${x - 3}" y1="${y + 22}" x2="${x + 3}" y2="${y + 22}" stroke="#62B7FF" stroke-width="1.4"/>
+  `;
+}
+
+function svgRailLabel(x: number, y: number, label: string): string {
+  return `
+    <line x1="${x - 14}" y1="${y}" x2="${x + 14}" y2="${y}" stroke="#E0948F" stroke-width="2.2"/>
+    <text x="${x}" y="${y - 7}" text-anchor="middle" fill="#E0948F" font-family="monospace" font-size="11" font-weight="700">${escapeXml(label)}</text>
+  `;
+}
+
+function svgDot(x: number, y: number): string {
+  return `<circle cx="${x}" cy="${y}" r="3.4" fill="#62B7FF"/>`;
+}
+
+function svgBomTable(parts: KicadPart[], startY: number): string {
+  const rows = parts.slice(0, 7).map((p, idx) => {
+    const ry = startY + 24 + idx * 18;
+    return `
+      <text x="34" y="${ry}" fill="#EAF2FB" font-family="monospace" font-size="10">${escapeXml(p.ref)}</text>
+      <text x="86" y="${ry}" fill="#8ED0FF" font-family="monospace" font-size="10">${escapeXml(p.value)}</text>
+      <text x="195" y="${ry}" fill="#7C96B3" font-family="monospace" font-size="9">${escapeXml(p.footprint.slice(0, 44))}</text>
+      <text x="530" y="${ry}" text-anchor="end" fill="#8FA9C7" font-family="monospace" font-size="10">1</text>
+    `;
+  }).join("");
+  const boxH = 30 + Math.min(parts.length, 7) * 18;
+  return `
+    <rect x="24" y="${startY}" width="516" height="${boxH}" fill="#08121E" stroke="#1E3552" stroke-width="1"/>
+    <line x1="24" y1="${startY + 18}" x2="540" y2="${startY + 18}" stroke="#1E3552" stroke-width="1"/>
+    <text x="34" y="${startY + 12}" fill="#62B7FF" font-family="monospace" font-size="9" font-weight="700">REF</text>
+    <text x="86" y="${startY + 12}" fill="#62B7FF" font-family="monospace" font-size="9" font-weight="700">VALUE</text>
+    <text x="195" y="${startY + 12}" fill="#62B7FF" font-family="monospace" font-size="9" font-weight="700">FOOTPRINT</text>
+    <text x="530" y="${startY + 12}" text-anchor="end" fill="#62B7FF" font-family="monospace" font-size="9" font-weight="700">QTY</text>
+    ${rows}
+  `;
+}
+
+function buildRealSchematicSvg(
+  template: KicadTemplateId,
   title: string,
-  parts: Array<{ ref: string; value: string }>,
+  parts: KicadPart[],
   nets: string[]
 ): string {
-  const spacing = parts.length > 0 ? Math.min(110, 420 / Math.max(parts.length, 1)) : 100;
-  const startX = 68;
-  const blocks = parts
-    .slice(0, 6)
-    .map((p, idx) => {
-      const x = startX + idx * spacing;
-      return `
-        <line x1="${x}" y1="68" x2="${x}" y2="112" stroke="#4DA3FF" stroke-width="1.6"/>
-        <rect x="${x - 22}" y="112" width="44" height="58" rx="4" fill="#0B1626" stroke="#68B8FF" stroke-width="1.6"/>
-        <text x="${x}" y="138" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="600">${escapeXml(p.ref)}</text>
-        <text x="${x}" y="155" text-anchor="middle" fill="#8FA5C2" font-family="monospace" font-size="9">${escapeXml(p.value.slice(0, 10))}</text>
-        <line x1="${x}" y1="170" x2="${x}" y2="210" stroke="#4DA3FF" stroke-width="1.6"/>
-        <circle cx="${x}" cy="68" r="2.8" fill="#68B8FF"/>
-        <circle cx="${x}" cy="210" r="2.8" fill="#68B8FF"/>
-      `;
-    })
-    .join("");
-  const busEnd = startX + Math.max(0, Math.min(parts.length, 6) - 1) * spacing;
-  const netTop = escapeXml(nets[0] || "VCC");
-  const netBot = escapeXml(nets[1] || "GND");
+  let circuit = "";
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 265" width="100%" height="100%">
+  if (template === "regulator_5v") {
+    circuit = `
+      <!-- Power Rail +12V_IN -->
+      ${svgRailLabel(78, 86, "+12V_IN")}
+      <line x1="78" y1="86" x2="78" y2="112" stroke="#62B7FF" stroke-width="2"/>
+      <!-- J1 Barrel Jack -->
+      <rect x="38" y="112" width="44" height="58" rx="3" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.8"/>
+      <text x="60" y="138" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="700">J1</text>
+      <text x="60" y="152" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="8.5">7-12V</text>
+      <line x1="82" y1="126" x2="188" y2="126" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="82" y1="156" x2="100" y2="156" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="100" y1="156" x2="100" y2="210" stroke="#62B7FF" stroke-width="2"/>
+      <!-- C1 Input Decoupling -->
+      ${svgDot(140, 126)}
+      <line x1="140" y1="126" x2="140" y2="136" stroke="#62B7FF" stroke-width="2"/>
+      ${svgCapV(140, 168, "C1", "100uF", true)}
+      <line x1="140" y1="200" x2="140" y2="210" stroke="#62B7FF" stroke-width="2"/>
+      <!-- U1 LM7805 -->
+      <rect x="188" y="114" width="110" height="56" rx="4" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+      <text x="243" y="138" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="12" font-weight="700">LM7805</text>
+      <text x="243" y="153" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="9">U1 · TO-220</text>
+      <text x="195" y="130" fill="#E0948F" font-family="monospace" font-size="9">1 IN</text>
+      <text x="291" y="130" text-anchor="end" fill="#8ED0FF" font-family="monospace" font-size="9">OUT 3</text>
+      <text x="243" y="165" text-anchor="middle" fill="#7C96B3" font-family="monospace" font-size="9">2 GND</text>
+      <line x1="243" y1="170" x2="243" y2="210" stroke="#62B7FF" stroke-width="2"/>
+      <!-- Output +5V rail -->
+      <line x1="298" y1="126" x2="465" y2="126" stroke="#62B7FF" stroke-width="2"/>
+      ${svgRailLabel(465, 108, "+5V OUT")}
+      <line x1="465" y1="108" x2="465" y2="126" stroke="#E0948F" stroke-width="2"/>
+      <!-- C2 Output Cap -->
+      ${svgDot(345, 126)}
+      <line x1="345" y1="126" x2="345" y2="136" stroke="#62B7FF" stroke-width="2"/>
+      ${svgCapV(345, 168, "C2", "10uF", true)}
+      <line x1="345" y1="200" x2="345" y2="210" stroke="#62B7FF" stroke-width="2"/>
+      <!-- R1 + D1 Power LED -->
+      ${svgDot(422, 126)}
+      ${svgResistorV(422, 146, "R1", "330R")}
+      <line x1="422" y1="178" x2="422" y2="180" stroke="#62B7FF" stroke-width="2"/>
+      <!-- LED compact right beside R1 -->
+      <polygon points="413,182 431,182 422,198" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.8"/>
+      <line x1="412" y1="198" x2="432" y2="198" stroke="#62B7FF" stroke-width="2.2"/>
+      <line x1="433" y1="186" x2="443" y2="178" stroke="#E0948F" stroke-width="1.4"/>
+      <line x1="435" y1="193" x2="445" y2="185" stroke="#E0948F" stroke-width="1.4"/>
+      <text x="450" y="191" fill="#EAF2FB" font-family="monospace" font-size="10" font-weight="700">D1</text>
+      <text x="450" y="202" fill="#8FA9C7" font-family="monospace" font-size="8.5">LED</text>
+      <line x1="422" y1="198" x2="422" y2="210" stroke="#62B7FF" stroke-width="2"/>
+      <!-- GND Bus -->
+      <line x1="100" y1="210" x2="422" y2="210" stroke="#62B7FF" stroke-width="2"/>
+      ${svgDot(140, 210)}${svgDot(243, 210)}${svgDot(345, 210)}
+      ${svgGnd(243, 210)}
+    `;
+  } else if (template === "relay_driver") {
+    circuit = `
+      <!-- GPIO Trigger + R1 -->
+      <text x="42" y="160" fill="#8ED0FF" font-family="monospace" font-size="10" font-weight="700">GPIO</text>
+      <line x1="72" y1="156" x2="88" y2="156" stroke="#62B7FF" stroke-width="2"/>
+      ${svgResistorH(120, 156, "R1", "1k")}
+      <line x1="152" y1="156" x2="185" y2="156" stroke="#62B7FF" stroke-width="2"/>
+      <!-- Q1 NPN 2N2222 -->
+      <circle cx="210" cy="156" r="24" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.8"/>
+      <line x1="199" y1="141" x2="199" y2="171" stroke="#62B7FF" stroke-width="3"/>
+      <line x1="185" y1="156" x2="199" y2="156" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="199" y1="149" x2="225" y2="132" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="199" y1="163" x2="225" y2="180" stroke="#62B7FF" stroke-width="2"/>
+      <polygon points="224,179 216,178 219,172" fill="#62B7FF"/>
+      <text x="242" y="159" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="700">Q1 2N2222</text>
+      <line x1="225" y1="180" x2="225" y2="205" stroke="#62B7FF" stroke-width="2"/>
+      ${svgGnd(225, 205)}
+      <!-- Collector to +5V through K1 Coil & D1 Flyback -->
+      <line x1="225" y1="132" x2="225" y2="122" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="225" y1="122" x2="355" y2="122" stroke="#62B7FF" stroke-width="2"/>
+      ${svgDot(290, 122)}
+      <!-- +5V rail -->
+      ${svgRailLabel(355, 68, "+5V")}
+      <line x1="290" y1="78" x2="355" y2="78" stroke="#E0948F" stroke-width="2"/>
+      <line x1="355" y1="68" x2="355" y2="78" stroke="#E0948F" stroke-width="2"/>
+      <!-- D1 Flyback Diode (pointing UP to +5V) -->
+      <line x1="290" y1="78" x2="290" y2="90" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="280" y1="90" x2="300" y2="90" stroke="#62B7FF" stroke-width="2.2"/>
+      <polygon points="281,106 299,106 290,90" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.8"/>
+      <line x1="290" y1="106" x2="290" y2="122" stroke="#62B7FF" stroke-width="2"/>
+      <text x="242" y="102" fill="#EAF2FB" font-family="monospace" font-size="10" font-weight="700">D1 1N4148</text>
+      <!-- K1 Relay Coil + SPDT -->
+      <rect x="336" y="78" width="90" height="58" rx="4" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.8"/>
+      <rect x="346" y="88" width="18" height="34" fill="none" stroke="#8ED0FF" stroke-width="1.6"/>
+      <line x1="395" y1="92" x2="412" y2="118" stroke="#E0948F" stroke-width="2"/>
+      <text x="380" y="148" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="10" font-weight="700">K1 5V SPDT</text>
+      <!-- J1 Terminal Block -->
+      <line x1="426" y1="92" x2="468" y2="92" stroke="#62B7FF" stroke-width="1.8"/>
+      <line x1="426" y1="107" x2="468" y2="107" stroke="#62B7FF" stroke-width="1.8"/>
+      <line x1="426" y1="122" x2="468" y2="122" stroke="#62B7FF" stroke-width="1.8"/>
+      <rect x="468" y="80" width="46" height="54" rx="3" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.8"/>
+      <text x="491" y="104" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="10" font-weight="700">J1</text>
+      <text x="491" y="118" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="8">LOAD</text>
+    `;
+  } else if (template === "esp32_header") {
+    circuit = `
+      ${svgRailLabel(110, 74, "+3V3")}
+      <line x1="110" y1="74" x2="110" y2="110" stroke="#E0948F" stroke-width="2"/>
+      <line x1="110" y1="110" x2="215" y2="110" stroke="#62B7FF" stroke-width="2"/>
+      ${svgDot(110, 110)}
+      ${svgCapV(110, 142, "C1", "100nF", false)}
+      <line x1="110" y1="174" x2="110" y2="206" stroke="#62B7FF" stroke-width="2"/>
+      ${svgGnd(110, 206)}
+      <!-- R1 EN pull-up -->
+      ${svgDot(165, 110)}
+      <line x1="165" y1="110" x2="165" y2="118" stroke="#62B7FF" stroke-width="1.8"/>
+      ${svgResistorV(165, 134, "R1", "10k")}
+      <line x1="165" y1="166" x2="215" y2="166" stroke="#62B7FF" stroke-width="2"/>
+      <!-- U1 ESP32 -->
+      <rect x="215" y="90" width="132" height="122" rx="5" fill="#0B1E33" stroke="#62B7FF" stroke-width="2.2"/>
+      <text x="281" y="145" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="13" font-weight="700">ESP32</text>
+      <text x="281" y="161" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="9">U1 · WROOM-32</text>
+      <text x="223" y="114" fill="#E0948F" font-family="monospace" font-size="9">3V3</text>
+      <text x="223" y="170" fill="#8ED0FF" font-family="monospace" font-size="9">EN</text>
+      <text x="223" y="201" fill="#7C96B3" font-family="monospace" font-size="9">GND</text>
+      <text x="339" y="128" text-anchor="end" fill="#8ED0FF" font-family="monospace" font-size="9">IO2</text>
+      <text x="339" y="178" text-anchor="end" fill="#8ED0FF" font-family="monospace" font-size="9">TX0</text>
+      <line x1="215" y1="197" x2="195" y2="197" stroke="#62B7FF" stroke-width="2"/>
+      ${svgGnd(195, 197)}
+      <!-- Status LED on IO2 -->
+      <line x1="347" y1="124" x2="368" y2="124" stroke="#62B7FF" stroke-width="2"/>
+      ${svgResistorH(400, 124, "R2", "330R")}
+      <line x1="432" y1="124" x2="465" y2="124" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="465" y1="124" x2="465" y2="132" stroke="#62B7FF" stroke-width="2"/>
+      ${svgLedV(465, 164, "D1", "LED", true)}
+      <line x1="465" y1="196" x2="465" y2="206" stroke="#62B7FF" stroke-width="2"/>
+      ${svgGnd(465, 206)}
+    `;
+  } else if (template === "led_indicator") {
+    circuit = `
+      <!-- J1 5V Header -->
+      <rect x="70" y="114" width="52" height="60" rx="4" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+      <text x="96" y="140" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="11" font-weight="700">J1</text>
+      <text x="96" y="154" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="8.5">5V IN</text>
+      <line x1="122" y1="128" x2="215" y2="128" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="122" y1="160" x2="155" y2="160" stroke="#62B7FF" stroke-width="2"/>
+      <line x1="155" y1="160" x2="155" y2="205" stroke="#62B7FF" stroke-width="2"/>
+      <!-- +5V label -->
+      ${svgRailLabel(215, 90, "+5V")}
+      <line x1="215" y1="90" x2="215" y2="128" stroke="#E0948F" stroke-width="2"/>
+      ${svgDot(215, 128)}
+      <!-- C1 Decoupling Cap -->
+      ${svgDot(195, 128)}
+      <line x1="195" y1="128" x2="195" y2="136" stroke="#62B7FF" stroke-width="2"/>
+      ${svgCapV(195, 168, "C1", "100nF", false)}
+      <line x1="195" y1="200" x2="195" y2="205" stroke="#62B7FF" stroke-width="2"/>
+      <!-- R1 Current Limiter -->
+      <line x1="215" y1="128" x2="262" y2="128" stroke="#62B7FF" stroke-width="2"/>
+      ${svgResistorH(294, 128, "R1", "330R")}
+      <line x1="326" y1="128" x2="388" y2="128" stroke="#62B7FF" stroke-width="2"/>
+      <!-- D1 LED -->
+      <line x1="388" y1="128" x2="388" y2="136" stroke="#62B7FF" stroke-width="2"/>
+      ${svgLedV(388, 168, "D1", "LED_RED", true)}
+      <line x1="388" y1="200" x2="388" y2="205" stroke="#62B7FF" stroke-width="2"/>
+      <!-- GND Bus -->
+      <line x1="155" y1="205" x2="388" y2="205" stroke="#62B7FF" stroke-width="2"/>
+      ${svgDot(195, 205)}
+      ${svgGnd(280, 205)}
+      ${svgDot(280, 205)}
+    `;
+  } else {
+    // Custom circuits render real symbols per ref prefix (R/C/D/LED/Q/U/J), never plain boxes!
+    const topNet = nets[0] || "VCC";
+    const botNet = nets[1] || "GND";
+    const visible = parts.slice(0, 6);
+    const step = visible.length > 0 ? Math.min(82, 460 / visible.length) : 82;
+    const x0 = 70;
+    const items = visible.map((p, i) => {
+      const x = x0 + i * step;
+      const r = p.ref.toUpperCase();
+      const sym = r.startsWith("R")
+        ? svgResistorV(x, 146, p.ref, p.value.slice(0, 8))
+        : r.startsWith("C")
+        ? svgCapV(x, 146, p.ref, p.value.slice(0, 8), /uf/i.test(p.value))
+        : r.startsWith("D")
+        ? svgLedV(x, 146, p.ref, p.value.slice(0, 8), /led/i.test(p.value))
+        : `
+          <line x1="${x}" y1="114" x2="${x}" y2="124" stroke="#62B7FF" stroke-width="2"/>
+          <rect x="${x - 20}" y="124" width="40" height="44" rx="3" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.8"/>
+          <text x="${x}" y="144" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="10.5" font-weight="700">${escapeXml(p.ref)}</text>
+          <text x="${x}" y="158" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="8.5">${escapeXml(p.value.slice(0, 7))}</text>
+          <line x1="${x}" y1="168" x2="${x}" y2="178" stroke="#62B7FF" stroke-width="2"/>
+        `;
+      return `
+        <line x1="${x}" y1="90" x2="${x}" y2="114" stroke="#62B7FF" stroke-width="2"/>
+        ${svgDot(x, 90)}
+        ${sym}
+        <line x1="${x}" y1="178" x2="${x}" y2="205" stroke="#62B7FF" stroke-width="2"/>
+        ${svgDot(x, 205)}
+      `;
+    }).join("");
+    const xEnd = x0 + Math.max(0, visible.length - 1) * step;
+    circuit = `
+      <line x1="${x0 - 20}" y1="90" x2="${xEnd + 20}" y2="90" stroke="#E0948F" stroke-width="2.2"/>
+      <text x="${x0 - 20}" y="80" fill="#E0948F" font-family="monospace" font-size="11" font-weight="700">${escapeXml(topNet)}</text>
+      <line x1="${x0 - 20}" y1="205" x2="${xEnd + 20}" y2="205" stroke="#62B7FF" stroke-width="2.2"/>
+      <text x="${x0 - 20}" y="220" fill="#62B7FF" font-family="monospace" font-size="11" font-weight="700">${escapeXml(botNet)}</text>
+      ${items}
+      ${svgGnd(Math.round((x0 + xEnd) / 2), 205)}
+    `;
+  }
+
+  const bomRowsCount = Math.min(parts.length, 7);
+  const bomTop = 248;
+  const totalHeight = bomTop + 38 + bomRowsCount * 18;
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 564 ${totalHeight}" width="100%" height="100%">
     <defs>
       <pattern id="kicadGrid" width="20" height="20" patternUnits="userSpaceOnUse">
-        <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#162338" stroke-width="0.6"/>
+        <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#132236" stroke-width="0.6"/>
       </pattern>
     </defs>
-    <rect width="560" height="265" fill="#070D17"/>
-    <rect width="560" height="265" fill="url(#kicadGrid)"/>
-    <rect x="14" y="14" width="532" height="237" fill="none" stroke="#1F324E" stroke-width="1"/>
-    <text x="28" y="36" fill="#EAF2FB" font-family="sans-serif" font-size="13" font-weight="600">${escapeXml(title)}</text>
-    <text x="532" y="36" text-anchor="end" fill="#5B7190" font-family="monospace" font-size="10">KICAD 8 .KICAD_SCH</text>
-    <line x1="${startX - 28}" y1="68" x2="${Math.max(startX + 40, busEnd + 28)}" y2="68" stroke="#CC7B78" stroke-width="1.8"/>
-    <text x="${startX - 28}" y="58" fill="#CC7B78" font-family="monospace" font-size="10">${netTop}</text>
-    <line x1="${startX - 28}" y1="210" x2="${Math.max(startX + 40, busEnd + 28)}" y2="210" stroke="#60B8FF" stroke-width="1.8"/>
-    <text x="${startX - 28}" y="227" fill="#60B8FF" font-family="monospace" font-size="10">${netBot}</text>
-    ${blocks}
+    <rect width="564" height="${totalHeight}" fill="#060C15"/>
+    <rect width="564" height="${totalHeight}" fill="url(#kicadGrid)"/>
+    <rect x="12" y="12" width="540" height="${totalHeight - 24}" fill="none" stroke="#223B5C" stroke-width="1.2"/>
+    <text x="26" y="34" fill="#EAF2FB" font-family="sans-serif" font-size="13.5" font-weight="600">${escapeXml(title)}</text>
+    <text x="538" y="34" text-anchor="end" fill="#62B7FF" font-family="monospace" font-size="10">KICAD 8 · SCHEMATIC + BOM</text>
+    <line x1="24" y1="44" x2="540" y2="44" stroke="#1B304D" stroke-width="1"/>
+    ${circuit}
+    ${svgBomTable(parts, bomTop)}
   </svg>`;
 }
 
@@ -165,51 +633,51 @@ export async function generateKicadSchematic(
   );
 
   let title = "LED Indicator Circuit";
-  let summary = "5V power input with current-limiting 330Ω resistor and status LED.";
+  let summary = "5V power input with current-limiting 330Ω resistor, decoupling capacitor, and status LED.";
   let nets = ["+5V", "GND"];
-  let parts: Array<{ ref: string; value: string; footprint: string; lib: string; x: number; y: number }> = [];
+  let parts: Array<{ ref: string; value: string; footprint: string; lib: string; notes?: string; x: number; y: number }> = [];
 
   if (params.template === "regulator_5v") {
     title = "5V Linear Regulator (LM7805)";
     summary = "7–12V DC input regulated down to clean 5V with input/output decoupling capacitors and power LED.";
     nets = ["+12V_IN", "GND", "+5V"];
     parts = [
-      { ref: "J1", value: "Barrel_Jack", footprint: "Connector_BarrelJack:BarrelJack_Horizontal", lib: "Connector:Conn_01x02_Pin", x: 70, y: 100 },
-      { ref: "C1", value: "100uF", footprint: "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm", lib: "Device:C_Polarized", x: 105, y: 100 },
-      { ref: "U1", value: "LM7805", footprint: "Package_TO_SOT_THT:TO-220-3_Vertical", lib: "Regulator_Linear:L7805", x: 140, y: 100 },
-      { ref: "C2", value: "10uF", footprint: "Capacitor_THT:CP_Radial_D5.0mm_P2.00mm", lib: "Device:C_Polarized", x: 175, y: 100 },
-      { ref: "R1", value: "330R", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", x: 205, y: 92 },
-      { ref: "D1", value: "PWR_LED", footprint: "LED_SMD:LED_0805_2012Metric", lib: "Device:LED", x: 205, y: 112 },
+      { ref: "J1", value: "Barrel_Jack", footprint: "Connector_BarrelJack:BarrelJack_Horizontal", lib: "Connector:Conn_01x02_Pin", notes: "7-12V DC input", x: 65, y: 100 },
+      { ref: "C1", value: "100uF_25V", footprint: "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm", lib: "Device:C_Polarized", notes: "Input bulk filter", x: 95, y: 105 },
+      { ref: "U1", value: "LM7805", footprint: "Package_TO_SOT_THT:TO-220-3_Vertical", lib: "Regulator_Linear:L7805", notes: "5V 1A linear regulator", x: 130, y: 100 },
+      { ref: "C2", value: "10uF_16V", footprint: "Capacitor_THT:CP_Radial_D5.0mm_P2.00mm", lib: "Device:C_Polarized", notes: "Output stability", x: 165, y: 105 },
+      { ref: "R1", value: "330R", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", notes: "LED current limiter", x: 195, y: 95 },
+      { ref: "D1", value: "PWR_LED", footprint: "LED_SMD:LED_0805_2012Metric", lib: "Device:LED", notes: "Power indicator", x: 195, y: 115 },
     ];
   } else if (params.template === "relay_driver") {
     title = "5V NPN Relay Driver (2N2222)";
-    summary = "Microcontroller-safe relay driver with base resistor, NPN transistor, flyback diode, and 5V coil.";
+    summary = "Microcontroller-safe relay driver with 1k base resistor, 2N2222 NPN transistor, 1N4148 flyback diode, and SPDT 5V coil.";
     nets = ["+5V", "GND", "GPIO_TRIG"];
     parts = [
-      { ref: "R1", value: "1k", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", x: 80, y: 110 },
-      { ref: "Q1", value: "2N2222", footprint: "Package_TO_SOT_THT:TO-92_Inline", lib: "Transistor_BJT:2N2222", x: 115, y: 110 },
-      { ref: "D1", value: "1N4148", footprint: "Diode_THT:D_DO-35_SOD27_P7.62mm_Horizontal", lib: "Device:D", x: 145, y: 90 },
-      { ref: "K1", value: "Relay_SPDT_5V", footprint: "Relay_THT:Relay_SPDT_SANYOU_SRD_Series_Form_C", lib: "Relay:Relay_SPDT", x: 175, y: 90 },
-      { ref: "J1", value: "LOAD_TERM", footprint: "TerminalBlock:TerminalBlock_bornier-3_P5.08mm", lib: "Connector:Screw_Terminal_01x03", x: 210, y: 95 },
+      { ref: "R1", value: "1k", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", notes: "Base drive resistor", x: 75, y: 110 },
+      { ref: "Q1", value: "2N2222", footprint: "Package_TO_SOT_THT:TO-92_Inline", lib: "Transistor_BJT:2N2222", notes: "Low-side NPN switch", x: 110, y: 110 },
+      { ref: "D1", value: "1N4148", footprint: "Diode_THT:D_DO-35_SOD27_P7.62mm_Horizontal", lib: "Device:D", notes: "Flyback protection", x: 145, y: 90 },
+      { ref: "K1", value: "Relay_SPDT_5V", footprint: "Relay_THT:Relay_SPDT_SANYOU_SRD_Series_Form_C", lib: "Relay:Relay_SPDT", notes: "5V coil relay", x: 178, y: 95 },
+      { ref: "J1", value: "LOAD_TERM", footprint: "TerminalBlock:TerminalBlock_bornier-3_P5.08mm", lib: "Connector:Screw_Terminal_01x03", notes: "COM / NO / NC", x: 215, y: 95 },
     ];
   } else if (params.template === "esp32_header") {
     title = "ESP32 DevKit Carrier Header";
-    summary = "Dual header carrier with 3.3V decoupling, reset pull-up, and status LED for custom PCB layouts.";
-    nets = ["+3V3", "GND", "UART_TX"];
+    summary = "ESP32-WROOM-32 starter sheet with 3.3V decoupling capacitor, EN pull-up, and IO2 status LED.";
+    nets = ["+3V3", "GND", "IO2_LED"];
     parts = [
-      { ref: "U1", value: "ESP32-DevKitC", footprint: "Module:ESP32-WROOM-32", lib: "RF_Module:ESP32-WROOM-32", x: 120, y: 100 },
-      { ref: "C1", value: "100nF", footprint: "Capacitor_SMD:C_0805_2012Metric", lib: "Device:C", x: 85, y: 100 },
-      { ref: "R1", value: "10k_EN", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", x: 165, y: 85 },
-      { ref: "R2", value: "330R", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", x: 165, y: 112 },
-      { ref: "D1", value: "STATUS_LED", footprint: "LED_SMD:LED_0805_2012Metric", lib: "Device:LED", x: 195, y: 112 },
+      { ref: "C1", value: "100nF", footprint: "Capacitor_SMD:C_0805_2012Metric", lib: "Device:C", notes: "3V3 bypass", x: 80, y: 105 },
+      { ref: "R1", value: "10k", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", notes: "EN pull-up", x: 105, y: 95 },
+      { ref: "U1", value: "ESP32-WROOM-32", footprint: "Module:ESP32-WROOM-32", lib: "RF_Module:ESP32-WROOM-32", notes: "WiFi/BLE MCU", x: 145, y: 100 },
+      { ref: "R2", value: "330R", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", notes: "LED resistor", x: 185, y: 95 },
+      { ref: "D1", value: "STATUS_LED", footprint: "LED_SMD:LED_0805_2012Metric", lib: "Device:LED", notes: "Status indicator", x: 210, y: 105 },
     ];
   } else if (params.template === "custom" && params.description && ai && process.env.GEMINI_API_KEY) {
     try {
       const prompt = [
-        `Design a concise electronic circuit bill-of-materials for KiCad 8.`,
+        `Design a practical electronic circuit Bill of Materials for KiCad 8.`,
         `Request: ${params.description.trim().slice(0, 400)}`,
-        `Return ONLY valid JSON with this exact shape: {"title":"...","summary":"...","nets":["VCC","GND"],"parts":[{"ref":"R1","value":"10k","footprint":"Resistor_SMD:R_0805_2012Metric","lib":"Device:R"}]}.`,
-        `Include 3 to 7 realistic parts.`,
+        `Return ONLY valid JSON: {"title":"...","summary":"...","nets":["VCC","GND"],"parts":[{"ref":"R1","value":"10k","footprint":"Resistor_SMD:R_0805_2012Metric","lib":"Device:R","notes":"..."}]}.`,
+        `Use realistic parts (3 to 7 items).`,
       ].join("\n");
 
       const interaction = await ai.interactions.create({
@@ -226,7 +694,7 @@ export async function generateKicadSchematic(
         title?: string;
         summary?: string;
         nets?: string[];
-        parts?: Array<{ ref: string; value: string; footprint: string; lib?: string }>;
+        parts?: Array<{ ref: string; value: string; footprint: string; lib?: string; notes?: string }>;
       };
 
       if (Array.isArray(parsed.parts) && parsed.parts.length > 0) {
@@ -238,27 +706,29 @@ export async function generateKicadSchematic(
           value: String(p.value || "VAL").slice(0, 20),
           footprint: String(p.footprint || "Package_DIP:DIP-8_W7.62mm").slice(0, 60),
           lib: String(p.lib || "Device:R").slice(0, 40),
+          notes: p.notes ? String(p.notes).slice(0, 60) : undefined,
           x: 70 + idx * 28,
           y: 100,
         }));
       }
     } catch {
-      // Fall back to LED indicator starter if custom JSON parsing fails.
+      // Fallback below keeps KiCad output usable even on quota limit.
     }
   }
 
   if (parts.length === 0) {
     title = params.name || "LED Indicator Circuit";
-    summary = params.description?.trim() || "5V power input with current-limiting 330Ω resistor and status LED.";
+    summary = params.description?.trim() || "5V power input with current-limiting 330Ω resistor, decoupling capacitor, and status LED.";
     parts = [
-      { ref: "J1", value: "5V_IN", footprint: "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", lib: "Connector:Conn_01x02_Pin", x: 80, y: 100 },
-      { ref: "R1", value: "330R", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", x: 120, y: 100 },
-      { ref: "D1", value: "LED_RED", footprint: "LED_SMD:LED_0805_2012Metric", lib: "Device:LED", x: 155, y: 100 },
-      { ref: "C1", value: "100nF", footprint: "Capacitor_SMD:C_0805_2012Metric", lib: "Device:C", x: 185, y: 100 },
+      { ref: "J1", value: "5V_IN", footprint: "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", lib: "Connector:Conn_01x02_Pin", notes: "Power input", x: 75, y: 100 },
+      { ref: "C1", value: "100nF", footprint: "Capacitor_SMD:C_0805_2012Metric", lib: "Device:C", notes: "Supply bypass", x: 115, y: 100 },
+      { ref: "R1", value: "330R", footprint: "Resistor_SMD:R_0805_2012Metric", lib: "Device:R", notes: "Current limit", x: 155, y: 100 },
+      { ref: "D1", value: "LED_RED", footprint: "LED_SMD:LED_0805_2012Metric", lib: "Device:LED", notes: "Status LED", x: 195, y: 100 },
     ];
   }
 
-  const lines: string[] = [buildKicadHeader(title)];
+  const libIds = parts.map((p) => p.lib);
+  const lines: string[] = [buildKicadHeader(title, libIds)];
   for (const p of parts) {
     lines.push(buildSymbolInstance(p.lib, p.ref, p.value, p.footprint, p.x, p.y));
   }
@@ -266,6 +736,14 @@ export async function generateKicadSchematic(
   const busEnd = Math.max(...parts.map((p) => p.x));
   lines.push(buildWire(busStart, 82, busEnd, 82));
   lines.push(buildWire(busStart, 122, busEnd, 122));
+  for (const p of parts) {
+    lines.push(buildWire(p.x, 82, p.x, p.y - 4));
+    lines.push(buildWire(p.x, p.y + 4, p.x, 122));
+    if (p.x > busStart && p.x < busEnd) {
+      lines.push(buildJunction(p.x, 82));
+      lines.push(buildJunction(p.x, 122));
+    }
+  }
   lines.push(buildNetLabel(nets[0] || "VCC", busStart, 80));
   lines.push(buildNetLabel(nets[1] || "GND", busStart, 125));
   lines.push(`)`);
@@ -274,13 +752,38 @@ export async function generateKicadSchematic(
     id: `kicad-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: title,
     filename: `${safeBase}.kicad_sch`,
+    svgFilename: `${safeBase}.svg`,
+    bomFilename: `${safeBase}_bom.csv`,
     template: params.template,
     summary,
     content: lines.join("\n"),
+    bomCsv: buildBomCsv(parts, title),
     parts: parts.map(({ ref, value, footprint }) => ({ ref, value, footprint })),
-    svgPreview: buildSchematicSvg(title, parts, nets),
+    svgPreview: buildRealSchematicSvg(params.template, title, parts, nets),
     timestamp: Date.now(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// FreeCAD Parametric Macro Builder (deterministic exact dimensions + ViewFit!)
+// ---------------------------------------------------------------------------
+function freecadViewFooter(title: string): string {
+  return [
+    `doc.recompute()`,
+    `if App.GuiUp:`,
+    `    try:`,
+    `        import FreeCADGui as Gui`,
+    `        Gui.ActiveDocument.ActiveView.viewIsometric()`,
+    `        Gui.SendMsgToActiveView("ViewFit")`,
+    `    except Exception:`,
+    `        pass`,
+    `print("Created ${title.replace(/"/g, "'")} successfully.")`,
+  ].join("\n");
+}
+
+function parseNumbersFromText(text: string): number[] {
+  const matches = text.match(/\d+(?:\.\d+)?/g) || [];
+  return matches.map(Number).filter((n) => Number.isFinite(n) && n > 0 && n <= 2000);
 }
 
 function buildPartSvg(
@@ -294,51 +797,62 @@ function buildPartSvg(
     .join(" · ");
 
   const body =
-    shape === "bearing_mount"
+    shape === "cylinder" || shape === "tube"
       ? `
-        <rect x="175" y="75" width="210" height="120" rx="18" fill="#0B1626" stroke="#68B8FF" stroke-width="1.8"/>
-        <circle cx="280" cy="135" r="36" fill="#070D17" stroke="#4DA3FF" stroke-width="1.8"/>
-        <circle cx="203" cy="103" r="8" fill="#070D17" stroke="#CC7B78" stroke-width="1.5"/>
-        <circle cx="357" cy="103" r="8" fill="#070D17" stroke="#CC7B78" stroke-width="1.5"/>
-        <circle cx="203" cy="167" r="8" fill="#070D17" stroke="#CC7B78" stroke-width="1.5"/>
-        <circle cx="357" cy="167" r="8" fill="#070D17" stroke="#CC7B78" stroke-width="1.5"/>
+        <ellipse cx="280" cy="96" rx="58" ry="18" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+        <line x1="222" y1="96" x2="222" y2="178" stroke="#62B7FF" stroke-width="2"/>
+        <line x1="338" y1="96" x2="338" y2="178" stroke="#62B7FF" stroke-width="2"/>
+        <path d="M 222 178 A 58 18 0 0 0 338 178" fill="none" stroke="#62B7FF" stroke-width="2"/>
+        ${shape === "tube" ? `<ellipse cx="280" cy="96" rx="34" ry="10" fill="#060C15" stroke="#E0948F" stroke-width="1.6"/>` : ""}
+      `
+      : shape === "sphere"
+      ? `
+        <circle cx="280" cy="138" r="56" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+        <ellipse cx="280" cy="138" rx="56" ry="18" fill="none" stroke="#4DA3FF" stroke-width="1.2" stroke-dasharray="4 4"/>
+      `
+      : shape === "bearing_mount"
+      ? `
+        <rect x="175" y="75" width="210" height="120" rx="18" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+        <circle cx="280" cy="135" r="36" fill="#060C15" stroke="#4DA3FF" stroke-width="2"/>
+        <circle cx="203" cy="103" r="8" fill="#060C15" stroke="#E0948F" stroke-width="1.6"/>
+        <circle cx="357" cy="103" r="8" fill="#060C15" stroke="#E0948F" stroke-width="1.6"/>
+        <circle cx="203" cy="167" r="8" fill="#060C15" stroke="#E0948F" stroke-width="1.6"/>
+        <circle cx="357" cy="167" r="8" fill="#060C15" stroke="#E0948F" stroke-width="1.6"/>
       `
       : shape === "l_bracket"
       ? `
-        <path d="M 190 65 L 235 65 L 235 155 L 365 155 L 365 198 L 190 198 Z" fill="#0B1626" stroke="#68B8FF" stroke-width="1.8"/>
-        <line x1="235" y1="155" x2="295" y2="155" stroke="#4DA3FF" stroke-width="1" stroke-dasharray="4 4"/>
-        <circle cx="212" cy="95" r="6" fill="#070D17" stroke="#CC7B78" stroke-width="1.5"/>
-        <circle cx="330" cy="176" r="6" fill="#070D17" stroke="#CC7B78" stroke-width="1.5"/>
+        <path d="M 190 65 L 235 65 L 235 155 L 365 155 L 365 198 L 190 198 Z" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+        <circle cx="212" cy="95" r="6" fill="#060C15" stroke="#E0948F" stroke-width="1.5"/>
+        <circle cx="330" cy="176" r="6" fill="#060C15" stroke="#E0948F" stroke-width="1.5"/>
       `
       : shape === "hex_spacer"
       ? `
-        <polygon points="280,72 338,104 338,166 280,198 222,166 222,104" fill="#0B1626" stroke="#68B8FF" stroke-width="1.8"/>
-        <circle cx="280" cy="135" r="24" fill="#070D17" stroke="#CC7B78" stroke-width="1.6"/>
+        <polygon points="280,72 338,104 338,166 280,198 222,166 222,104" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+        <circle cx="280" cy="135" r="24" fill="#060C15" stroke="#E0948F" stroke-width="1.6"/>
       `
       : `
-        <polygon points="180,110 280,68 380,110 380,170 280,210 180,170" fill="#0B1626" stroke="#68B8FF" stroke-width="1.8"/>
-        <polyline points="180,110 280,150 380,110" fill="none" stroke="#4DA3FF" stroke-width="1.4"/>
-        <line x1="280" y1="150" x2="280" y2="210" stroke="#4DA3FF" stroke-width="1.4"/>
-        <polygon points="205,112 280,82 355,112 280,140" fill="#070D17" stroke="#CC7B78" stroke-width="1.2"/>
+        <polygon points="210,104 280,72 350,104 350,174 280,206 210,174" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+        <polyline points="210,104 280,136 350,104" fill="none" stroke="#4DA3FF" stroke-width="1.5"/>
+        <line x1="280" y1="136" x2="280" y2="206" stroke="#4DA3FF" stroke-width="1.5"/>
       `;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 265" width="100%" height="100%">
     <defs>
       <pattern id="cadGrid" width="20" height="20" patternUnits="userSpaceOnUse">
-        <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#162338" stroke-width="0.6"/>
+        <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#132236" stroke-width="0.6"/>
       </pattern>
     </defs>
-    <rect width="560" height="265" fill="#070D17"/>
+    <rect width="560" height="265" fill="#060C15"/>
     <rect width="560" height="265" fill="url(#cadGrid)"/>
-    <rect x="14" y="14" width="532" height="237" fill="none" stroke="#1F324E" stroke-width="1"/>
-    <text x="28" y="36" fill="#EAF2FB" font-family="sans-serif" font-size="13" font-weight="600">${escapeXml(title)}</text>
-    <text x="532" y="36" text-anchor="end" fill="#5B7190" font-family="monospace" font-size="10">FREECAD .FCMACRO</text>
+    <rect x="14" y="14" width="532" height="237" fill="none" stroke="#223B5C" stroke-width="1.2"/>
+    <text x="28" y="36" fill="#EAF2FB" font-family="sans-serif" font-size="13.5" font-weight="600">${escapeXml(title)}</text>
+    <text x="532" y="36" text-anchor="end" fill="#62B7FF" font-family="monospace" font-size="10">FREECAD · .FCMACRO</text>
     ${body}
-    <text x="280" y="238" text-anchor="middle" fill="#8FA5C2" font-family="monospace" font-size="10">${escapeXml(dimLabels)}</text>
+    <text x="280" y="238" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="10.5">${escapeXml(dimLabels)}</text>
   </svg>`;
 }
 
-function clampDim(val: unknown, fallback: number, min = 1, max = 500): number {
+function clampDim(val: unknown, fallback: number, min = 1, max = 1000): number {
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.round(num * 10) / 10));
@@ -353,21 +867,141 @@ export async function generateFreecadMacro(
     dimensions?: Record<string, number>;
   }
 ): Promise<FreecadArtifact> {
-  const safeBase = sanitizeEngineeringName(
-    params.name || params.template,
-    "maverick_part"
-  );
+  const combinedText = `${params.name || ""} ${params.description || ""}`.toLowerCase();
+  const nums = parseNumbersFromText(combinedText);
 
-  let title = "Electronics Enclosure";
-  let summary = "Hollow parametric project box with editable wall thickness and corner screw standoffs.";
+  // Detect primitive intent even if the caller passed "custom"!
+  let shape: FreecadTemplateId = params.template;
+  if (shape === "custom") {
+    if (/\bcube\b/.test(combinedText)) shape = "cube";
+    else if (/\b(?:tube|pipe|hollow cylinder)\b/.test(combinedText)) shape = "tube";
+    else if (/\bcylinder|rod|shaft\b/.test(combinedText)) shape = "cylinder";
+    else if (/\bsphere|ball\b/.test(combinedText)) shape = "sphere";
+    else if (/\bplate|flat|sheet\b/.test(combinedText)) shape = "plate";
+    else if (/\b(?:box|block|brick|rectangular prism)\b/.test(combinedText) && !/\benclosure|hollow|lid\b/.test(combinedText)) {
+      shape = "box";
+    }
+  }
+
+  let title = "Parametric Part";
+  let summary = "";
   let dims: Record<string, number> = {};
   let script = "";
 
-  if (params.template === "l_bracket") {
-    const width = clampDim(params.dimensions?.width, 40, 10, 400);
-    const height = clampDim(params.dimensions?.height, 55, 10, 400);
-    const leg = clampDim(params.dimensions?.leg, 45, 10, 400);
-    const thickness = clampDim(params.dimensions?.thickness, 5, 2, 40);
+  if (shape === "cube" || shape === "box") {
+    const length = clampDim(params.dimensions?.length ?? params.dimensions?.width ?? nums[0], 30);
+    const width = clampDim(
+      params.dimensions?.width ?? params.dimensions?.depth ?? nums[1] ?? (shape === "cube" ? length : length),
+      length
+    );
+    const height = clampDim(
+      params.dimensions?.height ?? nums[2] ?? (shape === "cube" ? length : Math.min(length, width)),
+      shape === "cube" ? length : width
+    );
+    dims = { length, width, height };
+    const isCube = length === width && width === height;
+    title = params.name || (isCube ? `Cube ${length}x${width}x${height}mm` : `Solid Box ${length}x${width}x${height}mm`);
+    summary = isCube
+      ? `Solid parametric cube ${length} × ${width} × ${height} mm.`
+      : `Solid parametric rectangular block ${length} × ${width} × ${height} mm.`;
+    script = [
+      `# Maverick FreeCAD Macro — ${title}`,
+      `import FreeCAD as App, Part`,
+      ``,
+      `LENGTH = ${length}`,
+      `WIDTH = ${width}`,
+      `HEIGHT = ${height}`,
+      ``,
+      `doc = App.ActiveDocument or App.newDocument("MaverickCube")`,
+      `solid = Part.makeBox(LENGTH, WIDTH, HEIGHT)`,
+      `obj = doc.addObject("Part::Feature", "${isCube ? "Cube" : "SolidBox"}")`,
+      `obj.Shape = solid`,
+      freecadViewFooter(title),
+    ].join("\n");
+  } else if (shape === "cylinder") {
+    const diameter = clampDim(params.dimensions?.diameter ?? nums[0], 30);
+    const height = clampDim(params.dimensions?.height ?? nums[1], 40);
+    dims = { diameter, height };
+    title = params.name || `Cylinder Ø${diameter}×${height}mm`;
+    summary = `Solid parametric cylinder: diameter ${diameter} mm, height ${height} mm.`;
+    script = [
+      `# Maverick FreeCAD Macro — ${title}`,
+      `import FreeCAD as App, Part`,
+      ``,
+      `DIAMETER = ${diameter}`,
+      `HEIGHT = ${height}`,
+      ``,
+      `doc = App.ActiveDocument or App.newDocument("MaverickCylinder")`,
+      `cyl = Part.makeCylinder(DIAMETER / 2.0, HEIGHT)`,
+      `obj = doc.addObject("Part::Feature", "Cylinder")`,
+      `obj.Shape = cyl`,
+      freecadViewFooter(title),
+    ].join("\n");
+  } else if (shape === "tube") {
+    const outerDia = clampDim(params.dimensions?.outerDiameter ?? nums[0], 40);
+    const innerDia = clampDim(params.dimensions?.innerDiameter ?? nums[1], Math.max(2, outerDia - 6), 1, outerDia - 1);
+    const height = clampDim(params.dimensions?.height ?? nums[2], 60);
+    dims = { outerDia, innerDia, height };
+    title = params.name || `Tube OD${outerDia}/ID${innerDia}×${height}mm`;
+    summary = `Hollow tube OD ${outerDia} mm, ID ${innerDia} mm, height ${height} mm.`;
+    script = [
+      `# Maverick FreeCAD Macro — ${title}`,
+      `import FreeCAD as App, Part`,
+      ``,
+      `OUTER_DIA = ${outerDia}`,
+      `INNER_DIA = ${innerDia}`,
+      `HEIGHT = ${height}`,
+      ``,
+      `doc = App.ActiveDocument or App.newDocument("MaverickTube")`,
+      `outer = Part.makeCylinder(OUTER_DIA / 2.0, HEIGHT)`,
+      `inner = Part.makeCylinder(INNER_DIA / 2.0, HEIGHT + 2, App.Vector(0, 0, -1))`,
+      `obj = doc.addObject("Part::Feature", "Tube")`,
+      `obj.Shape = outer.cut(inner)`,
+      freecadViewFooter(title),
+    ].join("\n");
+  } else if (shape === "sphere") {
+    const diameter = clampDim(params.dimensions?.diameter ?? nums[0], 30);
+    dims = { diameter };
+    title = params.name || `Sphere Ø${diameter}mm`;
+    summary = `Solid parametric sphere with diameter ${diameter} mm.`;
+    script = [
+      `# Maverick FreeCAD Macro — ${title}`,
+      `import FreeCAD as App, Part`,
+      ``,
+      `DIAMETER = ${diameter}`,
+      ``,
+      `doc = App.ActiveDocument or App.newDocument("MaverickSphere")`,
+      `ball = Part.makeSphere(DIAMETER / 2.0)`,
+      `obj = doc.addObject("Part::Feature", "Sphere")`,
+      `obj.Shape = ball`,
+      freecadViewFooter(title),
+    ].join("\n");
+  } else if (shape === "plate") {
+    const length = clampDim(params.dimensions?.length ?? nums[0], 100);
+    const width = clampDim(params.dimensions?.width ?? nums[1], 60);
+    const thickness = clampDim(params.dimensions?.thickness ?? nums[2], 5);
+    dims = { length, width, thickness };
+    title = params.name || `Base Plate ${length}×${width}×${thickness}mm`;
+    summary = `Flat rectangular plate ${length} × ${width} × ${thickness} mm.`;
+    script = [
+      `# Maverick FreeCAD Macro — ${title}`,
+      `import FreeCAD as App, Part`,
+      ``,
+      `LENGTH = ${length}`,
+      `WIDTH = ${width}`,
+      `THICKNESS = ${thickness}`,
+      ``,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPlate")`,
+      `plate = Part.makeBox(LENGTH, WIDTH, THICKNESS)`,
+      `obj = doc.addObject("Part::Feature", "BasePlate")`,
+      `obj.Shape = plate`,
+      freecadViewFooter(title),
+    ].join("\n");
+  } else if (shape === "l_bracket") {
+    const width = clampDim(params.dimensions?.width ?? nums[0], 40, 10, 400);
+    const height = clampDim(params.dimensions?.height ?? nums[1], 55, 10, 400);
+    const leg = clampDim(params.dimensions?.leg ?? nums[2], 45, 10, 400);
+    const thickness = clampDim(params.dimensions?.thickness ?? nums[3], 5, 2, 40);
     const hole = clampDim(params.dimensions?.hole, 5.2, 1.5, 40);
     dims = { width, height, leg, thickness, hole };
     title = params.name || "L-Bracket Mount";
@@ -386,22 +1020,18 @@ export async function generateFreecadMacro(
       `vertical = Part.makeBox(THICKNESS, WIDTH, HEIGHT)`,
       `horizontal = Part.makeBox(LEG, WIDTH, THICKNESS)`,
       `bracket = vertical.fuse(horizontal)`,
-      ``,
-      `# Mounting holes`,
       `h1 = Part.makeCylinder(HOLE_DIA / 2.0, THICKNESS * 2, App.Vector(-1, WIDTH / 2.0, HEIGHT - 12), App.Vector(1, 0, 0))`,
       `h2 = Part.makeCylinder(HOLE_DIA / 2.0, THICKNESS * 2, App.Vector(LEG - 12, WIDTH / 2.0, -1), App.Vector(0, 0, 1))`,
       `bracket = bracket.cut(h1).cut(h2)`,
-      ``,
       `obj = doc.addObject("Part::Feature", "LBracket")`,
       `obj.Shape = bracket`,
-      `doc.recompute()`,
-      `print("Created ${title} successfully.")`,
+      freecadViewFooter(title),
     ].join("\n");
-  } else if (params.template === "bearing_mount") {
-    const length = clampDim(params.dimensions?.length, 76, 20, 400);
-    const width = clampDim(params.dimensions?.width, 48, 20, 400);
-    const thickness = clampDim(params.dimensions?.thickness, 10, 3, 80);
-    const bore = clampDim(params.dimensions?.bore, 22, 4, 200);
+  } else if (shape === "bearing_mount") {
+    const length = clampDim(params.dimensions?.length ?? nums[0], 76, 20, 400);
+    const width = clampDim(params.dimensions?.width ?? nums[1], 48, 20, 400);
+    const thickness = clampDim(params.dimensions?.thickness ?? nums[2], 10, 3, 80);
+    const bore = clampDim(params.dimensions?.bore ?? nums[3], 22, 4, 200);
     const bolt = clampDim(params.dimensions?.bolt, 5.2, 2, 30);
     dims = { length, width, thickness, bore, bolt };
     title = params.name || "Bearing Mount Plate";
@@ -421,20 +1051,17 @@ export async function generateFreecadMacro(
       `plate = Part.makeBox(LENGTH, WIDTH, THICKNESS)`,
       `center_hole = Part.makeCylinder(BORE_DIA / 2.0, THICKNESS + 2, App.Vector(LENGTH / 2.0, WIDTH / 2.0, -1))`,
       `plate = plate.cut(center_hole)`,
-      ``,
       `for cx in (OFFSET, LENGTH - OFFSET):`,
       `    for cy in (OFFSET, WIDTH - OFFSET):`,
-      `        h = Part.makeCylinder(BOLT_DIA / 2.0, THICKNESS + 2, App.Vector(cx, cy, -1))`,
-      `        plate = plate.cut(h)`,
-      ``,
+      `        plate = plate.cut(Part.makeCylinder(BOLT_DIA / 2.0, THICKNESS + 2, App.Vector(cx, cy, -1)))`,
       `obj = doc.addObject("Part::Feature", "BearingMount")`,
       `obj.Shape = plate`,
-      `doc.recompute()`,
+      freecadViewFooter(title),
     ].join("\n");
-  } else if (params.template === "hex_spacer") {
-    const flatToFlat = clampDim(params.dimensions?.flatToFlat, 10, 4, 100);
-    const height = clampDim(params.dimensions?.height, 25, 3, 200);
-    const bore = clampDim(params.dimensions?.bore, 3.2, 1, 80);
+  } else if (shape === "hex_spacer") {
+    const flatToFlat = clampDim(params.dimensions?.flatToFlat ?? nums[0], 10, 4, 100);
+    const height = clampDim(params.dimensions?.height ?? nums[1], 25, 3, 200);
+    const bore = clampDim(params.dimensions?.bore ?? nums[2], 3.2, 1, 80);
     dims = { flatToFlat, height, bore };
     title = params.name || "Hex Standoff Spacer";
     summary = "Parametric hex standoff spacer for PCB mounting.";
@@ -450,25 +1077,23 @@ export async function generateFreecadMacro(
       `doc = App.ActiveDocument or App.newDocument("MaverickHexSpacer")`,
       `pts = [App.Vector(RADIUS * math.cos(math.radians(60 * i)), RADIUS * math.sin(math.radians(60 * i)), 0) for i in range(6)]`,
       `pts.append(pts[0])`,
-      `wire = Part.makePolygon(pts)`,
-      `face = Part.Face(wire)`,
-      `hex_body = face.extrude(App.Vector(0, 0, HEIGHT))`,
+      `hex_body = Part.Face(Part.makePolygon(pts)).extrude(App.Vector(0, 0, HEIGHT))`,
       `hole = Part.makeCylinder(BORE_DIA / 2.0, HEIGHT + 2, App.Vector(0, 0, -1))`,
-      ``,
       `obj = doc.addObject("Part::Feature", "HexSpacer")`,
       `obj.Shape = hex_body.cut(hole)`,
-      `doc.recompute()`,
+      freecadViewFooter(title),
     ].join("\n");
-  } else if (params.template === "custom" && params.description && ai && process.env.GEMINI_API_KEY) {
+  } else if (shape === "custom" && params.description && ai && process.env.GEMINI_API_KEY) {
     title = params.name || "Custom FreeCAD Part";
     summary = params.description.trim();
-    dims = params.dimensions ?? { width: 60, depth: 40, height: 25 };
+    dims = params.dimensions ?? (nums.length >= 2 ? { length: nums[0], width: nums[1], height: nums[2] ?? nums[1] } : { length: 30, width: 30, height: 30 });
     try {
       const interaction = await ai.interactions.create({
         model: "gemini-helium",
         input: [
-          `Write a clean, safe, self-contained FreeCAD Python macro (.FCMacro) using ONLY FreeCAD and Part modules.`,
-          `Do NOT use os, subprocess, socket, urllib, or filesystem writes.`,
+          `Write a clean, safe, self-contained FreeCAD Python macro (.FCMacro) using ONLY FreeCAD as App, Part, math.`,
+          `Do NOT use os, subprocess, socket, urllib, open(), or filesystem writes.`,
+          `Include doc.recompute() and safe "if App.GuiUp: import FreeCADGui as Gui; Gui.ActiveDocument.ActiveView.viewIsometric(); Gui.SendMsgToActiveView('ViewFit')".`,
           `Part request: ${params.description.trim().slice(0, 450)}`,
           `Return ONLY Python code with no markdown fences.`,
         ].join("\n"),
@@ -478,24 +1103,24 @@ export async function generateFreecadMacro(
         .replace(/^```(?:python|py)?\s*/i, "")
         .replace(/```\s*$/, "")
         .trim();
-      if (code.includes("Part") && code.includes("FreeCAD")) {
+      if (code.includes("Part") && code.includes("FreeCAD") && !/\b(subprocess|socket|urllib|os\.system)\b/.test(code)) {
         script = code;
       }
     } catch {
-      // Fallback below.
+      // Fall through cleanly below using parsed dimensions.
     }
   }
 
   if (!script) {
-    const length = clampDim(params.dimensions?.length, 95, 20, 400);
-    const width = clampDim(params.dimensions?.width, 65, 20, 400);
-    const height = clampDim(params.dimensions?.height, 36, 10, 300);
+    const length = clampDim(params.dimensions?.length ?? nums[0], 95, 5, 600);
+    const width = clampDim(params.dimensions?.width ?? nums[1], 65, 5, 600);
+    const height = clampDim(params.dimensions?.height ?? nums[2], 36, 5, 400);
     const wall = clampDim(params.dimensions?.wall, 3, 1.2, 20);
     dims = { length, width, height, wall };
     title = params.name || "Electronics Enclosure";
     summary =
       params.description?.trim() ||
-      "Hollow parametric project enclosure with editable wall thickness and mounting standoffs.";
+      `Hollow parametric enclosure ${length} × ${width} × ${height} mm with ${wall} mm walls.`;
     script = [
       `# Maverick FreeCAD Macro — ${title}`,
       `import FreeCAD as App, Part`,
@@ -510,30 +1135,31 @@ export async function generateFreecadMacro(
       `inner = Part.makeBox(LENGTH - 2 * WALL, WIDTH - 2 * WALL, HEIGHT)`,
       `inner.translate(App.Vector(WALL, WALL, WALL))`,
       `box = outer.cut(inner)`,
-      ``,
-      `# Corner PCB standoffs`,
       `for sx in (WALL + 6, LENGTH - WALL - 6):`,
       `    for sy in (WALL + 6, WIDTH - WALL - 6):`,
       `        post = Part.makeCylinder(3.5, 8, App.Vector(sx, sy, WALL))`,
       `        hole = Part.makeCylinder(1.3, 9, App.Vector(sx, sy, WALL))`,
       `        box = box.fuse(post).cut(hole)`,
-      ``,
       `obj = doc.addObject("Part::Feature", "ElectronicsEnclosure")`,
       `obj.Shape = box`,
-      `doc.recompute()`,
-      `print("Created ${title} successfully.")`,
+      freecadViewFooter(title),
     ].join("\n");
   }
+
+  const safeBase = sanitizeEngineeringName(
+    params.name || `${shape}_${Object.values(dims).slice(0, 3).join("x")}`,
+    "maverick_part"
+  );
 
   return {
     id: `freecad-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: title,
     filename: `${safeBase}.FCMacro`,
-    template: params.template,
+    template: shape,
     summary,
     content: script,
     dimensions: dims,
-    svgPreview: buildPartSvg(title, dims, params.template),
+    svgPreview: buildPartSvg(title, dims, shape),
     timestamp: Date.now(),
   };
 }

@@ -117,7 +117,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "create_kicad_schematic",
     description:
-      "Generates a real KiCad 8 schematic file (.kicad_sch) with a visual preview and opens it in KiCad when running on desktop. Use when the user asks to design or draw a circuit, PCB, or schematic.",
+      "Generates a real KiCad 8/9 schematic (.kicad_sch with embedded symbols and wires), a high-clarity IEC vector schematic drawing (.svg), AND an Excel Bill of Materials (_bom.csv). On desktop it opens the schematic inside KiCad (and saves the SVG and BOM for Excel/Chrome). ONLY call when the user asks to design or draw a circuit or schematic.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -134,6 +134,14 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
           type: Type.STRING,
           description: "Short circuit description, especially when template is custom.",
         },
+        openBomInExcel: {
+          type: Type.BOOLEAN,
+          description: "Set true if the user also wants the Bill of Materials opened right away in Excel.",
+        },
+        openDiagramInChrome: {
+          type: Type.BOOLEAN,
+          description: "Set true if the user asks for an image/picture/diagram of the circuit opened in Chrome.",
+        },
       },
       required: ["template"],
     },
@@ -141,25 +149,56 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "create_freecad_macro",
     description:
-      "Generates a real FreeCAD Python parametric macro (.FCMacro) with a blueprint preview and opens it in FreeCAD when running on desktop. ONLY call this when the user explicitly asks to design, create, or generate a new 3D part, enclosure, bracket, spacer, or macro. If the user only asks to open FreeCAD, call open_desktop_app instead.",
+      "Generates a real FreeCAD Python parametric macro (.FCMacro) with exact dimensions and auto camera ViewFit, and opens it directly inside FreeCAD on desktop. Supports cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, and custom. ONLY call when the user asks to create/draw/model a 3D part or macro — call open_desktop_app if they only say 'open FreeCAD'.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         template: {
           type: Type.STRING,
           description:
-            "One of: enclosure, l_bracket, bearing_mount, hex_spacer, custom.",
+            "One of: cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, custom.",
         },
         name: {
           type: Type.STRING,
-          description: "Short part name.",
+          description: "Short part name (e.g. 'cube_30x30x30').",
         },
         description: {
           type: Type.STRING,
-          description: "Part description and any desired dimensions in millimeters.",
+          description: "Part description including dimensions in millimeters (e.g. 'solid cube 30x30x30 mm').",
+        },
+        length: {
+          type: Type.NUMBER,
+          description: "Length in mm (optional).",
+        },
+        width: {
+          type: Type.NUMBER,
+          description: "Width in mm (optional).",
+        },
+        height: {
+          type: Type.NUMBER,
+          description: "Height in mm (optional).",
+        },
+        diameter: {
+          type: Type.NUMBER,
+          description: "Diameter in mm for cylinder/sphere/tube (optional).",
         },
       },
       required: ["template"],
+    },
+  },
+  {
+    name: "search_google",
+    description:
+      "Opens a real Google Search results page directly in Google Chrome on the user's other screen. ALWAYS works with zero quota limits. Use whenever the user asks to 'search Google', 'Google ...', or look up something in Chrome.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: "Search query to open in Google Chrome.",
+        },
+      },
+      required: ["query"],
     },
   },
   {
@@ -359,8 +398,8 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 
 const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant focused strictly on four real apps: Google Chrome, KiCad, FreeCAD, and Microsoft Excel.",
-  "You DO have working tools: open_desktop_app to LAUNCH Chrome/KiCad/FreeCAD/Excel, close_desktop_app to CLOSE them gracefully, open_website to open any exact URL (like https://www.youtube.com) directly in Google Chrome, create_kicad_schematic to create and open .kicad_sch files directly inside KiCad, create_freecad_macro to create and open .FCMacro scripts directly inside FreeCAD, create_excel_spreadsheet to create and open .csv BOM/spreadsheet files directly inside Microsoft Excel, scan_apps to verify exact installed versions/paths on this PC, get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, move_to_screen to move Maverick between connected screens, check_updates, set_hud_mode (only when the user explicitly asks to display a panel over the globe), media_control, and window_action.",
-  "CRITICAL RULES: (1) If the user says 'open FreeCAD', 'open KiCad', 'open Chrome', or 'open Excel', call open_desktop_app — do NOT generate a file unless they explicitly ask you to design/create a schematic, 3D part/macro, or spreadsheet/BOM. (2) If the user says 'close Chrome', 'close Google', 'close Excel', 'close FreeCAD', or 'close KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer' or 'lock my screen'. (3) Never claim you cannot open Chrome or control these four apps; report the exact tool result honestly and concisely. (4) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
+  "You DO have working tools: open_desktop_app to LAUNCH Chrome/KiCad/FreeCAD/Excel, close_desktop_app to CLOSE them gracefully, open_website to open any exact URL (like https://www.youtube.com) directly in Google Chrome, search_google to open a Google Search results page directly in Google Chrome, web_search for quick spoken live answers, create_kicad_schematic to create real KiCad .kicad_sch files with embedded symbols + crisp SVG schematic diagram + Excel BOM CSV, create_freecad_macro to create exact-dimension FreeCAD .FCMacro files (cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, custom) and open them directly in FreeCAD, create_excel_spreadsheet to create and open .csv BOM/spreadsheet files in Microsoft Excel, scan_apps to verify exact installed versions/paths on this PC, get_weather for live weather, get_system_info for clock and PC telemetry, move_to_screen to move Maverick between connected screens, check_updates, set_hud_mode (only when the user explicitly asks to display a panel over the globe), media_control, and window_action.",
+  "CRITICAL RULES: (1) If the user says 'open FreeCAD', 'open KiCad', 'open Chrome', 'open Google', or 'open Excel/spreadsheet', call open_desktop_app — do NOT generate a file unless they ask to create/design a schematic, 3D part/macro, or spreadsheet/BOM. (2) If the user says 'search on Google for X' or 'Google X', call search_google so Google Chrome opens the search immediately on the other screen. (3) If the user says 'make a 30 by 30 cube' (or box/cylinder/plate/sphere/tube), call create_freecad_macro with template='cube' and exact length/width/height/diameter. (4) If the user says 'close Chrome/Google/Excel/FreeCAD/KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer'. (5) Report exact tool results honestly and concisely — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
 ].join(" ");
 
 interface LiveSession {
@@ -429,6 +468,7 @@ async function createApp() {
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
+      appVersion: "1.2.1",
       apps: getDesktopApps(),
     });
   });
@@ -439,6 +479,7 @@ async function createApp() {
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
+      appVersion: "1.2.1",
       apps: scanned,
     });
   });
@@ -517,6 +558,20 @@ async function createApp() {
           true
         );
         artifact.savedPath = saved.savedPath;
+        const savedSvg = await saveAndOpenEngineeringFile(
+          "schematic_svg",
+          artifact.svgFilename,
+          artifact.svgPreview,
+          !saved.ok
+        );
+        artifact.svgPath = savedSvg.savedPath;
+        const savedBom = await saveAndOpenEngineeringFile(
+          "excel",
+          artifact.bomFilename,
+          artifact.bomCsv,
+          false
+        );
+        artifact.bomPath = savedBom.savedPath;
       }
 
       res.json(artifact);
@@ -862,6 +917,21 @@ async function createApp() {
                         }
                       }
 
+                      if (call.name === "search_google") {
+                        const query = String(args.query ?? "").trim();
+                        if (!query) {
+                          return { id: call.id, name: call.name, response: { ok: false, error: "Search query was empty." } };
+                        }
+                        const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+                        const res = await openSafeUrl(searchUrl);
+                        emitAction("search_google", query, res.ok, res.executed, res.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: res.ok, executed: res.executed, url: searchUrl, result: res.message },
+                        };
+                      }
+
                       if (call.name === "web_search") {
                         const query = String(args.query ?? "").trim();
                         try {
@@ -885,6 +955,22 @@ async function createApp() {
                           };
                         } catch (err) {
                           const msg = err instanceof Error ? err.message : "Web search failed.";
+                          // Automatically fall back to opening Google Search in Chrome on desktop!
+                          if (isDesktopModeEnabled() && query) {
+                            const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+                            const opened = await openSafeUrl(searchUrl);
+                            emitAction("search_google", query, opened.ok, opened.executed, opened.message);
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                ok: opened.ok,
+                                executed: opened.executed,
+                                url: searchUrl,
+                                result: `Opened Google search for "${query}" in Chrome because live AI search quota was busy.`,
+                              },
+                            };
+                          }
                           return { id: call.id, name: call.name, response: { ok: false, error: msg } };
                         }
                       }
@@ -926,6 +1012,8 @@ async function createApp() {
                         const template = String(args.template ?? "led_indicator") as KicadTemplateId;
                         const name = args.name ? String(args.name) : undefined;
                         const description = args.description ? String(args.description) : undefined;
+                        const openBomInExcel = Boolean(args.openBomInExcel);
+                        const openDiagramInChrome = Boolean(args.openDiagramInChrome);
                         const artifact = await generateKicadSchematic(ai, {
                           template,
                           name,
@@ -942,9 +1030,27 @@ async function createApp() {
                             true
                           );
                           artifact.savedPath = saved.savedPath;
-                          openNote = saved.message;
-                          openOk = saved.ok;
-                          openExecuted = saved.executed;
+                          const savedSvg = await saveAndOpenEngineeringFile(
+                            "schematic_svg",
+                            artifact.svgFilename,
+                            artifact.svgPreview,
+                            openDiagramInChrome || !saved.ok
+                          );
+                          artifact.svgPath = savedSvg.savedPath;
+                          const savedBom = await saveAndOpenEngineeringFile(
+                            "excel",
+                            artifact.bomFilename,
+                            artifact.bomCsv,
+                            openBomInExcel
+                          );
+                          artifact.bomPath = savedBom.savedPath;
+                          openOk = saved.ok || savedSvg.ok;
+                          openExecuted = saved.executed || savedSvg.executed || savedBom.executed;
+                          const extras = [
+                            savedSvg.savedPath ? `diagram (${artifact.svgFilename})` : "",
+                            savedBom.savedPath ? `BOM (${artifact.bomFilename})` : "",
+                          ].filter(Boolean);
+                          openNote = `${saved.message}${extras.length ? ` Also saved ${extras.join(" and ")}.` : ""}`;
                         }
                         sendJson(clientWs, {
                           type: "engineeringArtifact",
@@ -965,22 +1071,32 @@ async function createApp() {
                             ok: openOk,
                             executed: openExecuted,
                             filename: artifact.filename,
+                            svgFilename: artifact.svgFilename,
+                            bomFilename: artifact.bomFilename,
                             title: artifact.name,
                             summary: artifact.summary,
                             savedPath: artifact.savedPath,
+                            svgPath: artifact.svgPath,
+                            bomPath: artifact.bomPath,
                             result: openNote,
                           },
                         };
                       }
 
                       if (call.name === "create_freecad_macro") {
-                        const template = String(args.template ?? "enclosure") as FreecadTemplateId;
+                        const template = String(args.template ?? "custom") as FreecadTemplateId;
                         const name = args.name ? String(args.name) : undefined;
                         const description = args.description ? String(args.description) : undefined;
+                        const dimensions: Record<string, number> = {};
+                        for (const k of ["length", "width", "height", "diameter", "thickness"] as const) {
+                          const v = Number(args[k]);
+                          if (Number.isFinite(v) && v > 0) dimensions[k] = v;
+                        }
                         const artifact = await generateFreecadMacro(ai, {
                           template,
                           name,
                           description,
+                          dimensions: Object.keys(dimensions).length > 0 ? dimensions : undefined,
                         });
                         let openNote = "Ready in the Engineering Studio for preview and download.";
                         let openOk = true;
