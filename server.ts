@@ -7,6 +7,8 @@ import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI, Modality, Type } from "@google/genai";
 import type { FunctionDeclaration, LiveServerMessage } from "@google/genai";
 import {
+  closeDesktopApp,
+  getDefaultBrowser,
   getDesktopApps,
   isDesktopModeEnabled,
   openDesktopApp,
@@ -138,7 +140,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "create_freecad_macro",
     description:
-      "Generates a real FreeCAD Python parametric macro (.FCMacro) with a blueprint preview and opens it in FreeCAD when running on desktop. Use when the user asks to model or draw a 3D part, enclosure, bracket, spacer, or mount.",
+      "Generates a real FreeCAD Python parametric macro (.FCMacro) with a blueprint preview and opens it in FreeCAD when running on desktop. ONLY call this when the user explicitly asks to design, create, or generate a new 3D part, enclosure, bracket, spacer, or macro. If the user only asks to open FreeCAD, call open_desktop_app instead.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -162,7 +164,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "window_action",
     description:
-      "Performs safe desktop actions such as locking the computer or opening the Maverick Documents folder.",
+      "Performs safe desktop actions: 'lock' (ONLY when the user explicitly asks to lock the computer or lock the screen — NEVER use 'lock' to close an app or browser!) or 'open_documents' (opens the Maverick Documents folder).",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -177,13 +179,28 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "open_desktop_app",
     description:
-      "Launches an installed desktop application (including KiCad, FreeCAD, Arduino IDE, Blender, VS Code, Chrome, Edge, Spotify, Slack, Discord, Terminal, PowerShell, Task Manager, Files, Notes, Calculator, or any auto-detected Start Menu app).",
+      "Directly launches an installed desktop application (including FreeCAD, KiCad, Arduino IDE, Blender, VS Code, Google Chrome, Microsoft Edge, Firefox, Brave, Spotify, Slack, Discord, Terminal, PowerShell, Task Manager, Files, Notes, Calculator, or any auto-detected Start Menu app). Call this whenever the user asks to open or launch an app.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         appName: {
           type: Type.STRING,
-          description: "The name or id of the desktop application to open.",
+          description: "The name or id of the desktop application to open (e.g. FreeCAD, KiCad, Chrome).",
+        },
+      },
+      required: ["appName"],
+    },
+  },
+  {
+    name: "close_desktop_app",
+    description:
+      "Safely closes a running desktop application or browser (e.g. Chrome, Google, Edge, Firefox, Brave, FreeCAD, KiCad, VS Code, Spotify, Notes, Calculator). ALWAYS use this when asked to close an app or browser — NEVER call window_action('lock') to close anything.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        appName: {
+          type: Type.STRING,
+          description: "Name of the app or browser to close (e.g. Google Chrome, browser, FreeCAD, KiCad).",
         },
       },
       required: ["appName"],
@@ -192,7 +209,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "open_website",
     description:
-      "Opens a safe http or https website URL in the user's default desktop browser when asked to open a specific site.",
+      "Directly opens the exact requested http or https website URL in the user's real default desktop browser (e.g. 'open YouTube' -> https://www.youtube.com, 'open GitHub' -> https://github.com). NEVER open google.com instead of the requested website.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -312,12 +329,11 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a sharp, calm, capable fullscreen voice-driven engineering cockpit assistant built for real work.",
-  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, open_desktop_app for launching installed apps (prioritizing KiCad and FreeCAD, plus other allowed desktop apps), create_kicad_schematic for real .kicad_sch files, create_freecad_macro for real .FCMacro scripts, set_hud_mode to open or dismiss HUD overlays purely by voice ('standby', 'kicad', 'freecad', 'weather', 'intel', 'system', 'tokens'), move_to_screen to move Maverick between connected monitors ('screen 1', 'screen 2'), check_updates to check for desktop app updates, media_control, open_website, and window_action.",
-  "The interface has no dashboard tabs or buttons — operate panels purely by calling set_hud_mode when the user asks to inspect schematics, FreeCAD macros, weather, search results, system telemetry, or token usage, and call set_hud_mode with 'standby' when asked to clear or close the panel.",
-  "ALWAYS call the appropriate tool instead of saying you cannot check the weather, search the web, control apps, or check updates.",
+  "You are Maverick, a sharp, calm, capable fullscreen voice-driven engineering cockpit assistant built for real desktop control.",
+  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock, default browser, and PC telemetry, open_desktop_app to LAUNCH installed apps (like FreeCAD, KiCad, Chrome, etc.), close_desktop_app to CLOSE running apps or browsers, open_website to open any exact URL (like https://www.youtube.com) in the user's real default browser, create_kicad_schematic for NEW .kicad_sch files, create_freecad_macro for NEW .FCMacro scripts, set_hud_mode to open or dismiss HUD overlays by voice ('standby', 'kicad', 'freecad', 'weather', 'intel', 'system', 'tokens'), move_to_screen to move Maverick between connected monitors ('screen 1', 'screen 2'), check_updates to check for desktop app updates, media_control, and window_action.",
+  "CRITICAL RULES: (1) If the user says 'open FreeCAD' or 'open KiCad', call open_desktop_app — do NOT generate a file unless they explicitly ask you to design/create a part, enclosure, or schematic. (2) If the user says 'close Google', 'close Chrome', or 'close <app>', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer' or 'lock my screen'. (3) When asked to open YouTube or any website, pass the exact URL (e.g. https://www.youtube.com) to open_website — do NOT claim you cannot control their browser. (4) Report the actual tool result honestly.",
+  "The interface has no dashboard tabs or buttons — operate panels purely by calling set_hud_mode, and call set_hud_mode with 'standby' when asked to clear or close the panel.",
   "Speak naturally and concisely — usually 1 to 3 crisp sentences without markdown, bullet symbols, emojis, or asterisks.",
-  "If a tool runs in web preview mode instead of local desktop mode, state the actual tool result honestly and briefly.",
   "If the user interrupts you, stop gracefully and respond to their new request.",
 ].join(" ");
 
@@ -671,6 +687,12 @@ async function createApp() {
       };
 
       try {
+        const detectedBrowser = await getDefaultBrowser().catch(() => ({
+          name: "System Default Browser",
+          exe: "",
+        }));
+        const liveSystemInstruction = `${SYSTEM_INSTRUCTION} On this computer, the user's detected default browser is ${detectedBrowser.name}.`;
+
         const connected = (await liveAi.live.connect({
           model: "gemini-4-live",
           config: {
@@ -683,7 +705,7 @@ async function createApp() {
             inputAudioTranscription: {},
             outputAudioTranscription: {},
             tools: [{ functionDeclarations: VOICE_COMMANDS }],
-            systemInstruction: SYSTEM_INSTRUCTION,
+            systemInstruction: liveSystemInstruction,
           },
           callbacks: {
             onopen: () => {},
@@ -833,6 +855,10 @@ async function createApp() {
 
                       if (call.name === "get_system_info") {
                         const sys = getHostSystemStatus();
+                        const browser = await getDefaultBrowser().catch(() => ({
+                          name: "System Default Browser",
+                          exe: "",
+                        }));
                         const now = new Date();
                         emitAction(
                           "get_system_info",
@@ -850,6 +876,7 @@ async function createApp() {
                             localDate: now.toLocaleDateString(),
                             hostname: sys.hostname,
                             platform: sys.platform,
+                            defaultBrowser: browser.name,
                             cpuCores: sys.cpuCores,
                             memoryUsedGb: sys.memoryUsedGb,
                             memoryTotalGb: sys.memoryTotalGb,
@@ -1063,6 +1090,17 @@ async function createApp() {
                         const appName = String(args.appName ?? "").trim();
                         const res = await openDesktopApp(appName);
                         emitAction("open_desktop_app", res.target || appName, res.ok, res.executed, res.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: res.ok, executed: res.executed, result: res.message },
+                        };
+                      }
+
+                      if (call.name === "close_desktop_app") {
+                        const appName = String(args.appName ?? "").trim();
+                        const res = await closeDesktopApp(appName);
+                        emitAction("close_desktop_app", res.target || appName, res.ok, res.executed, res.message);
                         return {
                           id: call.id,
                           name: call.name,
