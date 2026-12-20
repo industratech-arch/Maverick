@@ -258,6 +258,10 @@ function ensureUserEnvTemplate() {
         "# This file stays untouched when Maverick installs automatic updates.",
         "GEMINI_API_KEY=",
         "",
+        "# Optional: if your GitHub repo is Private, add a read-only token",
+        "# (Contents: Read-only on industratech-arch/Maverick) for auto-updates:",
+        "# GH_TOKEN=",
+        "",
       ].join("\n"),
       "utf8"
     );
@@ -343,11 +347,31 @@ function configureAutoUpdater() {
   });
 
   autoUpdater.on("update-downloaded", (info) => {
+    const nextVersion = info?.version || "";
     sendUpdateStatus({
       status: "downloaded",
       version: app.getVersion(),
-      nextVersion: info?.version,
+      nextVersion,
     });
+    if (app.isPackaged) {
+      void dialog
+        .showMessageBox(mainWindow || undefined, {
+          type: "info",
+          title: "Maverick Update Ready",
+          message: `Maverick ${nextVersion} has been downloaded.`,
+          detail:
+            "Restart now to apply the update automatically, or choose Later to install when you close Maverick.",
+          buttons: ["Restart & Install", "Later"],
+          defaultId: 0,
+          cancelId: 1,
+        })
+        .then(({ response }) => {
+          if (response === 0) {
+            autoUpdater.quitAndInstall();
+          }
+        })
+        .catch(() => {});
+    }
   });
 
   autoUpdater.on("error", (err) => {
@@ -689,7 +713,7 @@ if (!gotSingleInstanceLock) {
     // Silently check for published updates shortly after launch in packaged builds.
     if (app.isPackaged) {
       setTimeout(() => {
-        void autoUpdater.checkForUpdatesAndNotify().catch(() => {});
+        void autoUpdater.checkForUpdates().catch(() => {});
       }, 6000);
     }
   });
