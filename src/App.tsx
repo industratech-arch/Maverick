@@ -137,7 +137,7 @@ export default function App() {
   const isElectron = Boolean(bridge?.isDesktopApp);
 
   const [hudMode, setHudMode] = useState<HudMode>("standby");
-  const [selectedVoice, setSelectedVoice] = useState("Zephyr");
+  const [selectedVoice, setSelectedVoice] = useState("Charon");
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
@@ -278,10 +278,13 @@ export default function App() {
     }
   }, []);
 
-  const handleSearchUpdate = useCallback((entry: SearchEntry) => {
-    setSearches((prev) => [entry, ...prev].slice(0, 12));
-    setHudMode("intel");
-  }, []);
+  const handleSearchUpdate = useCallback(
+    (entry: SearchEntry) => {
+      setSearches((prev) => [entry, ...prev].slice(0, 12));
+      showNotice(`INTEL · ${entry.query.slice(0, 48)}`);
+    },
+    [showNotice]
+  );
 
   const handleEngineeringArtifact = useCallback(
     (kind: "kicad" | "freecad", artifact: KicadArtifact | FreecadArtifact) => {
@@ -289,13 +292,11 @@ export default function App() {
         setKicadArtifacts((prev) =>
           [artifact as KicadArtifact, ...prev].slice(0, 8)
         );
-        setHudMode("kicad");
         showNotice(`KICAD · ${artifact.filename}`);
       } else {
         setFreecadArtifacts((prev) =>
           [artifact as FreecadArtifact, ...prev].slice(0, 8)
         );
-        setHudMode("freecad");
         showNotice(`FREECAD · ${artifact.filename}`);
       }
     },

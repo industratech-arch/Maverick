@@ -16,6 +16,7 @@ import {
   runMediaControl,
   runSystemWindowAction,
   saveAndOpenEngineeringFile,
+  scanCoreApps,
 } from "./desktop/controller.ts";
 import {
   getHostSystemStatus,
@@ -179,13 +180,13 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "open_desktop_app",
     description:
-      "Directly launches an installed desktop application (including FreeCAD, KiCad, Arduino IDE, Blender, VS Code, Google Chrome, Microsoft Edge, Firefox, Brave, Spotify, Slack, Discord, Terminal, PowerShell, Task Manager, Files, Notes, Calculator, or any auto-detected Start Menu app). Call this whenever the user asks to open or launch an app.",
+      "Directly launches one of the four supported desktop applications: Google Chrome, KiCad, FreeCAD, or Microsoft Excel. Call this whenever the user asks to open or launch any of those apps.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         appName: {
           type: Type.STRING,
-          description: "The name or id of the desktop application to open (e.g. FreeCAD, KiCad, Chrome).",
+          description: "App to open: Google Chrome, KiCad, FreeCAD, or Microsoft Excel.",
         },
       },
       required: ["appName"],
@@ -194,22 +195,50 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "close_desktop_app",
     description:
-      "Safely closes a running desktop application or browser (e.g. Chrome, Google, Edge, Firefox, Brave, FreeCAD, KiCad, VS Code, Spotify, Notes, Calculator). ALWAYS use this when asked to close an app or browser — NEVER call window_action('lock') to close anything.",
+      "Safely closes a running supported desktop application: Google Chrome, KiCad, FreeCAD, or Microsoft Excel. ALWAYS use this when asked to close an app or browser — NEVER call window_action('lock') to close anything.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         appName: {
           type: Type.STRING,
-          description: "Name of the app or browser to close (e.g. Google Chrome, browser, FreeCAD, KiCad).",
+          description: "App to close: Google Chrome, KiCad, FreeCAD, or Microsoft Excel.",
         },
       },
       required: ["appName"],
     },
   },
   {
+    name: "create_excel_spreadsheet",
+    description:
+      "Creates a real Excel-ready CSV spreadsheet (with UTF-8 BOM for clean Excel columns) such as a Bill of Materials (BOM), parts list, pricing sheet, or schedule, saves it in Documents/Maverick/Excel, and opens it directly inside Microsoft Excel on desktop.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        filename: {
+          type: Type.STRING,
+          description: "Short filename without extension (e.g. 'power_supply_bom').",
+        },
+        csvContent: {
+          type: Type.STRING,
+          description: "Valid CSV text with a header row on line 1 and data rows separated by newlines.",
+        },
+      },
+      required: ["filename", "csvContent"],
+    },
+  },
+  {
+    name: "scan_apps",
+    description:
+      "Scans this computer (Windows registry, Start Menu, and installed drives) to find the exact install folders and versions of Google Chrome, KiCad, FreeCAD, and Microsoft Excel.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
     name: "open_website",
     description:
-      "Directly opens the exact requested http or https website URL in the user's real default desktop browser (e.g. 'open YouTube' -> https://www.youtube.com, 'open GitHub' -> https://github.com). NEVER open google.com instead of the requested website.",
+      "Directly opens the exact requested http or https website URL in Google Chrome (e.g. 'open YouTube' -> https://www.youtube.com, 'open GitHub' -> https://github.com). NEVER open google.com instead of the requested website.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -329,12 +358,9 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a sharp, calm, capable fullscreen voice-driven engineering cockpit assistant built for real desktop control.",
-  "You DO have real-time tools: get_weather for live weather, web_search for live Google Search, get_system_info for clock, default browser, and PC telemetry, open_desktop_app to LAUNCH installed apps (like FreeCAD, KiCad, Chrome, etc.), close_desktop_app to CLOSE running apps or browsers, open_website to open any exact URL (like https://www.youtube.com) in the user's real default browser, create_kicad_schematic for NEW .kicad_sch files, create_freecad_macro for NEW .FCMacro scripts, set_hud_mode to open or dismiss HUD overlays by voice ('standby', 'kicad', 'freecad', 'weather', 'intel', 'system', 'tokens'), move_to_screen to move Maverick between connected monitors ('screen 1', 'screen 2'), check_updates to check for desktop app updates, media_control, and window_action.",
-  "CRITICAL RULES: (1) If the user says 'open FreeCAD' or 'open KiCad', call open_desktop_app — do NOT generate a file unless they explicitly ask you to design/create a part, enclosure, or schematic. (2) If the user says 'close Google', 'close Chrome', or 'close <app>', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer' or 'lock my screen'. (3) When asked to open YouTube or any website, pass the exact URL (e.g. https://www.youtube.com) to open_website — do NOT claim you cannot control their browser. (4) Report the actual tool result honestly.",
-  "The interface has no dashboard tabs or buttons — operate panels purely by calling set_hud_mode, and call set_hud_mode with 'standby' when asked to clear or close the panel.",
-  "Speak naturally and concisely — usually 1 to 3 crisp sentences without markdown, bullet symbols, emojis, or asterisks.",
-  "If the user interrupts you, stop gracefully and respond to their new request.",
+  "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant focused strictly on four real apps: Google Chrome, KiCad, FreeCAD, and Microsoft Excel.",
+  "You DO have working tools: open_desktop_app to LAUNCH Chrome/KiCad/FreeCAD/Excel, close_desktop_app to CLOSE them gracefully, open_website to open any exact URL (like https://www.youtube.com) directly in Google Chrome, create_kicad_schematic to create and open .kicad_sch files directly inside KiCad, create_freecad_macro to create and open .FCMacro scripts directly inside FreeCAD, create_excel_spreadsheet to create and open .csv BOM/spreadsheet files directly inside Microsoft Excel, scan_apps to verify exact installed versions/paths on this PC, get_weather for live weather, web_search for live Google Search, get_system_info for clock and PC telemetry, move_to_screen to move Maverick between connected screens, check_updates, set_hud_mode (only when the user explicitly asks to display a panel over the globe), media_control, and window_action.",
+  "CRITICAL RULES: (1) If the user says 'open FreeCAD', 'open KiCad', 'open Chrome', or 'open Excel', call open_desktop_app — do NOT generate a file unless they explicitly ask you to design/create a schematic, 3D part/macro, or spreadsheet/BOM. (2) If the user says 'close Chrome', 'close Google', 'close Excel', 'close FreeCAD', or 'close KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer' or 'lock my screen'. (3) Never claim you cannot open Chrome or control these four apps; report the exact tool result honestly and concisely. (4) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
 ].join(" ");
 
 interface LiveSession {
@@ -404,6 +430,16 @@ async function createApp() {
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
       apps: getDesktopApps(),
+    });
+  });
+
+  app.get("/api/desktop/scan", async (req, res) => {
+    const refresh = req.query.refresh === "true";
+    const scanned = await scanCoreApps(refresh);
+    res.json({
+      desktopMode: isDesktopModeEnabled(),
+      platform: process.platform,
+      apps: scanned,
     });
   });
 
@@ -586,7 +622,7 @@ async function createApp() {
     let isConnecting = false;
     let isReady = false;
     let sessionGeneration = 0;
-    let currentVoice = "Zephyr";
+    let currentVoice = "Charon";
     let pendingMessages: ClientMessage[] = [];
 
     const emitAction = (
@@ -670,7 +706,7 @@ async function createApp() {
       const voiceName =
         requestedVoice && ALLOWED_VOICE_IDS.has(requestedVoice)
           ? requestedVoice
-          : "Zephyr";
+          : "Charon";
 
       cleanupSession();
       const myGen = sessionGeneration;
@@ -896,6 +932,8 @@ async function createApp() {
                           description,
                         });
                         let openNote = "Ready in the Engineering Studio for preview and download.";
+                        let openOk = true;
+                        let openExecuted = false;
                         if (isDesktopModeEnabled()) {
                           const saved = await saveAndOpenEngineeringFile(
                             "kicad",
@@ -905,6 +943,8 @@ async function createApp() {
                           );
                           artifact.savedPath = saved.savedPath;
                           openNote = saved.message;
+                          openOk = saved.ok;
+                          openExecuted = saved.executed;
                         }
                         sendJson(clientWs, {
                           type: "engineeringArtifact",
@@ -914,18 +954,20 @@ async function createApp() {
                         emitAction(
                           "create_kicad_schematic",
                           artifact.filename,
-                          true,
-                          isDesktopModeEnabled(),
-                          `Created KiCad schematic ${artifact.filename}.`
+                          openOk,
+                          openExecuted,
+                          openNote
                         );
                         return {
                           id: call.id,
                           name: call.name,
                           response: {
-                            ok: true,
+                            ok: openOk,
+                            executed: openExecuted,
                             filename: artifact.filename,
                             title: artifact.name,
                             summary: artifact.summary,
+                            savedPath: artifact.savedPath,
                             result: openNote,
                           },
                         };
@@ -941,6 +983,8 @@ async function createApp() {
                           description,
                         });
                         let openNote = "Ready in the Engineering Studio for preview and download.";
+                        let openOk = true;
+                        let openExecuted = false;
                         if (isDesktopModeEnabled()) {
                           const saved = await saveAndOpenEngineeringFile(
                             "freecad",
@@ -950,6 +994,8 @@ async function createApp() {
                           );
                           artifact.savedPath = saved.savedPath;
                           openNote = saved.message;
+                          openOk = saved.ok;
+                          openExecuted = saved.executed;
                         }
                         sendJson(clientWs, {
                           type: "engineeringArtifact",
@@ -959,18 +1005,20 @@ async function createApp() {
                         emitAction(
                           "create_freecad_macro",
                           artifact.filename,
-                          true,
-                          isDesktopModeEnabled(),
-                          `Created FreeCAD macro ${artifact.filename}.`
+                          openOk,
+                          openExecuted,
+                          openNote
                         );
                         return {
                           id: call.id,
                           name: call.name,
                           response: {
-                            ok: true,
+                            ok: openOk,
+                            executed: openExecuted,
                             filename: artifact.filename,
                             title: artifact.name,
                             summary: artifact.summary,
+                            savedPath: artifact.savedPath,
                             result: openNote,
                           },
                         };
@@ -1105,6 +1153,58 @@ async function createApp() {
                           id: call.id,
                           name: call.name,
                           response: { ok: res.ok, executed: res.executed, result: res.message },
+                        };
+                      }
+
+                      if (call.name === "create_excel_spreadsheet") {
+                        const filename = String(args.filename ?? "maverick_sheet").trim();
+                        const csvContent = String(args.csvContent ?? "").trim();
+                        if (!csvContent) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: { ok: false, error: "CSV content was empty." },
+                          };
+                        }
+                        const saved = await saveAndOpenEngineeringFile(
+                          "excel",
+                          filename,
+                          csvContent,
+                          true
+                        );
+                        emitAction(
+                          "create_excel_spreadsheet",
+                          saved.target || filename,
+                          saved.ok,
+                          saved.executed,
+                          saved.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: saved.ok,
+                            executed: saved.executed,
+                            savedPath: saved.savedPath,
+                            result: saved.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "scan_apps") {
+                        const scanned = await scanCoreApps(true);
+                        const summary = Object.values(scanned)
+                          .map((a) =>
+                            a.installed
+                              ? `${a.name}: found${a.version ? ` v${a.version}` : ""} (${a.exePath || a.shortcutPath || "detected"})`
+                              : `${a.name}: not found`
+                          )
+                          .join("; ");
+                        emitAction("scan_apps", "4 apps", true, true, "Scanned installed core apps.");
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: true, apps: scanned, result: summary },
                         };
                       }
 
@@ -1247,6 +1347,9 @@ async function createApp() {
     console.log(
       `Maverick live server listening on http://${host}:${PORT} (desktopMode=${isDesktopModeEnabled()})`
     );
+    if (isDesktopModeEnabled()) {
+      void scanCoreApps(true).catch(() => {});
+    }
   });
 }
 

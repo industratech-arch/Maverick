@@ -484,6 +484,7 @@ function startLocalServer(geminiApiKey) {
     MAVERICK_ROOT_DIR: ROOT_DIR,
     MAVERICK_APPS_CONFIG: APPS_CONFIG_PATH,
     MAVERICK_DISPLAY_TARGET_FILE: getDisplayTargetPath(),
+    MAVERICK_APP_PATHS_FILE: path.join(app.getPath("userData"), "app-paths.json"),
     ...(geminiApiKey ? { GEMINI_API_KEY: geminiApiKey } : {}),
   };
 

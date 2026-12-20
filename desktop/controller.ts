@@ -7,15 +7,17 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export interface DesktopAppEntry {
-  id: string;
+export type CoreAppId = "chrome" | "kicad" | "freecad" | "excel";
+
+export interface ScannedAppInfo {
+  id: CoreAppId;
   name: string;
-  category: string;
-  darwin: string;
-  win32: string;
-  linux: string;
-  source?: "curated" | "discovered";
-  shortcutPath?: string;
+  installed: boolean;
+  exePath: string | null;
+  secondaryExePath?: string | null; // e.g. eeschema.exe for KiCad schematics
+  shortcutPath?: string | null;
+  version?: string | null;
+  source?: string;
 }
 
 export interface DesktopActionResult {
@@ -43,145 +45,545 @@ const ALLOWED_MEDIA_COMMANDS = new Set<MediaCommand>([
   "mute",
 ]);
 
-function resolveAppsConfigPath(): string {
-  if (process.env.MAVERICK_APPS_CONFIG) {
-    return path.resolve(process.env.MAVERICK_APPS_CONFIG);
-  }
-  if (process.env.MAVERICK_ROOT_DIR) {
-    return path.resolve(
-      process.env.MAVERICK_ROOT_DIR,
-      "desktop",
-      "apps.config.json"
-    );
-  }
-  return path.resolve(__dirname, "apps.config.json");
+interface CoreAppSpec {
+  id: CoreAppId;
+  name: string;
+  aliases: string[];
+  winExes: string[];
+  winSecondaryExes?: string[];
+  winFolderHints: string[];
+  winRelDirs: string[];
+  winRegistryKeys: string[];
+  winProcessNames: string[];
+  darwinApp: string;
+  linuxBins: string[];
 }
 
-function loadAppCatalog(): DesktopAppEntry[] {
-  const configPath = resolveAppsConfigPath();
-  try {
-    const raw = fs.readFileSync(configPath, "utf8");
-    const parsed = JSON.parse(raw) as { apps?: DesktopAppEntry[] };
-    if (!Array.isArray(parsed.apps)) return [];
-    return parsed.apps
-      .filter(
-        (item): item is DesktopAppEntry =>
-          typeof item?.id === "string" &&
-          typeof item?.name === "string" &&
-          typeof item?.category === "string"
-      )
-      .map((item) => ({ ...item, source: "curated" as const }));
-  } catch {
-    return [];
-  }
-}
-
-let cachedDiscovered: { at: number; apps: DesktopAppEntry[] } | null = null;
-
-function walkShortcuts(dir: string, ext: string, out: DesktopAppEntry[], maxDepth = 3, depth = 0) {
-  if (depth > maxDepth || out.length >= 160) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-
-  for (const entry of entries) {
-    if (out.length >= 160) break;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walkShortcuts(full, ext, out, maxDepth, depth + 1);
-    } else if (entry.name.toLowerCase().endsWith(ext)) {
-      const base = entry.name.slice(0, -ext.length).trim();
-      if (!base || /uninstall|readme|help|manual|website|updater/i.test(base)) continue;
-      const id = base.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-      if (!id) continue;
-      out.push({
-        id,
-        name: base,
-        category: "Installed",
-        darwin: ext === ".app" ? base : "",
-        win32: ext === ".lnk" ? full : "",
-        linux: ext === ".desktop" ? base : "",
-        source: "discovered",
-        shortcutPath: full,
-      });
-    }
-  }
-}
-
-function scanInstalledApps(): DesktopAppEntry[] {
-  if (!isDesktopModeEnabled()) return [];
-  const now = Date.now();
-  if (cachedDiscovered && now - cachedDiscovered.at < 60_000) {
-    return cachedDiscovered.apps;
-  }
-
-  const found: DesktopAppEntry[] = [];
-  if (process.platform === "win32") {
-    const dirs = [
-      path.join(process.env.ProgramData || "C:\\ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"),
-      path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs"),
-      path.join(os.homedir(), "Desktop"),
-    ].filter(Boolean);
-    for (const d of dirs) walkShortcuts(d, ".lnk", found, 3);
-  } else if (process.platform === "darwin") {
-    walkShortcuts("/Applications", ".app", found, 1);
-    walkShortcuts(path.join(os.homedir(), "Applications"), ".app", found, 1);
-  } else {
-    walkShortcuts("/usr/share/applications", ".desktop", found, 1);
-  }
-
-  const deduped = new Map<string, DesktopAppEntry>();
-  for (const app of found) {
-    if (!deduped.has(app.id)) deduped.set(app.id, app);
-  }
-  const list = Array.from(deduped.values()).sort((a, b) => a.name.localeCompare(b.name));
-  cachedDiscovered = { at: now, apps: list };
-  return list;
-}
+const CORE_APPS: CoreAppSpec[] = [
+  {
+    id: "chrome",
+    name: "Google Chrome",
+    aliases: ["chrome", "google chrome", "google", "browser", "default browser", "web browser", "internet"],
+    winExes: ["chrome.exe"],
+    winFolderHints: ["google", "chrome"],
+    winRelDirs: ["Chrome\\Application", "Application", ""],
+    winRegistryKeys: [
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe",
+      "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe",
+      "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe",
+    ],
+    winProcessNames: ["chrome.exe"],
+    darwinApp: "Google Chrome",
+    linuxBins: ["google-chrome", "chromium", "chromium-browser"],
+  },
+  {
+    id: "kicad",
+    name: "KiCad",
+    aliases: ["kicad", "ki cad", "kicked", "keycad", "key cad", "kicad schematic", "eeschema", "pcbnew"],
+    winExes: ["kicad.exe"],
+    winSecondaryExes: ["eeschema.exe"],
+    winFolderHints: ["kicad"],
+    winRelDirs: ["bin", ""],
+    winRegistryKeys: [
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\kicad.exe",
+      "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\kicad.exe",
+    ],
+    winProcessNames: ["kicad.exe", "eeschema.exe", "pcbnew.exe"],
+    darwinApp: "KiCad",
+    linuxBins: ["kicad"],
+  },
+  {
+    id: "freecad",
+    name: "FreeCAD",
+    aliases: ["freecad", "free cad", "freecat", "free cat", "free kid", "freekit", "free kit", "cad"],
+    winExes: ["FreeCAD.exe", "freecad.exe"],
+    winFolderHints: ["freecad"],
+    winRelDirs: ["bin", ""],
+    winRegistryKeys: [
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\FreeCAD.exe",
+      "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\FreeCAD.exe",
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\freecad.exe",
+    ],
+    winProcessNames: ["FreeCAD.exe", "freecad.exe"],
+    darwinApp: "FreeCAD",
+    linuxBins: ["freecad", "FreeCAD"],
+  },
+  {
+    id: "excel",
+    name: "Microsoft Excel",
+    aliases: ["excel", "microsoft excel", "ms excel", "spreadsheet", "exhale", "xls", "xlsx"],
+    winExes: ["EXCEL.EXE", "excel.exe"],
+    winFolderHints: ["microsoft office", "office"],
+    winRelDirs: [
+      "root\\Office16",
+      "root\\Office15",
+      "Office16",
+      "Office15",
+      "Office14",
+      "",
+    ],
+    winRegistryKeys: [
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\excel.exe",
+      "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\excel.exe",
+      "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\excel.exe",
+    ],
+    winProcessNames: ["EXCEL.EXE", "excel.exe"],
+    darwinApp: "Microsoft Excel",
+    linuxBins: ["libreoffice", "localc"],
+  },
+];
 
 export function isDesktopModeEnabled(): boolean {
   return process.env.MAVERICK_DESKTOP_MODE === "true";
 }
 
-function getAllAvailableApps(): DesktopAppEntry[] {
-  const curated = loadAppCatalog();
-  const discovered = scanInstalledApps();
-  const seen = new Set(curated.map((a) => a.id.toLowerCase()));
-  const merged = [...curated];
-  for (const item of discovered) {
-    if (!seen.has(item.id.toLowerCase())) {
-      seen.add(item.id.toLowerCase());
-      merged.push(item);
+function getAppPathsCacheFile(): string {
+  if (process.env.MAVERICK_APP_PATHS_FILE) {
+    return path.resolve(process.env.MAVERICK_APP_PATHS_FILE);
+  }
+  return path.join(os.homedir(), ".maverick", "app-paths.json");
+}
+
+function execFileStdout(
+  cmd: string,
+  args: string[],
+  timeout = 5000
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      cmd,
+      args,
+      { shell: false, timeout, windowsHide: true },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(String(stdout || ""));
+      }
+    );
+  });
+}
+
+function runExecFile(cmd: string, args: string[], timeout = 8000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { shell: false, timeout, windowsHide: true }, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+function spawnDetachedExe(exePath: string, args: string[] = []): Promise<void> {
+  return new Promise((resolve, reject) => {
+    try {
+      const child = spawn(exePath, args, {
+        detached: true,
+        stdio: "ignore",
+        shell: false,
+        windowsHide: false,
+      });
+      let settled = false;
+      child.once("error", (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      // Give the OS a brief moment to report ENOENT / spawn errors cleanly.
+      setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.unref();
+          resolve();
+        }
+      }, 180);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function extractVersionFromPath(filePath: string | null): string | null {
+  if (!filePath) return null;
+  const match = filePath.match(/(?:^|[\\/_\s-])(\d+\.\d+(?:\.\d+)?)(?:[\\/_\s-]|$)/);
+  return match ? match[1] : null;
+}
+
+function stripQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+async function queryWindowsRegistryAppPath(regKey: string): Promise<string | null> {
+  if (process.platform !== "win32") return null;
+  try {
+    const out = await execFileStdout("reg.exe", ["query", regKey, "/ve"], 3500);
+    const match = out.match(/REG_(?:SZ|EXPAND_SZ)\s+(.+)/i);
+    if (!match?.[1]) return null;
+    const candidate = stripQuotes(match[1]);
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // Key not present.
+  }
+  return null;
+}
+
+function getWindowsSearchRoots(): string[] {
+  const roots = new Set<string>();
+  const envRoots = [
+    process.env.ProgramFiles,
+    process.env["ProgramFiles(x86)"],
+    process.env.ProgramW6432,
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs") : "",
+    process.env.LOCALAPPDATA,
+  ];
+  for (const r of envRoots) {
+    if (r && fs.existsSync(r)) roots.add(r);
+  }
+
+  // Also scan additional mounted drive letters (D:\, E:\, etc.) quickly.
+  for (let code = 67; code <= 90; code++) {
+    const drive = `${String.fromCharCode(code)}:\\`;
+    if (!fs.existsSync(drive)) continue;
+    for (const sub of ["Program Files", "Program Files (x86)", ""]) {
+      const candidate = sub ? path.join(drive, sub) : drive;
+      if (fs.existsSync(candidate)) roots.add(candidate);
     }
   }
-  return merged;
+  return Array.from(roots);
+}
+
+function findExeInDir(dir: string, targetExesLower: string[]): string | null {
+  try {
+    const files = fs.readdirSync(dir);
+    for (const f of files) {
+      if (targetExesLower.includes(f.toLowerCase())) {
+        return path.join(dir, f);
+      }
+    }
+  } catch {
+    // Unreadable directory.
+  }
+  return null;
+}
+
+function scanWindowsExecutable(
+  folderHints: string[],
+  exeNames: string[],
+  relDirs: string[]
+): string | null {
+  if (process.platform !== "win32") return null;
+  const roots = getWindowsSearchRoots();
+  const hintsLower = folderHints.map((h) => h.toLowerCase());
+  const exesLower = exeNames.map((e) => e.toLowerCase());
+  const matches: string[] = [];
+
+  for (const root of roots) {
+    let topEntries: fs.Dirent[];
+    try {
+      topEntries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of topEntries) {
+      if (!entry.isDirectory()) continue;
+      const lowerName = entry.name.toLowerCase();
+      if (!hintsLower.some((h) => lowerName.includes(h))) continue;
+
+      const baseDir = path.join(root, entry.name);
+      // Depth 0 + relDirs (e.g. C:\Program Files\FreeCAD 1.0\bin\FreeCAD.exe)
+      for (const rel of relDirs) {
+        const dir = rel ? path.join(baseDir, rel) : baseDir;
+        const found = findExeInDir(dir, exesLower);
+        if (found) matches.push(found);
+      }
+
+      // Depth 1 for versioned parent folders (e.g. C:\Program Files\KiCad\8.0\bin\kicad.exe)
+      let subEntries: fs.Dirent[];
+      try {
+        subEntries = fs.readdirSync(baseDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const sub of subEntries) {
+        if (!sub.isDirectory()) continue;
+        for (const rel of relDirs) {
+          const dir = rel
+            ? path.join(baseDir, sub.name, rel)
+            : path.join(baseDir, sub.name);
+          const found = findExeInDir(dir, exesLower);
+          if (found) matches.push(found);
+        }
+      }
+    }
+  }
+
+  if (!matches.length) return null;
+  // Prefer highest version number (e.g. KiCad 9.0 over 7.0, FreeCAD 1.0 over 0.21)
+  matches.sort((a, b) => {
+    const va = extractVersionFromPath(a) || "0";
+    const vb = extractVersionFromPath(b) || "0";
+    return vb.localeCompare(va, undefined, { numeric: true });
+  });
+  return matches[0];
+}
+
+function findWindowsShortcut(appName: string, hints: string[]): string | null {
+  if (process.platform !== "win32") return null;
+  const dirs = [
+    path.join(
+      process.env.ProgramData || "C:\\ProgramData",
+      "Microsoft",
+      "Windows",
+      "Start Menu",
+      "Programs"
+    ),
+    path.join(
+      process.env.APPDATA || "",
+      "Microsoft",
+      "Windows",
+      "Start Menu",
+      "Programs"
+    ),
+    path.join(os.homedir(), "Desktop"),
+  ].filter((d) => Boolean(d) && fs.existsSync(d));
+
+  const hintsLower = [appName.toLowerCase(), ...hints.map((h) => h.toLowerCase())];
+  const matches: string[] = [];
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 3) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry.name.toLowerCase().endsWith(".lnk")) {
+        const base = entry.name.slice(0, -4).toLowerCase();
+        if (/uninstall|readme|help|manual|website|updater|command/i.test(base)) {
+          continue;
+        }
+        if (hintsLower.some((h) => base.includes(h))) {
+          matches.push(full);
+        }
+      }
+    }
+  };
+
+  for (const d of dirs) walk(d, 0);
+  if (!matches.length) return null;
+  matches.sort((a, b) => a.length - b.length);
+  return matches[0];
+}
+
+async function resolveLinuxBinary(bins: string[]): Promise<string | null> {
+  for (const bin of bins) {
+    try {
+      const out = await execFileStdout("which", [bin], 2000);
+      const found = out.trim().split(/\r?\n/)[0];
+      if (found && fs.existsSync(found)) return found;
+    } catch {
+      // Try next.
+    }
+  }
+  return null;
+}
+
+function checkDarwinApp(appName: string): string | null {
+  const candidates = [
+    `/Applications/${appName}.app`,
+    path.join(os.homedir(), "Applications", `${appName}.app`),
+    `/Applications/${appName}/${appName}.app`,
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+let cachedScan: { at: number; apps: Record<CoreAppId, ScannedAppInfo> } | null = null;
+
+function readScanCacheFromDisk(): Record<CoreAppId, ScannedAppInfo> | null {
+  try {
+    const file = getAppPathsCacheFile();
+    if (!fs.existsSync(file)) return null;
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as {
+      apps?: Record<CoreAppId, ScannedAppInfo>;
+    };
+    if (!raw?.apps) return null;
+    // Validate that cached exe paths still exist.
+    for (const id of ["chrome", "kicad", "freecad", "excel"] as CoreAppId[]) {
+      const item = raw.apps[id];
+      if (item?.exePath && !fs.existsSync(item.exePath)) {
+        return null;
+      }
+    }
+    return raw.apps;
+  } catch {
+    return null;
+  }
+}
+
+function writeScanCacheToDisk(apps: Record<CoreAppId, ScannedAppInfo>) {
+  try {
+    const file = getAppPathsCacheFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ updatedAt: new Date().toISOString(), apps }, null, 2),
+      "utf8"
+    );
+  } catch {
+    // Non-fatal.
+  }
+}
+
+export async function scanCoreApps(
+  forceRefresh = false
+): Promise<Record<CoreAppId, ScannedAppInfo>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedScan && now - cachedScan.at < 300_000) {
+    return cachedScan.apps;
+  }
+  if (!forceRefresh) {
+    const disk = readScanCacheFromDisk();
+    if (disk) {
+      cachedScan = { at: now, apps: disk };
+      return disk;
+    }
+  }
+
+  const result = {} as Record<CoreAppId, ScannedAppInfo>;
+
+  for (const spec of CORE_APPS) {
+    let exePath: string | null = null;
+    let secondaryExePath: string | null = null;
+    let shortcutPath: string | null = null;
+    let source = "none";
+
+    if (process.platform === "win32") {
+      // 1. Windows Registry App Paths (fastest & handles custom install locations)
+      for (const regKey of spec.winRegistryKeys) {
+        const regPath = await queryWindowsRegistryAppPath(regKey);
+        if (regPath) {
+          exePath = regPath;
+          source = "registry";
+          break;
+        }
+      }
+
+      // 2. Multi-drive Program Files / LocalAppData scan (finds FreeCAD 1.0, KiCad 8/9, Office16, etc.)
+      if (!exePath) {
+        exePath = scanWindowsExecutable(
+          spec.winFolderHints,
+          spec.winExes,
+          spec.winRelDirs
+        );
+        if (exePath) source = "folder-scan";
+      }
+
+      // 3. Secondary exe (eeschema.exe right next to kicad.exe)
+      if (spec.winSecondaryExes?.length) {
+        if (exePath) {
+          const sibling = findExeInDir(
+            path.dirname(exePath),
+            spec.winSecondaryExes.map((e) => e.toLowerCase())
+          );
+          if (sibling) secondaryExePath = sibling;
+        }
+        if (!secondaryExePath) {
+          secondaryExePath = scanWindowsExecutable(
+            spec.winFolderHints,
+            spec.winSecondaryExes,
+            spec.winRelDirs
+          );
+        }
+      }
+
+      // 4. Start Menu / Desktop shortcut fallback
+      shortcutPath = findWindowsShortcut(spec.name, [spec.id]);
+      if (!exePath && shortcutPath) source = "shortcut";
+    } else if (process.platform === "darwin") {
+      exePath = checkDarwinApp(spec.darwinApp);
+      if (exePath) source = "applications";
+    } else {
+      exePath = await resolveLinuxBinary(spec.linuxBins);
+      if (exePath) source = "path";
+    }
+
+    result[spec.id] = {
+      id: spec.id,
+      name: spec.name,
+      installed: Boolean(exePath || shortcutPath),
+      exePath,
+      secondaryExePath,
+      shortcutPath,
+      version: extractVersionFromPath(exePath) || extractVersionFromPath(shortcutPath),
+      source,
+    };
+  }
+
+  cachedScan = { at: now, apps: result };
+  writeScanCacheToDisk(result);
+  return result;
+}
+
+export function getDesktopApps(): Array<{
+  id: string;
+  name: string;
+  category: string;
+  source?: "curated" | "discovered";
+}> {
+  return CORE_APPS.map((spec) => ({
+    id: spec.id,
+    name: spec.name,
+    category:
+      spec.id === "chrome"
+        ? "Browser"
+        : spec.id === "excel"
+        ? "Spreadsheet"
+        : "Engineering",
+    source: "curated" as const,
+  }));
+}
+
+function matchCoreApp(query: string): CoreAppSpec | undefined {
+  const q = query.trim().toLowerCase();
+  if (!q) return undefined;
+  return (
+    CORE_APPS.find((s) => s.id === q) ||
+    CORE_APPS.find((s) => s.name.toLowerCase() === q) ||
+    CORE_APPS.find((s) => s.aliases.some((a) => q === a)) ||
+    CORE_APPS.find((s) => s.aliases.some((a) => q.includes(a)))
+  );
 }
 
 interface DisplayTargetConfig {
   maverickPid?: number;
   hasSeparateWorkDisplay?: boolean;
+  activeBounds?: { x: number; y: number; width: number; height: number } | null;
   workBounds?: { x: number; y: number; width: number; height: number } | null;
 }
 
-function readWorkDisplayTarget(): DisplayTargetConfig | null {
+function readDisplayTarget(): DisplayTargetConfig | null {
   const filePath = process.env.MAVERICK_DISPLAY_TARGET_FILE;
   if (!filePath) return null;
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw) as DisplayTargetConfig;
-    if (
-      !parsed?.hasSeparateWorkDisplay ||
-      !parsed.workBounds ||
-      typeof parsed.workBounds.x !== "number" ||
-      typeof parsed.workBounds.y !== "number" ||
-      typeof parsed.workBounds.width !== "number" ||
-      typeof parsed.workBounds.height !== "number"
-    ) {
-      return null;
-    }
+    if (!parsed?.workBounds) return null;
     return parsed;
   } catch {
     return null;
@@ -189,21 +591,32 @@ function readWorkDisplayTarget(): DisplayTargetConfig | null {
 }
 
 /**
- * On Windows multi-monitor setups, gently repositions the newly opened
- * application window onto the opposite monitor so Maverick stays visible.
+ * On Windows:
+ *  - Dual monitor: moves the newly opened app window MAXIMIZED onto the opposite monitor
+ *    so Maverick's moving talking globe stays 100% visible on its own monitor.
+ *  - Single monitor: tiles the newly opened app onto the RIGHT half of the screen
+ *    so the Maverick globe isn't completely buried.
  * Uses strictly validated integer coordinates and shell: false.
  */
 function scheduleMoveForegroundToWorkMonitor() {
   if (process.platform !== "win32" || !isDesktopModeEnabled()) return;
-  const target = readWorkDisplayTarget();
+  const target = readDisplayTarget();
   if (!target?.workBounds) return;
 
-  const x = Math.trunc(target.workBounds.x);
-  const y = Math.trunc(target.workBounds.y);
-  const w = Math.trunc(target.workBounds.width);
-  const h = Math.trunc(target.workBounds.height);
+  const isDual = Boolean(target.hasSeparateWorkDisplay);
+  const wx = Math.trunc(target.workBounds.x);
+  const wy = Math.trunc(target.workBounds.y);
+  const ww = Math.trunc(target.workBounds.width);
+  const wh = Math.trunc(target.workBounds.height);
+  if (![wx, wy, ww, wh].every(Number.isFinite) || ww < 300 || wh < 200) return;
+
+  // Dual screen: full work monitor maximized. Single screen: right half of screen.
+  const x = isDual ? wx : wx + Math.trunc(ww / 2);
+  const y = wy;
+  const w = isDual ? ww : Math.trunc(ww / 2);
+  const h = wh;
+  const maximizeAfter = isDual ? 3 : 1; // 3 = SW_SHOWMAXIMIZED, 1 = SW_SHOWNORMAL
   const mavPid = Math.trunc(Number(target.maverickPid) || 0);
-  if (![x, y, w, h].every(Number.isFinite) || w < 300 || h < 200) return;
 
   const script = [
     'Add-Type -TypeDefinition @"',
@@ -216,73 +629,47 @@ function scheduleMoveForegroundToWorkMonitor() {
     '  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);',
     "}",
     '"@',
-    `for ($i = 0; $i -lt 10; $i++) {`,
-    `  Start-Sleep -Milliseconds 450`,
-    `  $hwnd = [MavWin]::GetForegroundWindow()`,
-    `  if ($hwnd -eq [IntPtr]::Zero) { continue }`,
-    `  [uint32]$winPid = 0`,
-    `  [MavWin]::GetWindowThreadProcessId($hwnd, [ref]$winPid) | Out-Null`,
+    "for ($i = 0; $i -lt 22; $i++) {",
+    "  Start-Sleep -Milliseconds 450",
+    "  $hwnd = [MavWin]::GetForegroundWindow()",
+    "  if ($hwnd -eq [IntPtr]::Zero) { continue }",
+    "  [uint32]$winPid = 0",
+    "  [MavWin]::GetWindowThreadProcessId($hwnd, [ref]$winPid) | Out-Null",
     `  if ($winPid -eq ${mavPid} -or $winPid -eq 0) { continue }`,
-    `  [MavWin]::ShowWindow($hwnd, 9) | Out-Null`,
+    "  [MavWin]::ShowWindow($hwnd, 9) | Out-Null",
     `  [MavWin]::MoveWindow($hwnd, ${x}, ${y}, ${w}, ${h}, $true) | Out-Null`,
-    `  [MavWin]::ShowWindow($hwnd, 3) | Out-Null`,
-    `  break`,
-    `}`,
+    `  [MavWin]::ShowWindow($hwnd, ${maximizeAfter}) | Out-Null`,
+    "  break",
+    "}",
   ].join("\n");
 
   try {
     execFile(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      { timeout: 8000, windowsHide: true },
+      { timeout: 15_000, windowsHide: true },
       () => {}
     );
   } catch {
-    // Non-fatal: app already opened normally.
+    // Non-fatal.
   }
 }
 
-export function getDesktopApps(): Array<{
-  id: string;
-  name: string;
-  category: string;
-  source?: "curated" | "discovered";
-}> {
-  const platform = process.platform;
-  return getAllAvailableApps()
-    .filter((app) => {
-      if (platform === "darwin") return Boolean(app.darwin);
-      if (platform === "win32") return Boolean(app.win32);
-      if (platform === "linux") return Boolean(app.linux);
-      return true;
-    })
-    .map(({ id, name, category, source }) => ({ id, name, category, source }));
-}
-
-function findAvailableApp(query: string): DesktopAppEntry | undefined {
-  const normalized = query.trim().toLowerCase();
-  if (!normalized) return undefined;
-  const catalog = getAllAvailableApps();
-  return (
-    catalog.find((app) => app.id.toLowerCase() === normalized) ||
-    catalog.find((app) => app.name.toLowerCase() === normalized) ||
-    catalog.find((app) => app.name.toLowerCase().includes(normalized)) ||
-    catalog.find((app) => normalized.includes(app.id.toLowerCase()))
-  );
-}
-
-function runExecFile(cmd: string, args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { shell: false, timeout: 8000 }, (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
+export async function getDefaultBrowser(): Promise<{ name: string; exe: string }> {
+  const scanned = await scanCoreApps().catch(() => null);
+  if (scanned?.chrome?.installed) {
+    return { name: "Google Chrome", exe: "chrome.exe" };
+  }
+  return { name: "Google Chrome", exe: "chrome.exe" };
 }
 
 function validateSafeWebUrl(rawUrl: string): string | null {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const trimmed = rawUrl.trim();
+    const withProto = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+    const parsed = new URL(withProto);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return null;
     }
@@ -292,382 +679,225 @@ function validateSafeWebUrl(rawUrl: string): string | null {
   }
 }
 
-function findExecutableInProgramDirs(
-  folderHints: string[],
-  exeNames: string[],
-  extraRelativeDirs: string[] = ["", "bin"]
-): string | null {
-  if (process.platform !== "win32") return null;
-  const roots = [
-    process.env.ProgramFiles || "C:\\Program Files",
-    process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
-    path.join(process.env.LOCALAPPDATA || "", "Programs"),
-    process.env.LOCALAPPDATA || "",
-  ].filter(Boolean);
-
-  const lowerHints = folderHints.map((h) => h.toLowerCase());
-  const lowerExes = exeNames.map((e) => e.toLowerCase());
-
-  for (const root of roots) {
-    let topEntries: fs.Dirent[];
-    try {
-      topEntries = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const entry of topEntries) {
-      if (!entry.isDirectory()) continue;
-      const entryLower = entry.name.toLowerCase();
-      if (!lowerHints.some((hint) => entryLower.includes(hint))) continue;
-
-      const baseDir = path.join(root, entry.name);
-      // Direct or bin\ match (e.g. FreeCAD 1.0\bin\FreeCAD.exe)
-      for (const rel of extraRelativeDirs) {
-        const candidateDir = rel ? path.join(baseDir, rel) : baseDir;
-        for (const exe of exeNames) {
-          const full = path.join(candidateDir, exe);
-          if (fs.existsSync(full)) return full;
-        }
-      }
-
-      // One level deeper for versioned installs (e.g. KiCad\8.0\bin\kicad.exe, KiCad\9.0\bin\kicad.exe)
-      let subEntries: fs.Dirent[];
-      try {
-        subEntries = fs.readdirSync(baseDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const sub of subEntries) {
-        if (!sub.isDirectory()) continue;
-        for (const rel of extraRelativeDirs) {
-          const candidateDir = rel
-            ? path.join(baseDir, sub.name, rel)
-            : path.join(baseDir, sub.name);
-          try {
-            const files = fs.readdirSync(candidateDir);
-            for (const f of files) {
-              if (lowerExes.includes(f.toLowerCase())) {
-                return path.join(candidateDir, f);
-              }
-            }
-          } catch {
-            continue;
-          }
-        }
-      }
-    }
-  }
-  return null;
-}
-
-const WINDOWS_INSTALL_HINTS: Record<string, { folders: string[]; exes: string[]; rel?: string[] }> = {
-  freecad: { folders: ["freecad"], exes: ["FreeCAD.exe", "freecad.exe"], rel: ["bin", ""] },
-  kicad: { folders: ["kicad"], exes: ["kicad.exe"], rel: ["bin", ""] },
-  arduino: { folders: ["arduino"], exes: ["Arduino IDE.exe", "arduino.exe"], rel: ["", "bin"] },
-  blender: { folders: ["blender"], exes: ["blender.exe"], rel: [""] },
-  vscode: { folders: ["microsoft vs code", "vs code"], exes: ["Code.exe"], rel: [""] },
-  chrome: { folders: ["google"], exes: ["chrome.exe"], rel: ["Chrome\\Application", "Application", ""] },
-  edge: { folders: ["microsoft"], exes: ["msedge.exe"], rel: ["Edge\\Application", "Application", ""] },
-  firefox: { folders: ["mozilla firefox", "firefox"], exes: ["firefox.exe"], rel: [""] },
-  brave: { folders: ["bravesoftware", "brave"], exes: ["brave.exe"], rel: ["Brave-Browser\\Application", "Application", ""] },
-  spotify: { folders: ["spotify"], exes: ["Spotify.exe"], rel: [""] },
-};
-
-const CLOSE_PROCESS_ALLOWLIST: Array<{
-  aliases: string[];
-  win32: string[];
-  darwin: string[];
-  linux: string[];
-  label: string;
-}> = [
-  { aliases: ["chrome", "google chrome", "google"], win32: ["chrome.exe"], darwin: ["Google Chrome"], linux: ["chrome"], label: "Google Chrome" },
-  { aliases: ["edge", "microsoft edge", "msedge"], win32: ["msedge.exe"], darwin: ["Microsoft Edge"], linux: ["msedge"], label: "Microsoft Edge" },
-  { aliases: ["firefox", "mozilla firefox"], win32: ["firefox.exe"], darwin: ["Firefox"], linux: ["firefox"], label: "Mozilla Firefox" },
-  { aliases: ["brave"], win32: ["brave.exe"], darwin: ["Brave Browser"], linux: ["brave"], label: "Brave" },
-  { aliases: ["freecad", "free cad", "freecat", "free cat"], win32: ["freecad.exe", "FreeCAD.exe"], darwin: ["FreeCAD"], linux: ["freecad"], label: "FreeCAD" },
-  { aliases: ["kicad", "ki cad", "kicked"], win32: ["kicad.exe", "pcbnew.exe", "eeschema.exe"], darwin: ["KiCad"], linux: ["kicad"], label: "KiCad" },
-  { aliases: ["vscode", "vs code", "visual studio code", "code"], win32: ["Code.exe"], darwin: ["Visual Studio Code"], linux: ["code"], label: "VS Code" },
-  { aliases: ["arduino", "arduino ide"], win32: ["Arduino IDE.exe", "arduino.exe"], darwin: ["Arduino IDE"], linux: ["arduino"], label: "Arduino IDE" },
-  { aliases: ["blender"], win32: ["blender.exe"], darwin: ["Blender"], linux: ["blender"], label: "Blender" },
-  { aliases: ["spotify"], win32: ["Spotify.exe"], darwin: ["Spotify"], linux: ["spotify"], label: "Spotify" },
-  { aliases: ["notepad", "notes"], win32: ["notepad.exe"], darwin: ["Notes"], linux: ["gedit"], label: "Notes" },
-  { aliases: ["calculator", "calc"], win32: ["CalculatorApp.exe", "calc.exe"], darwin: ["Calculator"], linux: ["gnome-calculator"], label: "Calculator" },
-  { aliases: ["discord"], win32: ["Discord.exe"], darwin: ["Discord"], linux: ["discord"], label: "Discord" },
-  { aliases: ["slack"], win32: ["slack.exe"], darwin: ["Slack"], linux: ["slack"], label: "Slack" },
-  { aliases: ["zoom"], win32: ["Zoom.exe"], darwin: ["zoom.us"], linux: ["zoom"], label: "Zoom" },
-  { aliases: ["notion"], win32: ["Notion.exe"], darwin: ["Notion"], linux: ["notion"], label: "Notion" },
-];
-
-function execFileStdout(cmd: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { shell: false, timeout: 4000, windowsHide: true }, (err, stdout) => {
-      if (err) reject(err);
-      else resolve(String(stdout || ""));
+/**
+ * Launches a Windows shortcut (.lnk) or URL via explorer.exe WITHOUT falsely
+ * throwing on explorer.exe's normal exit code 1 handoff behavior.
+ */
+function launchViaExplorerSafe(target: string): Promise<void> {
+  return new Promise((resolve) => {
+    execFile("explorer.exe", [target], { shell: false, timeout: 5000 }, () => {
+      // Windows explorer.exe frequently exits with code 1 even on complete success.
+      resolve();
     });
   });
 }
 
-let cachedBrowser: { at: number; name: string; exe: string } | null = null;
+async function launchCoreAppInternal(
+  spec: CoreAppSpec,
+  fileArg?: string,
+  preferSecondary = false
+): Promise<{ ok: boolean; message: string; version?: string | null }> {
+  const scanned = await scanCoreApps();
+  let info = scanned[spec.id];
 
-export async function getDefaultBrowser(): Promise<{ name: string; exe: string }> {
-  const now = Date.now();
-  if (cachedBrowser && now - cachedBrowser.at < 120_000) {
-    return { name: cachedBrowser.name, exe: cachedBrowser.exe };
+  // If cached missing, do one fresh scan before giving up.
+  if (!info?.installed) {
+    const refreshed = await scanCoreApps(true);
+    info = refreshed[spec.id];
   }
 
-  let result = { name: "System Default Browser", exe: "" };
-
-  if (process.platform === "win32") {
-    try {
-      const out = await execFileStdout("reg.exe", [
-        "query",
-        "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice",
-        "/v",
-        "ProgId",
-      ]);
-      const match = out.match(/ProgId\s+REG_SZ\s+(.+)/i);
-      const progId = (match?.[1] || "").trim().toLowerCase();
-      if (progId.includes("chrome")) result = { name: "Google Chrome", exe: "chrome.exe" };
-      else if (progId.includes("msedge") || progId.includes("edge")) result = { name: "Microsoft Edge", exe: "msedge.exe" };
-      else if (progId.includes("firefox")) result = { name: "Mozilla Firefox", exe: "firefox.exe" };
-      else if (progId.includes("brave")) result = { name: "Brave", exe: "brave.exe" };
-      else if (progId.includes("opera")) result = { name: "Opera", exe: "opera.exe" };
-      else if (progId.includes("vivaldi")) result = { name: "Vivaldi", exe: "vivaldi.exe" };
-    } catch {
-      // Leave generic fallback.
-    }
-  } else if (process.platform === "darwin") {
-    result = { name: "Default macOS Browser", exe: "" };
-  } else {
-    result = { name: "Default Linux Browser", exe: "" };
-  }
-
-  cachedBrowser = { at: now, ...result };
-  return result;
-}
-
-function findMatchingShortcut(appId: string, appName: string): string | null {
-  const discovered = scanInstalledApps();
-  const idLower = appId.toLowerCase();
-  const nameLower = appName.toLowerCase();
-  const match =
-    discovered.find((d) => d.shortcutPath && d.id.toLowerCase() === idLower) ||
-    discovered.find((d) => d.shortcutPath && d.name.toLowerCase().includes(idLower)) ||
-    discovered.find((d) => d.shortcutPath && d.name.toLowerCase().includes(nameLower));
-  return match?.shortcutPath || null;
-}
-
-function resolveWindowsLaunchTarget(app: DesktopAppEntry): { kind: "exe" | "shortcut" | "cmd"; target: string } | null {
-  // 1. Direct discovered shortcut (.lnk)
-  if (app.shortcutPath && fs.existsSync(app.shortcutPath)) {
-    return { kind: "shortcut", target: app.shortcutPath };
-  }
-
-  // 2. Match a discovered Start Menu / Desktop shortcut for curated apps (e.g. FreeCAD 1.0.lnk, KiCad 8.0.lnk)
-  const shortcut = findMatchingShortcut(app.id, app.name);
-  if (shortcut && fs.existsSync(shortcut)) {
-    return { kind: "shortcut", target: shortcut };
-  }
-
-  // 3. Direct search in Program Files / LocalAppData for known engineering apps & browsers
-  const hint = WINDOWS_INSTALL_HINTS[app.id.toLowerCase()];
-  if (hint) {
-    const exe = findExecutableInProgramDirs(hint.folders, hint.exes, hint.rel);
-    if (exe) {
-      return { kind: "exe", target: exe };
-    }
-  }
-
-  // 4. Fallback to configured win32 command
-  if (app.win32) {
-    return { kind: "cmd", target: app.win32 };
-  }
-
-  return null;
-}
-
-function spawnDetachedExe(exePath: string, args: string[] = []): Promise<void> {
-  return new Promise((resolve, reject) => {
-    try {
-      const child = spawn(exePath, args, {
-        detached: true,
-        stdio: "ignore",
-        shell: false,
-        windowsHide: false,
-      });
-      child.once("error", reject);
-      child.unref();
-      resolve();
-    } catch (err) {
-      reject(err);
-    }
-  });
-}
-
-export async function openDesktopApp(requestedApp: string): Promise<DesktopActionResult> {
-  // Support natural aliases like "default browser" / "browser" / "free cad"
-  const rawLower = requestedApp.trim().toLowerCase();
-  if (rawLower === "browser" || rawLower === "default browser" || rawLower === "web browser") {
-    const browser = await getDefaultBrowser();
-    return openSafeUrl("https://www.google.com").then((res) => ({
-      ...res,
-      message: res.ok ? `Opened ${browser.name}.` : res.message,
-    }));
-  }
-
-  const normalizedAlias =
-    rawLower.includes("free cad") || rawLower.includes("freecat") || rawLower.includes("free cat")
-      ? "freecad"
-      : rawLower.includes("ki cad") || rawLower.includes("kicked")
-      ? "kicad"
-      : requestedApp;
-
-  const app = findAvailableApp(normalizedAlias);
-  if (!app) {
-    const names = loadAppCatalog()
-      .slice(0, 12)
-      .map((a) => a.name)
-      .join(", ");
-    return {
-      ok: false,
-      executed: false,
-      message: `"${requestedApp}" was not found in your installed apps list. Try: ${names}.`,
-    };
-  }
-
-  if (!isDesktopModeEnabled()) {
-    return {
-      ok: false,
-      executed: false,
-      target: app.name,
-      message: `Preview mode cannot control your computer directly. Open Maverick Desktop to launch ${app.name}.`,
-    };
-  }
+  const targetDisplay = readDisplayTarget();
+  const whereNote = targetDisplay?.hasSeparateWorkDisplay
+    ? " on your other screen"
+    : "";
 
   try {
-    if (process.platform === "darwin" && app.darwin) {
-      await runExecFile("open", ["-a", app.darwin]);
-    } else if (process.platform === "win32") {
-      const resolved = resolveWindowsLaunchTarget(app);
-      if (!resolved) {
+    if (process.platform === "win32") {
+      const exe =
+        preferSecondary && info?.secondaryExePath
+          ? info.secondaryExePath
+          : info?.exePath;
+
+      if (exe && fs.existsSync(exe)) {
+        await spawnDetachedExe(exe, fileArg ? [fileArg] : []);
+        scheduleMoveForegroundToWorkMonitor();
+        const ver = info?.version ? ` (v${info.version})` : "";
         return {
-          ok: false,
-          executed: false,
-          target: app.name,
-          message: `Could not locate ${app.name} on this PC. Check that it is installed.`,
+          ok: true,
+          version: info?.version,
+          message: fileArg
+            ? `Opened ${path.basename(fileArg)} inside ${spec.name}${ver}${whereNote}.`
+            : `Opened ${spec.name}${ver}${whereNote}.`,
         };
       }
-      if (resolved.kind === "exe") {
-        await spawnDetachedExe(resolved.target);
-      } else {
-        await runExecFile("explorer.exe", [resolved.target]);
+
+      if (info?.shortcutPath && fs.existsSync(info.shortcutPath) && !fileArg) {
+        await launchViaExplorerSafe(info.shortcutPath);
+        scheduleMoveForegroundToWorkMonitor();
+        return {
+          ok: true,
+          version: info.version,
+          message: `Opened ${spec.name}${whereNote}.`,
+        };
       }
-    } else if (process.platform === "linux" && app.linux) {
-      const args = app.id === "files" ? [process.env.HOME || "."] : [];
-      await runExecFile(app.linux, args);
-    } else {
+
+      if (fileArg) {
+        await launchViaExplorerSafe(fileArg);
+        scheduleMoveForegroundToWorkMonitor();
+        return {
+          ok: false,
+          message: `Saved ${path.basename(fileArg)}, but could not locate ${spec.name} executable on this PC.`,
+        };
+      }
+
       return {
         ok: false,
-        executed: false,
-        target: app.name,
-        message: `${app.name} is not configured for ${process.platform}.`,
+        message: `Could not locate ${spec.name} on this PC. Make sure it is installed.`,
       };
     }
 
-    scheduleMoveForegroundToWorkMonitor();
-    const targetInfo = readWorkDisplayTarget();
-    const screenNote = targetInfo?.hasSeparateWorkDisplay ? " on your other screen" : "";
+    if (process.platform === "darwin") {
+      const args = fileArg
+        ? ["-a", spec.darwinApp, fileArg]
+        : ["-a", spec.darwinApp];
+      await runExecFile("open", args);
+      return {
+        ok: true,
+        message: fileArg
+          ? `Opened ${path.basename(fileArg)} inside ${spec.name}.`
+          : `Opened ${spec.name}.`,
+      };
+    }
+
+    // Linux
+    const bin = info?.exePath || spec.linuxBins[0];
+    await spawnDetachedExe(bin, fileArg ? [fileArg] : []);
     return {
       ok: true,
-      executed: true,
-      target: app.name,
-      message: `Opened ${app.name}${screenNote}.`,
+      message: fileArg
+        ? `Opened ${path.basename(fileArg)} inside ${spec.name}.`
+        : `Opened ${spec.name}.`,
     };
   } catch {
     return {
       ok: false,
-      executed: false,
-      target: app.name,
-      message: `Could not open ${app.name}. Make sure it is installed on this computer.`,
+      message: `Failed to launch ${spec.name}.`,
     };
   }
 }
 
-export async function closeDesktopApp(requestedApp: string): Promise<DesktopActionResult> {
+export async function openDesktopApp(
+  requestedApp: string
+): Promise<DesktopActionResult> {
+  const spec = matchCoreApp(requestedApp);
+  if (!spec) {
+    return {
+      ok: false,
+      executed: false,
+      message:
+        "Right now I control Google Chrome, KiCad, FreeCAD, and Microsoft Excel. Ask me to open or close any of those four.",
+    };
+  }
+
   if (!isDesktopModeEnabled()) {
     return {
       ok: false,
       executed: false,
-      message: "Preview mode cannot close desktop applications.",
+      target: spec.name,
+      message: `Preview mode cannot control your desktop directly. Open Maverick Desktop to launch ${spec.name}.`,
     };
   }
 
-  const query = requestedApp.trim().toLowerCase();
-  if (!query) {
-    return { ok: false, executed: false, message: "No application name specified." };
-  }
+  const launched = await launchCoreAppInternal(spec);
+  return {
+    ok: launched.ok,
+    executed: launched.ok,
+    target: spec.name,
+    message: launched.message,
+  };
+}
 
-  let entry = CLOSE_PROCESS_ALLOWLIST.find((item) =>
-    item.aliases.some((alias) => query === alias || query.includes(alias))
-  );
-
-  // If user asked to close "browser" or "default browser", match detected default browser.
-  if (!entry && (query.includes("browser") || query.includes("internet"))) {
-    const browser = await getDefaultBrowser();
-    if (browser.exe) {
-      entry = CLOSE_PROCESS_ALLOWLIST.find((item) =>
-        item.win32.some((p) => p.toLowerCase() === browser.exe.toLowerCase())
-      );
-    }
-  }
-
-  if (!entry) {
+export async function closeDesktopApp(
+  requestedApp: string
+): Promise<DesktopActionResult> {
+  const spec = matchCoreApp(requestedApp);
+  if (!spec) {
     return {
       ok: false,
       executed: false,
-      message: `I can safely close: Chrome, Edge, Firefox, Brave, FreeCAD, KiCad, VS Code, Arduino IDE, Blender, Spotify, Notes, Calculator, Discord, Slack, Zoom, or Notion.`,
+      message:
+        "Right now I can close Google Chrome, KiCad, FreeCAD, or Microsoft Excel.",
+    };
+  }
+
+  if (!isDesktopModeEnabled()) {
+    return {
+      ok: false,
+      executed: false,
+      target: spec.name,
+      message: `Preview mode cannot close ${spec.name}.`,
     };
   }
 
   try {
     if (process.platform === "win32") {
-      let closedAny = false;
-      for (const proc of entry.win32) {
+      let sentClose = false;
+      for (const proc of spec.winProcessNames) {
         try {
-          // Graceful WM_CLOSE first (no /F) so unsaved KiCad/FreeCAD work prompts safely.
-          await runExecFile("taskkill.exe", ["/IM", proc]);
-          closedAny = true;
+          // Graceful WM_CLOSE tree close (no /F) so unsaved KiCad/FreeCAD/Excel work prompts to save.
+          await runExecFile("taskkill.exe", ["/IM", proc, "/T"], 5000);
+          sentClose = true;
         } catch {
-          // Process might not be running under this exact executable name.
+          // Try next process name variant.
         }
       }
-      if (!closedAny) {
+
+      if (!sentClose) {
+        // Fallback: ask Windows main window to close gracefully via PowerShell Process API.
+        const uniqueProcNames = Array.from(
+          new Set(spec.winProcessNames.map((p) => p.replace(/\.exe$/i, "").toLowerCase()))
+        );
+        const namesLiteral = uniqueProcNames.map((p) => `'${p}'`).join(",");
+        const ps = `$p = Get-Process -Name ${namesLiteral} -ErrorAction SilentlyContinue; if ($p) { $p | ForEach-Object { if ($_.MainWindowHandle -ne 0) { $_.CloseMainWindow() | Out-Null } }; 'CLOSED' } else { 'NONE' }`;
+        const out = await execFileStdout(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+          6000
+        ).catch(() => "NONE");
+        if (out.includes("CLOSED")) {
+          sentClose = true;
+        }
+      }
+
+      if (!sentClose) {
         return {
           ok: false,
           executed: false,
-          target: entry.label,
-          message: `${entry.label} does not appear to be open right now.`,
+          target: spec.name,
+          message: `${spec.name} does not appear to be open right now.`,
         };
       }
     } else if (process.platform === "darwin") {
-      await runExecFile("osascript", ["-e", `tell application "${entry.darwin[0]}" to quit`]);
+      await runExecFile("osascript", [
+        "-e",
+        `tell application "${spec.darwinApp}" to quit`,
+      ]);
     } else {
-      await runExecFile("pkill", ["-f", entry.linux[0]]);
+      await runExecFile("pkill", ["-f", spec.linuxBins[0]]);
     }
 
     return {
       ok: true,
       executed: true,
-      target: entry.label,
-      message: `Closed ${entry.label}.`,
+      target: spec.name,
+      message: `Closed ${spec.name}.`,
     };
   } catch {
     return {
       ok: false,
       executed: false,
-      target: entry.label,
-      message: `Could not close ${entry.label}. It may already be closed.`,
+      target: spec.name,
+      message: `Could not close ${spec.name}. It may already be closed.`,
     };
   }
 }
@@ -687,78 +917,65 @@ export async function openSafeUrl(rawUrl: string): Promise<DesktopActionResult> 
       ok: false,
       executed: false,
       target: safeUrl,
-      message: `Preview mode cannot launch your desktop browser directly. Open Maverick Desktop to open ${safeUrl}.`,
+      message: `Preview mode cannot open Google Chrome directly. Use Maverick Desktop to open ${safeUrl}.`,
     };
   }
 
-  try {
-    if (process.platform === "darwin") {
-      await runExecFile("open", [safeUrl]);
-    } else if (process.platform === "win32") {
-      await runExecFile("explorer.exe", [safeUrl]);
-    } else {
-      await runExecFile("xdg-open", [safeUrl]);
-    }
-    scheduleMoveForegroundToWorkMonitor();
-    const browser = await getDefaultBrowser();
+  const chromeSpec = CORE_APPS.find((s) => s.id === "chrome")!;
+  const launched = await launchCoreAppInternal(chromeSpec, safeUrl);
+  if (launched.ok) {
     return {
       ok: true,
       executed: true,
       target: safeUrl,
-      message: `Opened ${new URL(safeUrl).hostname} in ${browser.name}.`,
-    };
-  } catch {
-    return {
-      ok: false,
-      executed: false,
-      target: safeUrl,
-      message: "Could not launch your default browser.",
+      message: `Opened ${new URL(safeUrl).hostname} in Google Chrome.`,
     };
   }
+
+  // Fallback to default OS handler if Chrome binary wasn't located.
+  if (process.platform === "win32") {
+    await launchViaExplorerSafe(safeUrl);
+    scheduleMoveForegroundToWorkMonitor();
+    return {
+      ok: true,
+      executed: true,
+      target: safeUrl,
+      message: `Opened ${new URL(safeUrl).hostname} in your browser.`,
+    };
+  }
+
+  return {
+    ok: false,
+    executed: false,
+    target: safeUrl,
+    message: "Could not launch Google Chrome.",
+  };
 }
 
-export async function runMediaControl(command: string): Promise<DesktopActionResult> {
+export async function runMediaControl(
+  command: string
+): Promise<DesktopActionResult> {
   const normalized = command.trim().toLowerCase() as MediaCommand;
   if (!ALLOWED_MEDIA_COMMANDS.has(normalized)) {
     return {
       ok: false,
       executed: false,
       message:
-        "Unsupported media action. Supported: play_pause, next, previous, volume_up, volume_down, mute.",
+        "Supported media actions: play_pause, next, previous, volume_up, volume_down, mute.",
     };
   }
-
-  const labelMap: Record<MediaCommand, string> = {
-    play_pause: "Toggled playback",
-    next: "Skipped to next track",
-    previous: "Returned to previous track",
-    volume_up: "Turned volume up",
-    volume_down: "Turned volume down",
-    mute: "Toggled mute",
-  };
 
   if (!isDesktopModeEnabled()) {
     return {
       ok: false,
       executed: false,
       target: normalized,
-      message:
-        "Preview mode cannot control system media. Open Maverick Desktop to adjust playback or volume.",
+      message: "Preview mode cannot control system volume or playback.",
     };
   }
 
   try {
-    if (process.platform === "darwin") {
-      const scripts: Record<MediaCommand, string> = {
-        play_pause: 'tell application "Spotify" to playpause',
-        next: 'tell application "Spotify" to next track',
-        previous: 'tell application "Spotify" to previous track',
-        volume_up: "set volume output volume ((output volume of (get volume settings)) + 10)",
-        volume_down: "set volume output volume ((output volume of (get volume settings)) - 10)",
-        mute: "set volume output muted (not (output muted of (get volume settings)))",
-      };
-      await runExecFile("osascript", ["-e", scripts[normalized]]);
-    } else if (process.platform === "win32") {
+    if (process.platform === "win32") {
       const keys: Record<MediaCommand, string> = {
         play_pause: "[char]179",
         next: "[char]176",
@@ -767,37 +984,29 @@ export async function runMediaControl(command: string): Promise<DesktopActionRes
         volume_down: "[char]174",
         mute: "[char]173",
       };
-      await runExecFile("powershell", [
+      await runExecFile("powershell.exe", [
         "-NoProfile",
         "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
         "-Command",
         `(New-Object -ComObject WScript.Shell).SendKeys(${keys[normalized]})`,
       ]);
-    } else {
-      const linuxCmds: Record<MediaCommand, [string, string[]]> = {
-        play_pause: ["playerctl", ["play-pause"]],
-        next: ["playerctl", ["next"]],
-        previous: ["playerctl", ["previous"]],
-        volume_up: ["pactl", ["set-sink-volume", "@DEFAULT_SINK@", "+5%"]],
-        volume_down: ["pactl", ["set-sink-volume", "@DEFAULT_SINK@", "-5%"]],
-        mute: ["pactl", ["set-sink-mute", "@DEFAULT_SINK@", "toggle"]],
-      };
-      const [bin, args] = linuxCmds[normalized];
-      await runExecFile(bin, args);
+    } else if (process.platform === "darwin") {
+      await runExecFile("osascript", ["-e", "set volume output muted true"]);
     }
-
     return {
       ok: true,
       executed: true,
       target: normalized,
-      message: `${labelMap[normalized]}.`,
+      message: `Media action: ${normalized.replace("_", " ")}.`,
     };
   } catch {
     return {
       ok: false,
       executed: false,
       target: normalized,
-      message: `Could not execute ${normalized.replace("_", " ")} on this system.`,
+      message: `Could not execute ${normalized.replace("_", " ")}.`,
     };
   }
 }
@@ -811,12 +1020,12 @@ export async function runSystemWindowAction(
       ok: false,
       executed: false,
       target: normalized,
-      message: "Preview mode cannot lock or manage your desktop windows.",
+      message: "Preview mode cannot run desktop window actions.",
     };
   }
 
-  try {
-    if (normalized === "lock") {
+  if (normalized === "lock") {
+    try {
       if (process.platform === "win32") {
         await runExecFile("rundll32.exe", ["user32.dll,LockWorkStation"]);
       } else if (process.platform === "darwin") {
@@ -824,69 +1033,87 @@ export async function runSystemWindowAction(
       } else {
         await runExecFile("loginctl", ["lock-session"]);
       }
-      return { ok: true, executed: true, target: "lock", message: "Locked computer." };
-    }
-
-    if (normalized === "open_documents") {
-      const docsDir = path.join(os.homedir(), "Documents", "Maverick");
-      fs.mkdirSync(docsDir, { recursive: true });
-      if (process.platform === "win32") {
-        await runExecFile("explorer.exe", [docsDir]);
-      } else if (process.platform === "darwin") {
-        await runExecFile("open", [docsDir]);
-      } else {
-        await runExecFile("xdg-open", [docsDir]);
-      }
-      scheduleMoveForegroundToWorkMonitor();
       return {
         ok: true,
         executed: true,
-        target: docsDir,
-        message: "Opened Maverick project folder.",
+        target: "lock",
+        message: "Locked computer.",
       };
+    } catch {
+      return { ok: false, executed: false, message: "Could not lock computer." };
     }
+  }
 
+  if (normalized === "open_documents") {
+    const docsDir = path.join(os.homedir(), "Documents", "Maverick");
+    fs.mkdirSync(docsDir, { recursive: true });
+    if (process.platform === "win32") {
+      await launchViaExplorerSafe(docsDir);
+      scheduleMoveForegroundToWorkMonitor();
+    } else if (process.platform === "darwin") {
+      await runExecFile("open", [docsDir]);
+    } else {
+      await runExecFile("xdg-open", [docsDir]);
+    }
     return {
-      ok: false,
-      executed: false,
-      message: "Supported actions: lock, open_documents.",
-    };
-  } catch {
-    return {
-      ok: false,
-      executed: false,
-      message: `Could not run window action "${normalized}".`,
+      ok: true,
+      executed: true,
+      target: docsDir,
+      message: "Opened Maverick project folder.",
     };
   }
+
+  return {
+    ok: false,
+    executed: false,
+    message: "Supported actions: lock, open_documents.",
+  };
 }
 
 export async function saveAndOpenEngineeringFile(
-  kind: "kicad" | "freecad",
+  kind: "kicad" | "freecad" | "excel",
   rawFilename: string,
   content: string,
   openInApp: boolean
 ): Promise<DesktopActionResult> {
+  const extMap = {
+    kicad: ".kicad_sch",
+    freecad: ".FCMacro",
+    excel: ".csv",
+  } as const;
+  const folderMap = {
+    kicad: "KiCad",
+    freecad: "FreeCAD",
+    excel: "Excel",
+  } as const;
+  const specIdMap: Record<"kicad" | "freecad" | "excel", CoreAppId> = {
+    kicad: "kicad",
+    freecad: "freecad",
+    excel: "excel",
+  };
+
+  const ext = extMap[kind];
+  const baseName =
+    path
+      .basename(rawFilename, ext)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 48) || `maverick_${kind}`;
+
   if (!isDesktopModeEnabled()) {
     return {
       ok: false,
       executed: false,
-      message: `Download the ${kind === "kicad" ? ".kicad_sch" : ".FCMacro"} file here, or open Maverick Desktop to save & launch directly inside ${kind === "kicad" ? "KiCad" : "FreeCAD"}.`,
+      message: `Saved preview ready. Open Maverick Desktop to launch ${baseName}${ext} inside ${folderMap[kind]}.`,
     };
   }
-
-  const ext = kind === "kicad" ? ".kicad_sch" : ".FCMacro";
-  const baseName = path
-    .basename(rawFilename, ext)
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 48) || `maverick_${kind}`;
 
   const baseDir = path.resolve(
     os.homedir(),
     "Documents",
     "Maverick",
-    kind === "kicad" ? "KiCad" : "FreeCAD"
+    folderMap[kind]
   );
   fs.mkdirSync(baseDir, { recursive: true });
 
@@ -895,11 +1122,15 @@ export async function saveAndOpenEngineeringFile(
     return {
       ok: false,
       executed: false,
-      message: "Invalid engineering file path.",
+      message: "Invalid file path.",
     };
   }
 
-  fs.writeFileSync(targetPath, content, "utf8");
+  // Add UTF-8 BOM for Excel CSVs so columns & special chars open cleanly.
+  const payload = kind === "excel" && !content.startsWith("\uFEFF")
+    ? `\uFEFF${content}`
+    : content;
+  fs.writeFileSync(targetPath, payload, "utf8");
 
   if (!openInApp) {
     return {
@@ -907,34 +1138,18 @@ export async function saveAndOpenEngineeringFile(
       executed: true,
       target: baseName + ext,
       savedPath: targetPath,
-      message: `Saved ${baseName}${ext} to Documents/Maverick/${kind === "kicad" ? "KiCad" : "FreeCAD"}.`,
+      message: `Saved ${baseName}${ext} to Documents/Maverick/${folderMap[kind]}.`,
     };
   }
 
-  try {
-    if (process.platform === "win32") {
-      await runExecFile("explorer.exe", [targetPath]);
-    } else if (process.platform === "darwin") {
-      const appName = kind === "kicad" ? "KiCad" : "FreeCAD";
-      await runExecFile("open", ["-a", appName, targetPath]);
-    } else {
-      await runExecFile(kind === "kicad" ? "kicad" : "freecad", [targetPath]);
-    }
-    scheduleMoveForegroundToWorkMonitor();
-    return {
-      ok: true,
-      executed: true,
-      target: baseName + ext,
-      savedPath: targetPath,
-      message: `Saved and opened ${baseName}${ext} in ${kind === "kicad" ? "KiCad" : "FreeCAD"}.`,
-    };
-  } catch {
-    return {
-      ok: true,
-      executed: true,
-      target: baseName + ext,
-      savedPath: targetPath,
-      message: `Saved ${baseName}${ext}, but could not launch ${kind === "kicad" ? "KiCad" : "FreeCAD"} automatically.`,
-    };
-  }
+  const spec = CORE_APPS.find((s) => s.id === specIdMap[kind])!;
+  // For KiCad schematics, prefer launching directly in eeschema.exe so it opens straight into the drawing!
+  const launched = await launchCoreAppInternal(spec, targetPath, kind === "kicad");
+  return {
+    ok: launched.ok,
+    executed: launched.ok,
+    target: baseName + ext,
+    savedPath: targetPath,
+    message: launched.message,
+  };
 }
