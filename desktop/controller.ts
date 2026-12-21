@@ -2222,7 +2222,7 @@ function scheduleRestoreKicadBounds(bounds: CapturedWindowBounds) {
   const w = Math.trunc(bounds.width);
   const h = Math.trunc(bounds.height);
   if (![x, y, w, h].every(Number.isFinite) || w < 300 || h < 200) return;
-  const showCmd = bounds.maximized ? 3 : 1;
+  const maxFlag = bounds.maximized ? "$true" : "$false";
 
   const script = [
     'Add-Type -TypeDefinition @"',
@@ -2231,11 +2231,41 @@ function scheduleRestoreKicadBounds(bounds: CapturedWindowBounds) {
     "using System.Runtime.InteropServices;",
     "public class MavKicadSnap {",
     "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    "  [StructLayout(LayoutKind.Sequential)] public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }",
     '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
     '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
     '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
     '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
     '  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);',
+    '  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);',
+    '  [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO pwfi);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+    '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
+    "  public static void StopFlash(IntPtr hWnd) {",
+    "    var fi = new FLASHWINFO { cbSize = (uint)Marshal.SizeOf(typeof(FLASHWINFO)), hwnd = hWnd, dwFlags = 0, uCount = 0, dwTimeout = 0 };",
+    "    FlashWindowEx(ref fi);",
+    "  }",
+    "  public static void PlaceAndRaise(IntPtr hWnd, int x, int y, int w, int h, bool max) {",
+    "    ShowWindow(hWnd, 4);",
+    "    MoveWindow(hWnd, x, y, w, h, true);",
+    "    if (max) ShowWindow(hWnd, 3);",
+    "    uint dummy; uint fgTid = GetWindowThreadProcessId(GetForegroundWindow(), out dummy);",
+    "    uint targetTid = GetWindowThreadProcessId(hWnd, out dummy);",
+    "    uint curTid = GetCurrentThreadId();",
+    "    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);",
+    "    if (targetTid != 0 && targetTid != curTid) AttachThreadInput(curTid, targetTid, true);",
+    "    SetWindowPos(hWnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);",
+    "    SetWindowPos(hWnd, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);",
+    "    BringWindowToTop(hWnd);",
+    "    SetForegroundWindow(hWnd);",
+    "    if (targetTid != 0 && targetTid != curTid) AttachThreadInput(curTid, targetTid, false);",
+    "    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);",
+    "    StopFlash(hWnd);",
+    "  }",
     "  public static IntPtr FindSch() {",
     "    IntPtr found = IntPtr.Zero;",
     "    EnumWindows((hWnd, lParam) => {",
@@ -2252,13 +2282,13 @@ function scheduleRestoreKicadBounds(bounds: CapturedWindowBounds) {
     "  }",
     "}",
     '"@',
-    "for ($i = 0; $i -lt 25; $i++) {",
-    "  Start-Sleep -Milliseconds 240",
+    "for ($i = 0; $i -lt 30; $i++) {",
+    "  Start-Sleep -Milliseconds 220",
     "  $h = [MavKicadSnap]::FindSch()",
     "  if ($h -ne [IntPtr]::Zero) {",
-    "    [void][MavKicadSnap]::ShowWindow($h, 9)",
-    `    [void][MavKicadSnap]::MoveWindow($h, ${x}, ${y}, ${w}, ${h}, $true)`,
-    `    [void][MavKicadSnap]::ShowWindow($h, ${showCmd})`,
+    `    [MavKicadSnap]::PlaceAndRaise($h, ${x}, ${y}, ${w}, ${h}, ${maxFlag})`,
+    "    Start-Sleep -Milliseconds 350",
+    "    [MavKicadSnap]::StopFlash($h)",
     "    break",
     "  }",
     "}",
@@ -2268,7 +2298,7 @@ function scheduleRestoreKicadBounds(bounds: CapturedWindowBounds) {
     execFile(
       getPowerShellExe(),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      { timeout: 10_000, windowsHide: true },
+      { timeout: 12_000, windowsHide: true },
       () => {}
     );
   } catch {
@@ -2517,14 +2547,34 @@ async function closeOpenKicadPcbOnly(
   return { hadPcbWindow, bounds };
 }
 
-function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds) {
+function getDefaultWorkMonitorBounds(): CapturedWindowBounds | null {
+  const target = readDisplayTarget();
+  if (!target?.workBounds) return null;
+  const isDual = Boolean(target.hasSeparateWorkDisplay);
+  const wx = Math.trunc(target.workBounds.x);
+  const wy = Math.trunc(target.workBounds.y);
+  const ww = Math.trunc(target.workBounds.width);
+  const wh = Math.trunc(target.workBounds.height);
+  if (![wx, wy, ww, wh].every(Number.isFinite) || ww < 300 || wh < 200) return null;
+  return {
+    x: isDual ? wx : wx + Math.trunc(ww / 2),
+    y: wy,
+    width: isDual ? ww : Math.trunc(ww / 2),
+    height: wh,
+    maximized: isDual,
+  };
+}
+
+function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds | null) {
   if (process.platform !== "win32" || !isDesktopModeEnabled()) return;
-  const x = Math.trunc(bounds.x);
-  const y = Math.trunc(bounds.y);
-  const w = Math.trunc(bounds.width);
-  const h = Math.trunc(bounds.height);
+  const resolved = bounds || getDefaultWorkMonitorBounds();
+  if (!resolved) return;
+  const x = Math.trunc(resolved.x);
+  const y = Math.trunc(resolved.y);
+  const w = Math.trunc(resolved.width);
+  const h = Math.trunc(resolved.height);
   if (![x, y, w, h].every(Number.isFinite) || w < 300 || h < 200) return;
-  const showCmd = bounds.maximized ? 3 : 1;
+  const maxFlag = resolved.maximized ? "$true" : "$false";
 
   const script = [
     'Add-Type -TypeDefinition @"',
@@ -2533,11 +2583,41 @@ function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds) {
     "using System.Runtime.InteropServices;",
     "public class MavPcbSnap {",
     "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    "  [StructLayout(LayoutKind.Sequential)] public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }",
     '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
     '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
     '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
     '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
     '  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);',
+    '  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);',
+    '  [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO pwfi);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+    '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
+    "  public static void StopFlash(IntPtr hWnd) {",
+    "    var fi = new FLASHWINFO { cbSize = (uint)Marshal.SizeOf(typeof(FLASHWINFO)), hwnd = hWnd, dwFlags = 0, uCount = 0, dwTimeout = 0 };",
+    "    FlashWindowEx(ref fi);",
+    "  }",
+    "  public static void PlaceAndRaise(IntPtr hWnd, int x, int y, int w, int h, bool max) {",
+    "    ShowWindow(hWnd, 4);",
+    "    MoveWindow(hWnd, x, y, w, h, true);",
+    "    if (max) ShowWindow(hWnd, 3);",
+    "    uint dummy; uint fgTid = GetWindowThreadProcessId(GetForegroundWindow(), out dummy);",
+    "    uint targetTid = GetWindowThreadProcessId(hWnd, out dummy);",
+    "    uint curTid = GetCurrentThreadId();",
+    "    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);",
+    "    if (targetTid != 0 && targetTid != curTid) AttachThreadInput(curTid, targetTid, true);",
+    "    SetWindowPos(hWnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);",
+    "    SetWindowPos(hWnd, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);",
+    "    BringWindowToTop(hWnd);",
+    "    SetForegroundWindow(hWnd);",
+    "    if (targetTid != 0 && targetTid != curTid) AttachThreadInput(curTid, targetTid, false);",
+    "    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);",
+    "    StopFlash(hWnd);",
+    "  }",
     "  public static IntPtr FindPcb() {",
     "    IntPtr found = IntPtr.Zero;",
     "    EnumWindows((hWnd, lParam) => {",
@@ -2554,13 +2634,13 @@ function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds) {
     "  }",
     "}",
     '"@',
-    "for ($i = 0; $i -lt 25; $i++) {",
-    "  Start-Sleep -Milliseconds 240",
+    "for ($i = 0; $i -lt 35; $i++) {",
+    "  Start-Sleep -Milliseconds 220",
     "  $h = [MavPcbSnap]::FindPcb()",
     "  if ($h -ne [IntPtr]::Zero) {",
-    "    [void][MavPcbSnap]::ShowWindow($h, 9)",
-    `    [void][MavPcbSnap]::MoveWindow($h, ${x}, ${y}, ${w}, ${h}, $true)`,
-    `    [void][MavPcbSnap]::ShowWindow($h, ${showCmd})`,
+    `    [MavPcbSnap]::PlaceAndRaise($h, ${x}, ${y}, ${w}, ${h}, ${maxFlag})`,
+    "    Start-Sleep -Milliseconds 350",
+    "    [MavPcbSnap]::StopFlash($h)",
     "    break",
     "  }",
     "}",
@@ -2570,7 +2650,7 @@ function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds) {
     execFile(
       getPowerShellExe(),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      { timeout: 10_000, windowsHide: true },
+      { timeout: 14_000, windowsHide: true },
       () => {}
     );
   } catch {
@@ -2796,11 +2876,7 @@ export async function openOrReloadKicadPcb(
 
     if (pcbExe && safeExistsSync(pcbExe)) {
       await spawnDetachedExe(pcbExe, [resolvedPcb]);
-      if (capturedBounds) {
-        scheduleRestoreKicadPcbBounds(capturedBounds);
-      } else {
-        scheduleMoveForegroundToWorkMonitor();
-      }
+      scheduleRestoreKicadPcbBounds(capturedBounds);
       return {
         ok: true,
         executed: true,
@@ -2814,11 +2890,7 @@ export async function openOrReloadKicadPcb(
 
     // File-association fallback
     await launchViaExplorerSafe(resolvedPcb);
-    if (capturedBounds) {
-      scheduleRestoreKicadPcbBounds(capturedBounds);
-    } else {
-      scheduleMoveForegroundToWorkMonitor();
-    }
+    scheduleRestoreKicadPcbBounds(capturedBounds);
     return {
       ok: true,
       executed: true,
