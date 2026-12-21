@@ -14,6 +14,7 @@ import {
   setAccessToken,
 } from "./lib/auth";
 import type {
+  DashboardSnapshot,
   DesktopStatus,
   FreecadArtifact,
   GoogleTaskRecord,
@@ -178,7 +179,7 @@ function SegmentedBar({ label, valuePct, tone }: SegmentedBarProps) {
     tone === "thinking"
       ? "bg-[#10B981]"
       : tone === "speaking"
-      ? "bg-[#2AB2AE]"
+      ? "bg-[#FACC15]"
       : tone === "standby"
       ? "bg-[#FF3B30]"
       : "bg-[#3B82F6]";
@@ -186,7 +187,7 @@ function SegmentedBar({ label, valuePct, tone }: SegmentedBarProps) {
     tone === "thinking"
       ? "bg-[#09281E]"
       : tone === "speaking"
-      ? "bg-[#0B2A2B]"
+      ? "bg-[#2E2405]"
       : tone === "standby"
       ? "bg-[#2E0F0F]"
       : "bg-[#0D1E3D]";
@@ -194,7 +195,7 @@ function SegmentedBar({ label, valuePct, tone }: SegmentedBarProps) {
     tone === "thinking"
       ? "text-[#6EE7B7]"
       : tone === "speaking"
-      ? "text-[#78D0CC]"
+      ? "text-[#FDE047]"
       : tone === "standby"
       ? "text-[#FF857D]"
       : "text-[#93C5FD]";
@@ -228,6 +229,7 @@ export default function App() {
   const isElectron = Boolean(bridge?.isDesktopApp);
 
   const [hudMode, setHudMode] = useState<HudMode>("standby");
+  const [globePreview, setGlobePreview] = useState<VisualTone | null>(null);
   const [selectedVoice, setSelectedVoice] = useState("Fenrir");
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -604,6 +606,32 @@ export default function App() {
     [searches.length, showNotice]
   );
 
+  const handlePreviewGlobeCommand = useCallback(
+    (state: string) => {
+      const normalized = state.trim().toLowerCase();
+      if (
+        normalized === "live" ||
+        normalized === "clear" ||
+        normalized === "normal" ||
+        normalized === "off"
+      ) {
+        setGlobePreview(null);
+        showNotice("GLOBE · LIVE MODE");
+        return;
+      }
+      if (
+        normalized === "standby" ||
+        normalized === "listening" ||
+        normalized === "speaking" ||
+        normalized === "thinking"
+      ) {
+        setGlobePreview(normalized);
+        showNotice(`PREVIEW · ${normalized.toUpperCase()} GLOBE`);
+      }
+    },
+    [showNotice]
+  );
+
   const handleCheckUpdatesCommand = useCallback(() => {
     if (isElectron && bridge?.checkForUpdates) {
       showNotice("CHECKING FOR UPDATES...");
@@ -858,6 +886,7 @@ export default function App() {
     onVoiceChange: handleVoiceChange,
     onTranscriptPanelCommand: handleTranscriptPanelCommand,
     onHudModeCommand: handleHudModeCommand,
+    onPreviewGlobeCommand: handlePreviewGlobeCommand,
     onCheckUpdatesCommand: handleCheckUpdatesCommand,
     onMoveScreenCommand: handleMoveScreenCommand,
     onUsage: usageTracker.recordUsage,
@@ -927,6 +956,7 @@ export default function App() {
     if (authPhase !== "unlocked") {
       stopVoice();
       setHudMode("standby");
+      setGlobePreview(null);
       setTranscriptOpen(false);
       setPendingDelete(null);
     }
@@ -994,13 +1024,20 @@ export default function App() {
     voice.state === "idle" ||
     voice.state === "error" ||
     (voice.state === "listening" && voice.muted);
-  const visualTone: VisualTone = isThinking
+  const liveTone: VisualTone = isThinking
     ? "thinking"
     : isSpeaking
     ? "speaking"
     : isStandby
     ? "standby"
     : "listening";
+  const visualTone: VisualTone = globePreview ?? liveTone;
+  const effectiveVoiceState = globePreview
+    ? globePreview === "standby"
+      ? "idle"
+      : globePreview
+    : voice.state;
+  const effectiveMuted = globePreview ? globePreview === "standby" : voice.muted;
 
   const activeTimeZone = weather?.timezone || DEFAULT_TIMEZONE;
   const clock = formatClock(now, activeTimeZone);
@@ -1008,7 +1045,7 @@ export default function App() {
     visualTone === "thinking"
       ? "text-[#34D399]"
       : visualTone === "speaking"
-      ? "text-[#5DD4CF]"
+      ? "text-[#FACC15]"
       : visualTone === "standby"
       ? "text-[#FF5B50]"
       : "text-[#60A5FA]";
@@ -1016,7 +1053,7 @@ export default function App() {
     visualTone === "thinking"
       ? "text-[#4D9E81]"
       : visualTone === "speaking"
-      ? "text-[#4B9695]"
+      ? "text-[#B5921E]"
       : visualTone === "standby"
       ? "text-[#A64F4A]"
       : "text-[#4E7BB5]";
@@ -1024,7 +1061,7 @@ export default function App() {
     visualTone === "thinking"
       ? "text-[#6EE7B7] border-[#10B981]/30"
       : visualTone === "speaking"
-      ? "text-[#78D0CC] border-[#2AB2AE]/28"
+      ? "text-[#FDE047] border-[#FACC15]/32"
       : visualTone === "standby"
       ? "text-[#FF857D] border-[#FF3B30]/32"
       : "text-[#93C5FD] border-[#3B82F6]/28";
@@ -1032,7 +1069,7 @@ export default function App() {
     visualTone === "thinking"
       ? "border-[#10B981]/25"
       : visualTone === "speaking"
-      ? "border-[#2AB2AE]/25"
+      ? "border-[#FACC15]/28"
       : visualTone === "standby"
       ? "border-[#FF3B30]/25"
       : "border-[#3B82F6]/25";
@@ -1048,13 +1085,15 @@ export default function App() {
     visualTone === "thinking"
       ? "border-[#10B981]/65"
       : visualTone === "speaking"
-      ? "border-[#2AB2AE]/55"
+      ? "border-[#FACC15]/65"
       : visualTone === "standby"
       ? "border-[#FF3B30]/65"
       : "border-[#3B82F6]/55";
 
   const statusCode =
-    voice.state === "connecting"
+    globePreview
+      ? `${globePreview.toUpperCase()}*`
+      : voice.state === "connecting"
       ? "CONNECTING"
       : voice.state === "thinking"
       ? "THINKING"
@@ -1095,6 +1134,63 @@ export default function App() {
       }`
     : `${DEFAULT_CITY}, SOUTH AFRICA`;
 
+  const sendDashboardState = voice.sendDashboardState;
+  const sessionTokenCount = usageTracker.sessionTotals.totalTokens;
+  useEffect(() => {
+    if (authPhase !== "unlocked" || !voice.isConnected) return;
+    const snapshot: DashboardSnapshot = {
+      appVersion: appVersion || "1.3.3",
+      hudMode,
+      globeVisualState: visualTone,
+      globePreview,
+      voiceState: voice.state,
+      voiceName: selectedVoice,
+      muted: voice.muted,
+      transcriptOpen,
+      globeScreen: displayState?.activeDisplayIndex ?? 1,
+      tasksScreen: displayState?.workDisplayIndex ?? 2,
+      connectedScreens: displayState?.displays.length ?? 1,
+      location: locationLabel,
+      weatherSummary: weather
+        ? `${Math.round(weather.temperatureC)}C, ${weather.condition}`
+        : null,
+      cpuPercent: cpuLoadPct,
+      memoryPercent: memPct,
+      sessionTokens: sessionTokenCount,
+      workspaceFolder: workspace?.rootPath ?? null,
+      workspaceSource: workspace?.source ?? null,
+      deletePromptOpen: Boolean(pendingDelete),
+      googleTaskCount: googleTasks.length,
+      lastGoogleTask: latestGoogleTask
+        ? `${latestGoogleTask.kind}: ${latestGoogleTask.label}`
+        : null,
+      updatedAt: Date.now(),
+    };
+    sendDashboardState(snapshot as unknown as Record<string, unknown>);
+  }, [
+    authPhase,
+    voice.isConnected,
+    voice.state,
+    voice.muted,
+    appVersion,
+    hudMode,
+    visualTone,
+    globePreview,
+    selectedVoice,
+    transcriptOpen,
+    displayState,
+    locationLabel,
+    weather,
+    cpuLoadPct,
+    memPct,
+    sessionTokenCount,
+    workspace,
+    pendingDelete,
+    googleTasks.length,
+    latestGoogleTask,
+    sendDashboardState,
+  ]);
+
   const handleUnlocked = (token: string) => {
     setAccessToken(token);
     setAuthPhase("unlocked");
@@ -1104,6 +1200,7 @@ export default function App() {
     const token = getAccessToken();
     voice.stop();
     setHudMode("standby");
+    setGlobePreview(null);
     setTranscriptOpen(false);
     setPendingDelete(null);
     clearAccessToken();
@@ -1155,7 +1252,7 @@ export default function App() {
           }`}
         />
         <div
-          className={`absolute inset-0 transition-opacity duration-500 bg-[radial-gradient(circle_at_50%_54%,rgba(42,178,174,0.2)_0%,rgba(8,32,34,0.44)_44%,rgba(2,5,8,0.96)_100%)] ${
+          className={`absolute inset-0 transition-opacity duration-500 bg-[radial-gradient(circle_at_50%_54%,rgba(250,204,21,0.2)_0%,rgba(54,40,6,0.44)_44%,rgba(2,5,8,0.96)_100%)] ${
             visualTone === "speaking" ? "opacity-100" : "opacity-0"
           }`}
         />
@@ -1260,7 +1357,7 @@ export default function App() {
                               ? visualTone === "thinking"
                                 ? "border-[#10B981] text-[#D1FAE5] bg-[#0B2E22]"
                                 : visualTone === "speaking"
-                                ? "border-[#2AB2AE] text-[#CCFBF1] bg-[#0C2B2C]"
+                                ? "border-[#FACC15] text-[#FEF9C3] bg-[#362808]"
                                 : visualTone === "standby"
                                 ? "border-[#FF3B30] text-[#FFE4E1] bg-[#36100F]"
                                 : "border-[#3B82F6] text-[#DBEAFE] bg-[#0F2347]"
@@ -1453,13 +1550,18 @@ export default function App() {
       {/* HERO CENTER: Huge Calibrated Geodesic Talking Globe (color indicates state — zero speech echo, zero instructions) */}
       <main className="relative z-10 h-full w-full flex items-center justify-center pt-12 pb-4 px-4">
         <VoiceField
-          state={voice.state}
-          muted={voice.muted}
+          state={effectiveVoiceState}
+          muted={effectiveMuted}
           isFullscreen={isFullscreen}
           inputLevelRef={voice.inputLevelRef}
           outputLevelRef={voice.outputLevelRef}
           outputAnalyserRef={voice.outputAnalyserRef}
-          onActivate={handleOrbActivate}
+          onActivate={() => {
+            if (globePreview) {
+              setGlobePreview(null);
+            }
+            handleOrbActivate();
+          }}
         />
       </main>
 
@@ -2128,8 +2230,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Brief system notice, active thinking task, or error */}
-      {(voice.error || voice.thinkingTask || notice) && (
+      {/* Brief system notice, active thinking task, preview label, or error */}
+      {(voice.error || voice.thinkingTask || globePreview || notice) && (
         <div className="pointer-events-none absolute bottom-5 inset-x-0 z-20 flex justify-center px-6">
           <p
             className={`font-mono text-[10px] tracking-[0.2em] uppercase truncate max-w-[82vw] md:max-w-[calc(100vw-490px)] ${
@@ -2143,6 +2245,8 @@ export default function App() {
             {voice.error ||
               (voice.thinkingTask
                 ? `THINKING · ${voice.thinkingTask.replace(/_/g, " ")}`
+                : globePreview
+                ? `PREVIEW · ${globePreview.toUpperCase()} GLOBE (ZERO TOKENS)`
                 : notice)}
           </p>
         </div>

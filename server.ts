@@ -18,6 +18,7 @@ import {
   openFolderInExplorer,
   openLocalExcelFile,
   openLocalPdf,
+  openOrReloadKicadProject,
   openSafeUrl,
   runMediaControl,
   runSystemWindowAction,
@@ -31,11 +32,15 @@ import {
   triggerLocalHardware,
 } from "./server/services.ts";
 import {
+  createKicadProject,
   generateFreecadMacro,
   generateKicadSchematic,
   getActiveFreecadMacro,
+  getActiveKicadProject,
   modifyFreecadMacro,
+  updateKicadProject,
   type FreecadTemplateId,
+  type KicadComponentInput,
   type KicadTemplateId,
 } from "./server/engineering.ts";
 import {
@@ -78,7 +83,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.3.1";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.3.3";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -156,9 +161,131 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "create_kicad_project",
+    description:
+      "Creates a NEW real KiCad 8/9 project folder (.kicad_pro, .kicad_sch with a crisp A4/A3 drawing frame & populated title block, and .kicad_pcb) inside the active Maverick workspace (KiCad/<project>/), tracks it as the active KiCad project, and opens/reloads it in ONE single KiCad Schematic Editor window on the other screen (never stacking duplicate KiCad windows!). ALWAYS use this when the user asks to start a new KiCad project, place an A4 frame, and label the title block (e.g. 'DC to DC Converter 5V 1A', 'Max 30V In, Output 5V 1A').",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectName: {
+          type: Type.STRING,
+          description: "Project folder/file name (e.g. 'DC to DC Converter 5V 1A').",
+        },
+        title: {
+          type: Type.STRING,
+          description: "Main title printed in the KiCad title block (e.g. '1A DC to DC Converter'). Defaults to projectName.",
+        },
+        paper: {
+          type: Type.STRING,
+          description: "Sheet frame size: A4 (default), A3, A2, A1, A0, A, B, C, D, or E.",
+        },
+        rev: {
+          type: Type.STRING,
+          description: "Revision string (e.g. '1.0').",
+        },
+        company: {
+          type: Type.STRING,
+          description: "Company or author line in title block (defaults to 'Maverick').",
+        },
+        comment1: {
+          type: Type.STRING,
+          description: "Title block comment line 1 (e.g. 'Max 30V DC Input').",
+        },
+        comment2: {
+          type: Type.STRING,
+          description: "Title block comment line 2 (e.g. 'Output: 5V DC 1A').",
+        },
+        comment3: {
+          type: Type.STRING,
+          description: "Optional title block comment line 3.",
+        },
+        comment4: {
+          type: Type.STRING,
+          description: "Optional title block comment line 4.",
+        },
+      },
+      required: ["projectName"],
+    },
+  },
+  {
+    name: "update_kicad_project",
+    description:
+      "Modifies the CURRENT active KiCad project in-place — updates the A4/sheet frame size or title block labels, OR adds/removes components incrementally step-by-step — overwrites the same .kicad_sch file, and cleanly reloads it in ONE single KiCad window (closing the old window first so duplicate windows never stack!). ALWAYS use this for any edit or component addition to the open KiCad project.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: "Updated title block title (optional).",
+        },
+        paper: {
+          type: Type.STRING,
+          description: "Updated sheet frame size (A4, A3, etc., optional).",
+        },
+        rev: {
+          type: Type.STRING,
+          description: "Updated revision string (optional).",
+        },
+        company: {
+          type: Type.STRING,
+          description: "Updated company/author line (optional).",
+        },
+        comment1: {
+          type: Type.STRING,
+          description: "Updated title block comment 1 (optional).",
+        },
+        comment2: {
+          type: Type.STRING,
+          description: "Updated title block comment 2 (optional).",
+        },
+        comment3: {
+          type: Type.STRING,
+          description: "Updated title block comment 3 (optional).",
+        },
+        comment4: {
+          type: Type.STRING,
+          description: "Updated title block comment 4 (optional).",
+        },
+        addComponents: {
+          type: Type.ARRAY,
+          description: "Optional list of components to place onto the active KiCad schematic.",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              ref: { type: Type.STRING, description: "Optional designator like U1, L1, C1, D1, R1, J1." },
+              value: { type: Type.STRING, description: "Component value or part number (e.g. 'LM2596-5.0', '47uH', '100uF 50V', 'SS34')." },
+              type: { type: Type.STRING, description: "Component type hint: buck, regulator, inductor, schottky, diode, led, electrolytic, capacitor, resistor, fuse, terminal, connector, transistor, relay." },
+              footprint: { type: Type.STRING, description: "Optional KiCad footprint." },
+              notes: { type: Type.STRING, description: "Optional short note." },
+            },
+            required: ["value"],
+          },
+        },
+        removeRefs: {
+          type: Type.ARRAY,
+          description: "Optional list of reference designators (e.g. ['R2', 'C3']) to remove from the active schematic.",
+          items: { type: Type.STRING },
+        },
+        clearComponents: {
+          type: Type.BOOLEAN,
+          description: "Set true only if the user explicitly asks to clear all components back to a blank frame.",
+        },
+      },
+    },
+  },
+  {
+    name: "get_active_kicad_project",
+    description:
+      "Returns details of the currently active KiCad project (name, folder path, paper frame size, title block labels, and placed components).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
     name: "create_kicad_schematic",
     description:
-      "Generates a real KiCad 8/9 schematic (.kicad_sch with embedded symbols and wires), a high-clarity IEC vector schematic drawing (.svg), AND an Excel Bill of Materials (_bom.csv). On desktop it opens the schematic inside KiCad (and saves the SVG and BOM for Excel/Chrome). ONLY call when the user asks to design or draw a circuit or schematic.",
+      "Generates a pre-populated template KiCad schematic (.kicad_sch), SVG drawing, and BOM CSV for quick starter circuits (led_indicator, regulator_5v, relay_driver, esp32_header). For creating a structured KiCad project with an A4 frame and building step-by-step, ALWAYS prefer create_kicad_project and update_kicad_project.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -723,6 +850,31 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "preview_globe_state",
+    description:
+      "Immediately previews a specific Maverick globe color/animation on the dashboard without running a background task or burning extra tokens. Call this whenever the user says 'show me your thinking globe', 'show me the green globe', 'show me the yellow speaking globe', 'preview listening blue', 'preview standby red', or 'return to live/normal globe'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        state: {
+          type: Type.STRING,
+          description:
+            "One of: thinking (emerald green scanner/radar effect), speaking (vivid yellow), listening (deep royal blue), standby (solid bright red, completely still), or live (clears preview back to normal real-time state).",
+        },
+      },
+      required: ["state"],
+    },
+  },
+  {
+    name: "get_dashboard_state",
+    description:
+      "Reads the LIVE state of everything currently visible on the user's Maverick dashboard: active overlay panel, current globe color/state and whether preview is active, screen assignments, weather/location, CPU/memory/session tokens, workspace folder, pending delete prompt, transcript drawer, voice name, and last Google task. ALWAYS call this when the user asks what is currently on screen or on the dashboard!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
     name: "change_voice",
     description:
       "Switches the assistant speaking voice when the user explicitly asks to switch voices.",
@@ -742,8 +894,9 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 
 const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
+  "DASHBOARD & GLOBE COLOR LEGEND: Red still = standby/off/muted. Deep royal blue rotating = listening. Vivid yellow = speaking. Emerald green with radar scan sweep & orbital rings = thinking/executing a task. ALWAYS call get_dashboard_state when asked what is currently on the dashboard or screen, and ALWAYS call preview_globe_state when asked to show or preview a globe color/mode (e.g. 'show me your thinking globe' -> preview_globe_state(state='thinking'); 'back to normal' -> preview_globe_state(state='live')).",
   "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model ('add a cylinder coming out the top', 'make it taller', 'put a hole in it', 'adjust the dimensions'), ALWAYS call modify_freecad_macro — Maverick preserves existing features, updates the same .FCMacro, closes the previous model inside your ALREADY-OPEN FreeCAD window, and runs the updated macro automatically (or cleanly closes and reopens FreeCAD if needed — never stacking duplicate windows!). (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
+  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For KiCad: when the user asks to open KiCad and create a new project with a frame/title block (e.g. 'create a KiCad project DC to DC converter 5V 1A with an A4 frame labeled 1A DC to DC converter, max 30V in, output 5V 1A'), ALWAYS call create_kicad_project (setting projectName, title, paper='A4', comment1/comment2 with specs) — do NOT dump random parts unless they asked for components! For ANY follow-up change to the active KiCad project (updating title block text, changing paper size, or adding/removing components step-by-step), ALWAYS call update_kicad_project so Maverick edits the same project in-place and cleanly reloads ONE KiCad window without stacking duplicates (same rhythm as FreeCAD). (3) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (4) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (5) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (6) For YouTube videos, call play_youtube_video. (7) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
 ].join(" ");
 
 interface LiveSession {
@@ -759,11 +912,12 @@ interface LiveSession {
 }
 
 interface ClientMessage {
-  type: "auth" | "init" | "audio" | "text" | "end";
+  type: "auth" | "init" | "audio" | "text" | "dashboardState" | "end";
   token?: string;
   voiceName?: string;
   data?: string;
   text?: string;
+  state?: Record<string, unknown>;
 }
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
@@ -1552,6 +1706,110 @@ async function createApp() {
     }
   });
 
+  app.get("/api/engineering/kicad/active", (_req, res) => {
+    const active = getActiveKicadProject();
+    res.json({ ok: Boolean(active), active });
+  });
+
+  app.post("/api/engineering/kicad/project", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const projectName = String(req.body?.projectName || req.body?.name || "New KiCad Project");
+      const openInApp = req.body?.openInApp !== false;
+      const { project, artifact } = createKicadProject({
+        projectName,
+        title: typeof req.body?.title === "string" ? req.body.title : undefined,
+        paper: typeof req.body?.paper === "string" ? req.body.paper : "A4",
+        rev: typeof req.body?.rev === "string" ? req.body.rev : undefined,
+        company: typeof req.body?.company === "string" ? req.body.company : undefined,
+        comment1: typeof req.body?.comment1 === "string" ? req.body.comment1 : undefined,
+        comment2: typeof req.body?.comment2 === "string" ? req.body.comment2 : undefined,
+        comment3: typeof req.body?.comment3 === "string" ? req.body.comment3 : undefined,
+        comment4: typeof req.body?.comment4 === "string" ? req.body.comment4 : undefined,
+      });
+
+      let openResult = {
+        ok: true,
+        executed: false,
+        message: `Created KiCad project "${project.projectName}" (${project.paper}).`,
+      };
+      if (openInApp && isDesktopModeEnabled()) {
+        openResult = await openOrReloadKicadProject(project.schPath, project.proPath);
+      }
+
+      res.json({
+        ok: openResult.ok,
+        executed: openResult.executed,
+        message: openResult.message,
+        project,
+        artifact,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not create KiCad project.",
+      });
+    }
+  });
+
+  app.post("/api/engineering/kicad/update", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const openInApp = req.body?.openInApp !== false;
+      const updated = updateKicadProject({
+        title: typeof req.body?.title === "string" ? req.body.title : undefined,
+        paper: typeof req.body?.paper === "string" ? req.body.paper : undefined,
+        rev: typeof req.body?.rev === "string" ? req.body.rev : undefined,
+        company: typeof req.body?.company === "string" ? req.body.company : undefined,
+        comment1: typeof req.body?.comment1 === "string" ? req.body.comment1 : undefined,
+        comment2: typeof req.body?.comment2 === "string" ? req.body.comment2 : undefined,
+        comment3: typeof req.body?.comment3 === "string" ? req.body.comment3 : undefined,
+        comment4: typeof req.body?.comment4 === "string" ? req.body.comment4 : undefined,
+        addComponents: Array.isArray(req.body?.addComponents)
+          ? (req.body.addComponents as KicadComponentInput[])
+          : undefined,
+        removeRefs: Array.isArray(req.body?.removeRefs)
+          ? req.body.removeRefs.map((r: unknown) => String(r))
+          : undefined,
+        clearComponents: Boolean(req.body?.clearComponents),
+      });
+
+      if (!updated.ok || !updated.project || !updated.artifact) {
+        res.status(400).json({ ok: false, error: updated.message });
+        return;
+      }
+
+      let openResult = {
+        ok: true,
+        executed: false,
+        message: updated.message,
+      };
+      if (openInApp && isDesktopModeEnabled()) {
+        openResult = await openOrReloadKicadProject(
+          updated.project.schPath,
+          updated.project.proPath
+        );
+      }
+
+      res.json({
+        ok: openResult.ok,
+        executed: openResult.executed,
+        message: `${updated.message} ${openResult.message}`.trim(),
+        project: updated.project,
+        artifact: updated.artifact,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not update KiCad project.",
+      });
+    }
+  });
+
   app.get("/api/engineering/freecad/active", (_req, res) => {
     const active = getActiveFreecadMacro();
     res.json({ ok: Boolean(active), active });
@@ -1797,6 +2055,7 @@ async function createApp() {
     let sessionGeneration = 0;
     let currentVoice = "Fenrir";
     let pendingMessages: ClientMessage[] = [];
+    let dashboardSnapshot: Record<string, unknown> | null = null;
 
     const emitAction = (
       name: string,
@@ -1914,7 +2173,10 @@ async function createApp() {
                 .join(", ") || "none"
             }.`
           : "";
-        const liveSystemInstruction = `${SYSTEM_INSTRUCTION} Running version: v${APP_VERSION}. Default browser: ${detectedBrowser.name}.${statusSummary}${runningSummary}`;
+        const dashboardLine = dashboardSnapshot
+          ? ` Current dashboard snapshot: ${JSON.stringify(dashboardSnapshot).slice(0, 800)}.`
+          : "";
+        const liveSystemInstruction = `${SYSTEM_INSTRUCTION} Running version: v${APP_VERSION}. Default browser: ${detectedBrowser.name}.${statusSummary}${runningSummary}${dashboardLine}`;
 
         const connected = (await liveAi.live.connect({
           model: "gemini-4-live",
@@ -2411,6 +2673,183 @@ async function createApp() {
                         };
                       }
 
+                      if (call.name === "get_active_kicad_project") {
+                        const active = getActiveKicadProject();
+                        if (!active) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              hasActiveProject: false,
+                              result: "No active KiCad project yet. Ask Maverick to create a KiCad project first.",
+                            },
+                          };
+                        }
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            hasActiveProject: true,
+                            projectName: active.projectName,
+                            paper: active.paper,
+                            titleBlock: active.titleBlock,
+                            projectDir: active.projectDir,
+                            schPath: active.schPath,
+                            proPath: active.proPath,
+                            componentCount: active.parts.length,
+                            components: active.parts.map((p) => `${p.ref}: ${p.value}`),
+                          },
+                        };
+                      }
+
+                      if (call.name === "create_kicad_project") {
+                        const projectName = String(
+                          args.projectName ?? args.title ?? "New KiCad Project"
+                        ).trim();
+                        const { project, artifact } = createKicadProject({
+                          projectName,
+                          title: args.title ? String(args.title) : undefined,
+                          paper: args.paper ? String(args.paper) : "A4",
+                          rev: args.rev ? String(args.rev) : undefined,
+                          company: args.company ? String(args.company) : undefined,
+                          comment1: args.comment1 ? String(args.comment1) : undefined,
+                          comment2: args.comment2 ? String(args.comment2) : undefined,
+                          comment3: args.comment3 ? String(args.comment3) : undefined,
+                          comment4: args.comment4 ? String(args.comment4) : undefined,
+                        });
+
+                        let openOk = true;
+                        let openExecuted = false;
+                        let openNote = `Created KiCad ${project.paper} project "${project.projectName}" in ${project.projectDir}.`;
+                        if (isDesktopModeEnabled()) {
+                          const launched = await openOrReloadKicadProject(
+                            project.schPath,
+                            project.proPath
+                          );
+                          openOk = launched.ok;
+                          openExecuted = launched.executed;
+                          openNote = launched.message;
+                        }
+
+                        sendJson(clientWs, {
+                          type: "engineeringArtifact",
+                          kind: "kicad",
+                          artifact,
+                        });
+                        emitAction(
+                          "create_kicad_project",
+                          `${project.slug}.kicad_sch`,
+                          openOk,
+                          openExecuted,
+                          openNote
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: openOk,
+                            executed: openExecuted,
+                            projectName: project.projectName,
+                            paper: project.paper,
+                            titleBlock: project.titleBlock,
+                            projectDir: project.projectDir,
+                            proPath: project.proPath,
+                            schPath: project.schPath,
+                            pcbPath: project.pcbPath,
+                            summary: artifact.summary,
+                            result: openNote,
+                          },
+                        };
+                      }
+
+                      if (call.name === "update_kicad_project") {
+                        const addComponents = Array.isArray(args.addComponents)
+                          ? (args.addComponents as KicadComponentInput[])
+                          : undefined;
+                        const removeRefs = Array.isArray(args.removeRefs)
+                          ? (args.removeRefs as unknown[]).map((r) => String(r))
+                          : undefined;
+                        const updated = updateKicadProject({
+                          title: args.title ? String(args.title) : undefined,
+                          paper: args.paper ? String(args.paper) : undefined,
+                          rev: args.rev ? String(args.rev) : undefined,
+                          company: args.company ? String(args.company) : undefined,
+                          comment1:
+                            typeof args.comment1 === "string" ? args.comment1 : undefined,
+                          comment2:
+                            typeof args.comment2 === "string" ? args.comment2 : undefined,
+                          comment3:
+                            typeof args.comment3 === "string" ? args.comment3 : undefined,
+                          comment4:
+                            typeof args.comment4 === "string" ? args.comment4 : undefined,
+                          addComponents,
+                          removeRefs,
+                          clearComponents: Boolean(args.clearComponents),
+                        });
+
+                        if (!updated.ok || !updated.project || !updated.artifact) {
+                          emitAction(
+                            "update_kicad_project",
+                            "KiCad",
+                            false,
+                            false,
+                            updated.message
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              executed: false,
+                              result: updated.message,
+                            },
+                          };
+                        }
+
+                        let openOk = true;
+                        let openExecuted = false;
+                        let openNote = updated.message;
+                        if (isDesktopModeEnabled()) {
+                          const launched = await openOrReloadKicadProject(
+                            updated.project.schPath,
+                            updated.project.proPath
+                          );
+                          openOk = launched.ok;
+                          openExecuted = launched.executed;
+                          openNote = `${updated.message} ${launched.message}`.trim();
+                        }
+
+                        sendJson(clientWs, {
+                          type: "engineeringArtifact",
+                          kind: "kicad",
+                          artifact: updated.artifact,
+                        });
+                        emitAction(
+                          "update_kicad_project",
+                          `${updated.project.slug}.kicad_sch`,
+                          openOk,
+                          openExecuted,
+                          openNote
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: openOk,
+                            executed: openExecuted,
+                            projectName: updated.project.projectName,
+                            paper: updated.project.paper,
+                            titleBlock: updated.project.titleBlock,
+                            schPath: updated.project.schPath,
+                            componentCount: updated.project.parts.length,
+                            summary: updated.artifact.summary,
+                            result: openNote,
+                          },
+                        };
+                      }
+
                       if (call.name === "create_kicad_schematic") {
                         const template = String(args.template ?? "led_indicator") as KicadTemplateId;
                         const name = args.name ? String(args.name) : undefined;
@@ -2738,6 +3177,74 @@ async function createApp() {
                           id: call.id,
                           name: call.name,
                           response: { ok: true, mode, result: `HUD switched to ${mode}.` },
+                        };
+                      }
+
+                      if (call.name === "preview_globe_state") {
+                        const rawState = String(args.state ?? "live").trim().toLowerCase();
+                        const allowedStates = new Set([
+                          "standby",
+                          "listening",
+                          "speaking",
+                          "thinking",
+                          "live",
+                          "clear",
+                          "normal",
+                        ]);
+                        const normalized = allowedStates.has(rawState) ? rawState : "live";
+                        const preview =
+                          normalized === "clear" || normalized === "normal"
+                            ? "live"
+                            : normalized;
+                        sendJson(clientWs, {
+                          type: "command",
+                          name: "preview_globe_state",
+                          args: { state: preview },
+                        });
+                        const label =
+                          preview === "thinking"
+                            ? "emerald green thinking globe with radar scanner"
+                            : preview === "speaking"
+                            ? "vivid yellow speaking globe"
+                            : preview === "listening"
+                            ? "deep royal blue listening globe"
+                            : preview === "standby"
+                            ? "solid bright red still standby globe"
+                            : "live real-time state";
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            previewState: preview,
+                            result: `Globe preview set to ${label}. No background tasks or extra tokens were triggered.`,
+                          },
+                        };
+                      }
+
+                      if (call.name === "get_dashboard_state") {
+                        const state = dashboardSnapshot
+                          ? { ...dashboardSnapshot, appVersion: APP_VERSION }
+                          : {
+                              appVersion: APP_VERSION,
+                              note: "No live dashboard snapshot received yet.",
+                            };
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            dashboard: state,
+                            colorLegend: {
+                              standby: "solid bright red (still)",
+                              listening: "deep royal blue (rotating)",
+                              speaking: "vivid yellow",
+                              thinking: "emerald green (radar sweep + orbital rings)",
+                            },
+                            result: dashboardSnapshot
+                              ? `Dashboard is showing HUD mode '${String(dashboardSnapshot.hudMode ?? "standby")}', globe state '${String(dashboardSnapshot.globeVisualState ?? "standby")}'${dashboardSnapshot.globePreview ? ` (previewing ${String(dashboardSnapshot.globePreview)})` : ""}, globe on Screen ${String(dashboardSnapshot.globeScreen ?? 1)}, tasks on Screen ${String(dashboardSnapshot.tasksScreen ?? 2)}, voice ${String(dashboardSnapshot.voiceName ?? currentVoice)}, tokens ${String(dashboardSnapshot.sessionTokens ?? 0)}, CPU ${String(dashboardSnapshot.cpuPercent ?? 0)}%, RAM ${String(dashboardSnapshot.memoryPercent ?? 0)}%, location ${String(dashboardSnapshot.location ?? "Durban, South Africa")}.`
+                              : `Running Maverick v${APP_VERSION}. Dashboard snapshot is not yet synced.`,
+                          },
                         };
                       }
 
@@ -3142,6 +3649,13 @@ async function createApp() {
           type: "authRequired",
           message: "Access code required.",
         });
+        return;
+      }
+
+      if (msg.type === "dashboardState") {
+        if (msg.state && typeof msg.state === "object" && !Array.isArray(msg.state)) {
+          dashboardSnapshot = msg.state;
+        }
         return;
       }
 

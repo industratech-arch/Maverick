@@ -95,6 +95,7 @@ interface UseLiveVoiceOptions {
   onVoiceChange: (nextVoice: string) => void;
   onTranscriptPanelCommand: (open: boolean) => void;
   onHudModeCommand?: (mode: string) => void;
+  onPreviewGlobeCommand?: (state: string) => void;
   onCheckUpdatesCommand?: () => void;
   onMoveScreenCommand?: (screenNumber: number) => void;
   onUsage?: (usage: TurnUsage) => void;
@@ -114,6 +115,7 @@ export function useLiveVoice({
   onVoiceChange,
   onTranscriptPanelCommand,
   onHudModeCommand,
+  onPreviewGlobeCommand,
   onCheckUpdatesCommand,
   onMoveScreenCommand,
   onUsage,
@@ -164,6 +166,7 @@ export function useLiveVoice({
   const onPendingDeleteUpdateRef = useRef(onPendingDeleteUpdate);
   const onEngineeringArtifactRef = useRef(onEngineeringArtifact);
   const onHudModeCommandRef = useRef(onHudModeCommand);
+  const onPreviewGlobeCommandRef = useRef(onPreviewGlobeCommand);
   const onCheckUpdatesCommandRef = useRef(onCheckUpdatesCommand);
   const onMoveScreenCommandRef = useRef(onMoveScreenCommand);
 
@@ -191,6 +194,9 @@ export function useLiveVoice({
   useEffect(() => {
     onHudModeCommandRef.current = onHudModeCommand;
   }, [onHudModeCommand]);
+  useEffect(() => {
+    onPreviewGlobeCommandRef.current = onPreviewGlobeCommand;
+  }, [onPreviewGlobeCommand]);
   useEffect(() => {
     onCheckUpdatesCommandRef.current = onCheckUpdatesCommand;
   }, [onCheckUpdatesCommand]);
@@ -656,6 +662,8 @@ export function useLiveVoice({
             onTranscriptPanelCommand(Boolean(msg.args?.open));
           } else if (msg.name === "set_hud_mode" && typeof msg.args?.mode === "string") {
             onHudModeCommandRef.current?.(msg.args.mode);
+          } else if (msg.name === "preview_globe_state" && typeof msg.args?.state === "string") {
+            onPreviewGlobeCommandRef.current?.(msg.args.state);
           } else if (msg.name === "check_updates") {
             onCheckUpdatesCommandRef.current?.();
           } else if (msg.name === "move_to_screen") {
@@ -790,6 +798,17 @@ export function useLiveVoice({
     []
   );
 
+  const sendDashboardState = useCallback((snapshot: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: "dashboardState", state: snapshot }));
+      } catch {
+        // Ignore transient WS send errors.
+      }
+    }
+  }, []);
+
   const switchVoice = useCallback(
     (nextVoice: string) => {
       onVoiceChange(nextVoice);
@@ -829,6 +848,7 @@ export function useLiveVoice({
     interrupt,
     clearTranscript,
     sendText,
+    sendDashboardState,
     switchVoice,
   };
 }

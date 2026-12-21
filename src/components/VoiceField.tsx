@@ -198,12 +198,12 @@ const LISTENING_BLUE: Palette = {
   bright: [147, 197, 253],
 };
 
-// 3. Speaking: matte turquoise blue (distinct calm teal-turquoise)
-const SPEAKING_TURQUOISE: Palette = {
-  core: [42, 178, 174],
-  mid: [26, 134, 136],
-  deep: [14, 72, 76],
-  bright: [162, 230, 226],
+// 3. Speaking: vivid contrasting yellow
+const SPEAKING_YELLOW: Palette = {
+  core: [250, 204, 21],
+  mid: [202, 138, 4],
+  deep: [113, 63, 18],
+  bright: [254, 240, 138],
 };
 
 // 4. Thinking / Background task: vivid emerald green
@@ -336,7 +336,7 @@ export function VoiceField({
       const targetPalette = isThinking
         ? THINKING_EMERALD
         : isSpeaking
-        ? SPEAKING_TURQUOISE
+        ? SPEAKING_YELLOW
         : isListening
         ? LISTENING_BLUE
         : STANDBY_RED;
@@ -371,6 +371,10 @@ export function VoiceField({
         rawLow = Math.min(1, (lowSum / (lowBins * 255)) * 1.85);
         outputLevelRef.current = rawEnergy;
         spectrum = freqData;
+      } else if (isSpeaking) {
+        // Gentle synthetic cadence when previewing the yellow speaking globe without live audio.
+        rawEnergy = 0.34 + Math.abs(Math.sin(phase * 2.4)) * 0.28;
+        rawLow = 0.22 + Math.abs(Math.sin(phase * 1.5)) * 0.2;
       } else if (isListening) {
         rawEnergy = inputLevelRef.current;
         rawLow = rawEnergy * 0.85;
@@ -880,21 +884,21 @@ export function VoiceField({
   const ringStroke = isThinking
     ? "rgba(16,185,129,0.52)"
     : isSpeaking
-    ? "rgba(42,178,174,0.44)"
+    ? "rgba(250,204,21,0.54)"
     : isStandby
     ? "rgba(255,59,48,0.54)"
     : "rgba(59,130,246,0.46)";
   const tickStroke = isThinking
     ? "rgba(110,231,183,0.88)"
     : isSpeaking
-    ? "rgba(148,226,222,0.78)"
+    ? "rgba(254,240,138,0.9)"
     : isStandby
     ? "rgba(255,102,92,0.88)"
     : "rgba(147,197,253,0.8)";
   const cardinalColor = isThinking
     ? "text-[#34D399]/80"
     : isSpeaking
-    ? "text-[#6ED4CF]/75"
+    ? "text-[#FDE047]/85"
     : isStandby
     ? "text-[#FF5E54]/80"
     : "text-[#60A5FA]/80";

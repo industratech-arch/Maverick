@@ -1994,6 +1994,161 @@ async function openOrReloadFreecadMacro(
   };
 }
 
+function cleanStaleKicadLocks(projectDir: string): void {
+  try {
+    if (!fs.existsSync(projectDir)) return;
+    for (const entry of fs.readdirSync(projectDir)) {
+      if (
+        (entry.startsWith("~") || entry.startsWith(".")) &&
+        entry.toLowerCase().endsWith(".lck")
+      ) {
+        try {
+          fs.unlinkSync(path.join(projectDir, entry));
+        } catch {
+          // Ignore locked files still held by OS.
+        }
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+async function forceCloseKicad(
+  spec: CoreAppSpec,
+  projectDir?: string
+): Promise<boolean> {
+  try {
+    if (process.platform === "win32") {
+      // Close schematic editor first, then KiCad project manager if still running so updated .kicad_sch reloads cleanly with zero lock dialogs.
+      const targets = ["eeschema.exe", "kicad.exe"];
+      for (const proc of targets) {
+        try {
+          await runExecFile(getTaskKillExe(), ["/IM", proc, "/T"], 4000);
+        } catch {
+          // Ignore if not running.
+        }
+      }
+      if (await verifyProcessClosed(spec, 1800)) {
+        if (projectDir) cleanStaleKicadLocks(projectDir);
+        return true;
+      }
+      for (const proc of targets) {
+        try {
+          await runExecFile(getTaskKillExe(), ["/IM", proc, "/F", "/T"], 4000);
+        } catch {
+          // Ignore if already closed.
+        }
+      }
+      const closed = await verifyProcessClosed(spec, 2600);
+      if (projectDir) cleanStaleKicadLocks(projectDir);
+      return closed;
+    }
+    if (process.platform === "darwin") {
+      await runExecFile("osascript", [`-e`, `tell application "${spec.darwinApp}" to quit`]).catch(() => {});
+      const closed = await verifyProcessClosed(spec, 2400);
+      if (projectDir) cleanStaleKicadLocks(projectDir);
+      return closed;
+    }
+    await runExecFile("pkill", ["-f", "eeschema"]).catch(() => {});
+    await runExecFile("pkill", ["-f", "kicad"]).catch(() => {});
+    const closed = await verifyProcessClosed(spec, 2400);
+    if (projectDir) cleanStaleKicadLocks(projectDir);
+    return closed;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Single-instance KiCad reloader (same rhythm as FreeCAD):
+ * Never stacks duplicate KiCad windows — if KiCad / Schematic Editor is already open,
+ * cleanly closes the open schematic window, clears any stale .lck lock file, and
+ * reopens the updated .kicad_sch inside one clean Eeschema window on the work monitor.
+ */
+export async function openOrReloadKicadProject(
+  schPath: string,
+  proPath?: string
+): Promise<DesktopActionResult> {
+  const workspaceRoot = path.resolve(getWorkspaceRoot());
+  const resolvedSch = path.resolve(schPath);
+  if (!resolvedSch.startsWith(workspaceRoot + path.sep)) {
+    return {
+      ok: false,
+      executed: false,
+      message: "KiCad file must be inside the active Maverick workspace folder.",
+    };
+  }
+  if (!safeExistsSync(resolvedSch)) {
+    return {
+      ok: false,
+      executed: false,
+      message: `KiCad schematic not found: ${path.basename(resolvedSch)}.`,
+    };
+  }
+
+  const relPath = path.relative(workspaceRoot, resolvedSch);
+  if (!isDesktopModeEnabled()) {
+    return {
+      ok: true,
+      executed: false,
+      target: path.basename(resolvedSch),
+      savedPath: resolvedSch,
+      message: `Saved ${relPath}. Open Maverick Desktop to launch it inside KiCad.`,
+    };
+  }
+
+  const spec = CORE_APPS.find((s) => s.id === "kicad");
+  if (!spec) {
+    return {
+      ok: false,
+      executed: false,
+      message: "KiCad desktop configuration not found.",
+    };
+  }
+
+  const projectDir = path.dirname(resolvedSch);
+  const runningStatus = await verifyProcessRunning(spec, 300);
+  if (runningStatus.running) {
+    logDesktop(
+      `KiCad already running (PID ${runningStatus.pid ?? "?"}) — closing cleanly before reloading ${path.basename(resolvedSch)}.`
+    );
+    await forceCloseKicad(spec, projectDir);
+    await new Promise((r) => setTimeout(r, 350));
+  } else {
+    cleanStaleKicadLocks(projectDir);
+  }
+
+  // Prefer eeschema.exe directly on the .kicad_sch so the A4 schematic frame appears immediately on the work monitor.
+  const launched = await launchCoreAppInternal(spec, resolvedSch, true);
+  if (!launched.ok && proPath && safeExistsSync(proPath)) {
+    const fallback = await launchCoreAppInternal(spec, proPath, false);
+    return {
+      ok: fallback.ok,
+      executed: fallback.ok,
+      target: path.basename(proPath),
+      savedPath: resolvedSch,
+      message: fallback.ok
+        ? runningStatus.running
+          ? `Closed the previous KiCad window and reopened ${path.basename(proPath)} on the other screen.`
+          : `Opened ${path.basename(proPath)} in KiCad on the other screen.`
+        : fallback.message,
+    };
+  }
+
+  return {
+    ok: launched.ok,
+    executed: launched.ok,
+    target: path.basename(resolvedSch),
+    savedPath: resolvedSch,
+    message: launched.ok
+      ? runningStatus.running
+        ? `Closed the previous KiCad window and reloaded ${path.basename(resolvedSch)} in KiCad.`
+        : `Opened ${path.basename(resolvedSch)} in KiCad on the other screen.`
+      : launched.message,
+  };
+}
+
 export async function saveAndOpenEngineeringFile(
   kind: "kicad" | "freecad" | "excel" | "schematic_svg",
   rawFilename: string,
@@ -2066,11 +2221,14 @@ export async function saveAndOpenEngineeringFile(
   if (kind === "freecad") {
     return await openOrReloadFreecadMacro(baseDir, baseName, targetPath, spec);
   }
+  if (kind === "kicad") {
+    return await openOrReloadKicadProject(targetPath);
+  }
 
   const launched = await launchCoreAppInternal(
     spec,
     targetPath,
-    kind === "kicad"
+    false
   );
   return {
     ok: launched.ok,

@@ -209,3 +209,29 @@ export interface HardwareDevice {
   method: "GET" | "POST";
   body?: string;
 }
+
+export interface DashboardSnapshot {
+  appVersion: string;
+  hudMode: string;
+  globeVisualState: "standby" | "listening" | "speaking" | "thinking";
+  globePreview: "standby" | "listening" | "speaking" | "thinking" | null;
+  voiceState: VoiceState;
+  voiceName: string;
+  muted: boolean;
+  transcriptOpen: boolean;
+  globeScreen: number;
+  tasksScreen: number;
+  connectedScreens: number;
+  location: string;
+  weatherSummary: string | null;
+  cpuPercent: number;
+  memoryPercent: number;
+  sessionTokens: number;
+  workspaceFolder: string | null;
+  workspaceSource: string | null;
+  deletePromptOpen: boolean;
+  googleTaskCount: number;
+  lastGoogleTask: string | null;
+  updatedAt: number;
+}
+

@@ -120,19 +120,27 @@ function kicadPin(
 }
 
 function buildLibSymbolDef(libId: string): string {
-  const refPrefix = libId.includes("R")
-    ? "R"
-    : libId.includes("C")
-    ? "C"
-    : libId.includes("LED") || libId.includes("D")
-    ? "D"
-    : libId.includes("2N2222")
-    ? "Q"
-    : libId.includes("L7805") || libId.includes("ESP32")
-    ? "U"
-    : libId.includes("Relay")
-    ? "K"
-    : "J";
+  const shortName = libId.split(":")[1] || libId;
+  const refPrefix =
+    libId.startsWith("power:")
+      ? "#PWR"
+      : libId === "Device:L"
+      ? "L"
+      : libId === "Device:Fuse"
+      ? "F"
+      : libId === "Device:R" || shortName === "R"
+      ? "R"
+      : libId.includes(":C")
+      ? "C"
+      : libId.includes("LED") || libId.includes(":D")
+      ? "D"
+      : libId.includes("2N2222")
+      ? "Q"
+      : libId.includes("L7805") || libId.includes("LM2596") || libId.includes("Buck") || libId.includes("ESP32") || libId.startsWith("Regulator")
+      ? "U"
+      : libId.includes("Relay")
+      ? "K"
+      : "J";
 
   let graphics = `        (rectangle (start -1.27 2.54) (end 1.27 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`;
   let pins = [
@@ -142,6 +150,22 @@ function buildLibSymbolDef(libId: string): string {
 
   if (libId === "Device:R") {
     graphics = `        (rectangle (start -1.016 2.54) (end 1.016 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`;
+  } else if (libId === "Device:L") {
+    graphics = [
+      `        (arc (start 0 2.54) (mid 0.635 1.905) (end 0 1.27) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (arc (start 0 1.27) (mid 0.635 0.635) (end 0 0) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (arc (start 0 0) (mid 0.635 -0.635) (end 0 -1.27) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (arc (start 0 -1.27) (mid 0.635 -1.905) (end 0 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", 0, 3.81, 270, 1.27, "1", "1"),
+      kicadPin("passive", 0, -3.81, 90, 1.27, "2", "2"),
+    ].join("\n");
+  } else if (libId === "Device:Fuse") {
+    graphics = [
+      `        (rectangle (start -1.016 2.54) (end 1.016 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 0 2.54) (xy 0 -2.54)) (stroke (width 0.203) (type default)) (fill (type none)))`,
+    ].join("\n");
   } else if (libId === "Device:C" || libId === "Device:C_Polarized") {
     graphics = [
       `        (polyline (pts (xy -2.032 0.762) (xy 2.032 0.762)) (stroke (width 0.508) (type default)) (fill (type none)))`,
@@ -154,10 +178,16 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 0, 3.81, 270, 3.048, "~", "1"),
       kicadPin("passive", 0, -3.81, 90, 3.048, "~", "2"),
     ].join("\n");
-  } else if (libId === "Device:LED" || libId === "Device:D") {
+  } else if (libId === "Device:LED" || libId === "Device:D" || libId === "Device:D_Schottky") {
     graphics = [
       `        (polyline (pts (xy -1.27 -1.27) (xy 1.27 -1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`,
       `        (polyline (pts (xy 0 -1.27) (xy -1.27 1.27) (xy 1.27 1.27) (xy 0 -1.27)) (stroke (width 0.254) (type default)) (fill (type outline)))`,
+      ...(libId === "Device:D_Schottky"
+        ? [
+            `        (polyline (pts (xy -1.27 -1.27) (xy -1.27 -0.635) (xy -0.762 -0.635)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+            `        (polyline (pts (xy 1.27 -1.27) (xy 1.27 -1.905) (xy 0.762 -1.905)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+          ]
+        : []),
       ...(libId === "Device:LED"
         ? [
             `        (polyline (pts (xy 1.778 0.508) (xy 3.302 -1.016)) (stroke (width 0.152) (type default)) (fill (type none)))`,
@@ -168,6 +198,15 @@ function buildLibSymbolDef(libId: string): string {
     pins = [
       kicadPin("passive", 0, 3.81, 270, 2.54, "A", "2"),
       kicadPin("passive", 0, -3.81, 90, 2.54, "K", "1"),
+    ].join("\n");
+  } else if (libId === "Regulator_Switching:LM2596" || libId === "Regulator_Switching:Buck_IC") {
+    graphics = `        (rectangle (start -7.62 6.35) (end 7.62 -6.35) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = [
+      kicadPin("power_in", -10.16, 3.81, 0, 2.54, "VIN", "1"),
+      kicadPin("output", 10.16, 3.81, 180, 2.54, "OUT", "2"),
+      kicadPin("power_in", 0, -8.89, 90, 2.54, "GND", "3"),
+      kicadPin("input", 10.16, -2.54, 180, 2.54, "FB", "4"),
+      kicadPin("input", -10.16, -2.54, 0, 2.54, "EN", "5"),
     ].join("\n");
   } else if (libId === "Regulator_Linear:L7805") {
     graphics = `        (rectangle (start -5.08 3.81) (end 5.08 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`;
@@ -188,7 +227,7 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 1.905, 5.08, 270, 2.54, "C", "3"),
       kicadPin("passive", 1.905, -5.08, 90, 2.54, "E", "1"),
     ].join("\n");
-  } else if (libId === "Connector:Conn_01x02_Pin") {
+  } else if (libId === "Connector:Conn_01x02_Pin" || libId === "Connector:Screw_Terminal_01x02") {
     graphics = `        (rectangle (start -2.54 3.81) (end 2.54 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`;
     pins = [
       kicadPin("passive", 5.08, 1.27, 180, 2.54, "Pin_1", "1"),
@@ -223,40 +262,83 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("output", 10.16, 2.54, 180, 2.54, "IO2", "4"),
       kicadPin("output", 10.16, -1.27, 180, 2.54, "TX0", "5"),
     ].join("\n");
+  } else if (libId.startsWith("power:")) {
+    if (shortName.toUpperCase() === "GND") {
+      graphics = `        (polyline (pts (xy 0 0) (xy 0 -1.27) (xy 1.27 -1.27) (xy 0 -2.54) (xy -1.27 -1.27) (xy 0 -1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`;
+      pins = kicadPin("power_in", 0, 0, 270, 0, "GND", "1");
+    } else {
+      graphics = `        (polyline (pts (xy -0.762 1.27) (xy 0 2.54) (xy 0.762 1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`;
+      pins = kicadPin("power_in", 0, 0, 90, 0, shortName, "1");
+    }
   }
 
   return [
     `    (symbol "${escapeSexpr(libId)}" (pin_names (offset 1.016)) (in_bom yes) (on_board yes)`,
     `      (property "Reference" "${refPrefix}" (at 0 5.08 0) (effects (font (size 1.27 1.27))))`,
-    `      (property "Value" "${escapeSexpr(libId.split(":")[1] || libId)}" (at 0 -5.08 0) (effects (font (size 1.27 1.27))))`,
-    `      (symbol "${escapeSexpr(libId.split(":")[1] || "SYM")}_0_1"`,
+    `      (property "Value" "${escapeSexpr(shortName)}" (at 0 -5.08 0) (effects (font (size 1.27 1.27))))`,
+    `      (symbol "${escapeSexpr(shortName || "SYM")}_0_1"`,
     graphics,
     `      )`,
-    `      (symbol "${escapeSexpr(libId.split(":")[1] || "SYM")}_1_1"`,
+    `      (symbol "${escapeSexpr(shortName || "SYM")}_1_1"`,
     pins,
     `      )`,
     `    )`,
   ].join("\n");
 }
 
-function buildKicadHeader(title: string, libIds: string[]): string {
-  const uuid = crypto.randomUUID();
-  const dateStr = new Date().toISOString().slice(0, 10);
-  const uniqueLibs = Array.from(new Set(libIds));
+export interface KicadTitleBlock {
+  title: string;
+  date: string;
+  rev: string;
+  company: string;
+  comment1?: string;
+  comment2?: string;
+  comment3?: string;
+  comment4?: string;
+}
+
+function buildKicadHeader(
+  title: string,
+  libIds: string[],
+  options?: {
+    uuid?: string;
+    paper?: string;
+    titleBlock?: Partial<KicadTitleBlock>;
+  }
+): string {
+  const uuid = options?.uuid || crypto.randomUUID();
+  const paper = normalizeKicadPaper(options?.paper);
+  const tb = options?.titleBlock;
+  const dateStr = tb?.date || new Date().toISOString().slice(0, 10);
+  const rev = tb?.rev || "1.0";
+  const company = tb?.company || "Maverick";
+  const comments: string[] = [];
+  if (tb?.comment1) comments.push(`    (comment 1 "${escapeSexpr(tb.comment1)}")`);
+  if (tb?.comment2) comments.push(`    (comment 2 "${escapeSexpr(tb.comment2)}")`);
+  if (tb?.comment3) comments.push(`    (comment 3 "${escapeSexpr(tb.comment3)}")`);
+  if (tb?.comment4) comments.push(`    (comment 4 "${escapeSexpr(tb.comment4)}")`);
+  const uniqueLibs = Array.from(new Set(libIds.filter(Boolean)));
   return [
     `(kicad_sch (version 20231120) (generator "maverick")`,
     `  (uuid "${uuid}")`,
-    `  (paper "A4")`,
+    `  (paper "${paper}")`,
     `  (title_block`,
-    `    (title "${escapeSexpr(title)}")`,
-    `    (date "${dateStr}")`,
-    `    (rev "1.0")`,
-    `    (company "Generated by Maverick")`,
+    `    (title "${escapeSexpr(tb?.title || title)}")`,
+    `    (date "${escapeSexpr(dateStr)}")`,
+    `    (rev "${escapeSexpr(rev)}")`,
+    `    (company "${escapeSexpr(company)}")`,
+    ...comments,
     `  )`,
     `  (lib_symbols`,
     ...uniqueLibs.map(buildLibSymbolDef),
     `  )`,
   ].join("\n");
+}
+
+function normalizeKicadPaper(raw?: string): string {
+  const cleaned = String(raw || "A4").trim().toUpperCase();
+  const allowed = new Set(["A4", "A3", "A2", "A1", "A0", "A", "B", "C", "D", "E"]);
+  return allowed.has(cleaned) ? cleaned : "A4";
 }
 
 function buildSymbolInstance(
@@ -749,6 +831,9 @@ export async function generateKicadSchematic(
   }
   lines.push(buildNetLabel(nets[0] || "VCC", busStart, 80));
   lines.push(buildNetLabel(nets[1] || "GND", busStart, 125));
+  lines.push(`  (sheet_instances`);
+  lines.push(`    (path "/" (page "1"))`);
+  lines.push(`  )`);
   lines.push(`)`);
 
   return {
@@ -764,6 +849,675 @@ export async function generateKicadSchematic(
     parts: parts.map(({ ref, value, footprint }) => ({ ref, value, footprint })),
     svgPreview: buildRealSchematicSvg(params.template, title, parts, nets),
     timestamp: Date.now(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Iterative KiCad 8/9 Project Engine (Project Folder + A4 Frame + Title Block)
+// ---------------------------------------------------------------------------
+export interface KicadPlacedPart {
+  ref: string;
+  value: string;
+  footprint: string;
+  lib: string;
+  x: number;
+  y: number;
+  rotation?: number;
+  notes?: string;
+}
+
+export interface KicadWireSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface KicadNetLabelItem {
+  name: string;
+  x: number;
+  y: number;
+}
+
+export interface KicadProjectState {
+  id: string;
+  slug: string;
+  projectName: string;
+  rootUuid: string;
+  projectDir: string;
+  proPath: string;
+  schPath: string;
+  pcbPath: string;
+  paper: string;
+  titleBlock: KicadTitleBlock;
+  parts: KicadPlacedPart[];
+  wires: KicadWireSegment[];
+  labels: KicadNetLabelItem[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface KicadComponentInput {
+  ref?: string;
+  value: string;
+  type?: string;
+  footprint?: string;
+  lib?: string;
+  x?: number;
+  y?: number;
+  rotation?: number;
+  notes?: string;
+}
+
+function getActiveKicadStatePath(): string {
+  const dir = getWorkspaceSubdir("KiCad");
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, ".maverick_active_kicad.json");
+}
+
+function saveActiveKicadProject(state: KicadProjectState): void {
+  try {
+    fs.writeFileSync(
+      getActiveKicadStatePath(),
+      JSON.stringify(state, null, 2),
+      "utf8"
+    );
+  } catch {
+    // Non-fatal.
+  }
+}
+
+export function getActiveKicadProject(): KicadProjectState | null {
+  try {
+    const statePath = getActiveKicadStatePath();
+    if (!fs.existsSync(statePath)) return null;
+    const parsed = JSON.parse(
+      fs.readFileSync(statePath, "utf8")
+    ) as KicadProjectState;
+    if (!parsed || !parsed.schPath || !parsed.projectDir) return null;
+    if (!fs.existsSync(parsed.schPath)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildMinimalKicadPro(slug: string, rootUuid: string): string {
+  return (
+    JSON.stringify(
+      {
+        board: {
+          "3dviewports": [],
+          design_settings: {
+            defaults: {
+              board_outline_line_width: 0.1,
+              copper_line_width: 0.2,
+            },
+          },
+          ipc2581: {},
+          layer_presets: [],
+        },
+        boards: [],
+        cvpcb: {
+          equivalence_files: [],
+        },
+        libraries: {
+          pinned_footprint_libs: [],
+          pinned_symbol_libs: [],
+        },
+        meta: {
+          filename: `${slug}.kicad_pro`,
+          version: 1,
+        },
+        net_settings: {
+          classes: [
+            {
+              bus_width: 12,
+              clearance: 0.2,
+              diff_pair_gap: 0.25,
+              diff_pair_via_gap: 0.25,
+              diff_pair_width: 0.2,
+              line_style: 0,
+              microvia_diameter: 0.3,
+              microvia_drill: 0.1,
+              name: "Default",
+              pcb_color: "rgba(0, 0, 0, 0.000)",
+              schematic_color: "rgba(0, 0, 0, 0.000)",
+              track_width: 0.25,
+              via_diameter: 0.6,
+              via_drill: 0.3,
+              wire_width: 6,
+            },
+          ],
+          meta: {
+            version: 3,
+          },
+        },
+        pcbnew: {
+          last_paths: {},
+          page_layout_descr_file: "",
+        },
+        schematic: {
+          legacy_lib_dir: "",
+          legacy_lib_list: [],
+        },
+        sheets: [[rootUuid, "Root"]],
+        text_variables: {},
+      },
+      null,
+      2
+    ) + "\n"
+  );
+}
+
+function buildMinimalKicadPcb(paper: string): string {
+  return [
+    `(kicad_pcb (version 20240108) (generator "maverick")`,
+    `  (general`,
+    `    (thickness 1.6)`,
+    `  )`,
+    `  (paper "${normalizeKicadPaper(paper)}")`,
+    `  (layers`,
+    `    (0 "F.Cu" signal)`,
+    `    (31 "B.Cu" signal)`,
+    `    (36 "B.SilkS" user "B.Silkscreen")`,
+    `    (37 "F.SilkS" user "F.Silkscreen")`,
+    `    (38 "B.Mask" user)`,
+    `    (39 "F.Mask" user)`,
+    `    (44 "Edge.Cuts" user)`,
+    `  )`,
+    `  (setup`,
+    `    (pad_to_mask_clearance 0)`,
+    `  )`,
+    `  (net 0 "")`,
+    `)`,
+    ``,
+  ].join("\n");
+}
+
+function renderKicadProjectSchematic(state: KicadProjectState): string {
+  const libIds = state.parts.map((p) => p.lib);
+  const lines: string[] = [
+    buildKicadHeader(state.titleBlock.title || state.projectName, libIds, {
+      uuid: state.rootUuid,
+      paper: state.paper,
+      titleBlock: state.titleBlock,
+    }),
+  ];
+
+  for (const part of state.parts) {
+    lines.push(
+      buildSymbolInstance(
+        part.lib,
+        part.ref,
+        part.value,
+        part.footprint,
+        part.x,
+        part.y,
+        part.rotation ?? 0
+      )
+    );
+  }
+
+  for (const w of state.wires) {
+    lines.push(buildWire(w.x1, w.y1, w.x2, w.y2));
+  }
+
+  for (const lbl of state.labels) {
+    lines.push(buildNetLabel(lbl.name, lbl.x, lbl.y));
+  }
+
+  lines.push(`  (sheet_instances`);
+  lines.push(`    (path "/" (page "1"))`);
+  lines.push(`  )`);
+  lines.push(`)`);
+  lines.push(``);
+  return lines.join("\n");
+}
+
+function resolveComponentDefaults(
+  input: KicadComponentInput,
+  existingParts: KicadPlacedPart[]
+): { ref: string; lib: string; footprint: string } {
+  const hint = `${input.type || ""} ${input.lib || ""} ${input.value || ""} ${input.ref || ""}`.toLowerCase();
+  let prefix = "U";
+  let lib = input.lib?.trim() || "";
+  let footprint = input.footprint?.trim() || "";
+
+  if (/\b(inductor|coil|choke|uh|mh)\b/.test(hint) || /^l\d+/i.test(input.ref || "")) {
+    prefix = "L";
+    if (!lib) lib = "Device:L";
+    if (!footprint) footprint = "Inductor_SMD:L_12x12mm_H6mm";
+  } else if (/\b(schottky|ss34|1n5824|sb340)\b/.test(hint)) {
+    prefix = "D";
+    if (!lib) lib = "Device:D_Schottky";
+    if (!footprint) footprint = "Diode_SMD:D_SMC";
+  } else if (/\bled\b/.test(hint)) {
+    prefix = "D";
+    if (!lib) lib = "Device:LED";
+    if (!footprint) footprint = "LED_SMD:LED_0805_2012Metric";
+  } else if (/\b(diode|1n4|1n5|tvs|zener)\b/.test(hint) || /^d\d+/i.test(input.ref || "")) {
+    prefix = "D";
+    if (!lib) lib = "Device:D";
+    if (!footprint) footprint = "Diode_SMD:D_SMA";
+  } else if (/\b(fuse|polyfuse|ptc)\b/.test(hint) || /^f\d+/i.test(input.ref || "")) {
+    prefix = "F";
+    if (!lib) lib = "Device:Fuse";
+    if (!footprint) footprint = "Fuse:Fuse_1812_4532Metric";
+  } else if (/\b(electrolytic|polar|uf|bulk)\b/.test(hint)) {
+    prefix = "C";
+    if (!lib) lib = "Device:C_Polarized";
+    if (!footprint) footprint = "Capacitor_THT:CP_Radial_D8.0mm_P3.50mm";
+  } else if (/\b(cap|capacitor|nf|pf)\b/.test(hint) || /^c\d+/i.test(input.ref || "")) {
+    prefix = "C";
+    if (!lib) lib = "Device:C";
+    if (!footprint) footprint = "Capacitor_SMD:C_0805_2012Metric";
+  } else if (/\b(res|resistor|ohm|kohm)\b/.test(hint) || /^r\d+/i.test(input.ref || "")) {
+    prefix = "R";
+    if (!lib) lib = "Device:R";
+    if (!footprint) footprint = "Resistor_SMD:R_0805_2012Metric";
+  } else if (/\b(terminal|connector|header|jack|input|output|vin|vout)\b/.test(hint) || /^j\d+/i.test(input.ref || "")) {
+    prefix = "J";
+    if (!lib) lib = "Connector:Screw_Terminal_01x02";
+    if (!footprint) footprint = "TerminalBlock:TerminalBlock_bornier-2_P5.08mm";
+  } else if (/\b(lm2596|buck|dc-dc|converter|switching|xl4015|mp1584|tps)\b/.test(hint)) {
+    prefix = "U";
+    if (!lib) lib = "Regulator_Switching:LM2596";
+    if (!footprint) footprint = "Package_TO_SOT_SMD:TO-263-5_TabPin3";
+  } else if (/\b(7805|linear|ldo|regulator)\b/.test(hint)) {
+    prefix = "U";
+    if (!lib) lib = "Regulator_Linear:L7805";
+    if (!footprint) footprint = "Package_TO_SOT_THT:TO-220-3_Vertical";
+  } else if (/\b(relay)\b/.test(hint) || /^k\d+/i.test(input.ref || "")) {
+    prefix = "K";
+    if (!lib) lib = "Relay:Relay_SPDT";
+    if (!footprint) footprint = "Relay_THT:Relay_SPDT_SANYOU_SRD_Series_Form_C";
+  } else if (/\b(transistor|mosfet|bjt|2n2222)\b/.test(hint) || /^q\d+/i.test(input.ref || "")) {
+    prefix = "Q";
+    if (!lib) lib = "Transistor_BJT:2N2222";
+    if (!footprint) footprint = "Package_TO_SOT_THT:TO-92_Inline";
+  } else {
+    prefix = "U";
+    if (!lib) lib = "Regulator_Switching:Buck_IC";
+    if (!footprint) footprint = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm";
+  }
+
+  let ref = input.ref?.trim().toUpperCase().replace(/[^A-Z0-9_]/g, "") || "";
+  if (!ref) {
+    const used = new Set(existingParts.map((p) => p.ref.toUpperCase()));
+    let n = 1;
+    while (used.has(`${prefix}${n}`)) n++;
+    ref = `${prefix}${n}`;
+  }
+
+  return { ref, lib, footprint };
+}
+
+function buildKicadProjectSvg(state: KicadProjectState): string {
+  const tb = state.titleBlock;
+  const paper = normalizeKicadPaper(state.paper);
+  const comments = [tb.comment1, tb.comment2, tb.comment3, tb.comment4].filter(
+    (c): c is string => Boolean(c && c.trim())
+  );
+
+  // Render any placed parts mapped cleanly onto the A4 drafting canvas (x: 34..530, y: 34..295)
+  let bodySvg = "";
+  if (state.parts.length === 0) {
+    bodySvg = `
+      <rect x="46" y="46" width="472" height="218" fill="none" stroke="#18324D" stroke-width="1" stroke-dasharray="5 5"/>
+      <text x="282" y="144" text-anchor="middle" fill="#62B7FF" font-family="monospace" font-size="13" font-weight="700" letter-spacing="2">
+        ${escapeXml(paper)} SCHEMATIC SHEET READY
+      </text>
+      <text x="282" y="166" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="10">
+        A4 drawing frame &amp; title block initialized · Ready to place components step-by-step
+      </text>
+    `;
+  } else {
+    bodySvg = state.parts
+      .slice(0, 16)
+      .map((p, idx) => {
+        const col = idx % 4;
+        const row = Math.floor(idx / 4);
+        const cx = 92 + col * 118;
+        const cy = 78 + row * 56;
+        return `
+          <rect x="${cx - 44}" y="${cy - 18}" width="88" height="36" rx="3" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.6"/>
+          <text x="${cx}" y="${cy - 2}" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="10.5" font-weight="700">${escapeXml(p.ref)}</text>
+          <text x="${cx}" y="${cy + 11}" text-anchor="middle" fill="#8ED0FF" font-family="monospace" font-size="8.5">${escapeXml(p.value.slice(0, 14))}</text>
+        `;
+      })
+      .join("");
+  }
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 564 400" width="100%" height="100%">
+    <defs>
+      <pattern id="kicadA4Grid" width="18" height="18" patternUnits="userSpaceOnUse">
+        <path d="M 18 0 L 0 0 0 18" fill="none" stroke="#112236" stroke-width="0.6"/>
+      </pattern>
+    </defs>
+    <rect width="564" height="400" fill="#060C15"/>
+    <rect width="564" height="400" fill="url(#kicadA4Grid)"/>
+    <!-- Outer & Inner A4 Engineering Frame -->
+    <rect x="10" y="10" width="544" height="380" fill="none" stroke="#3B6998" stroke-width="1.6"/>
+    <rect x="18" y="18" width="528" height="364" fill="none" stroke="#62B7FF" stroke-width="1.2"/>
+    <!-- Zone Reference Markers -->
+    <text x="64" y="16" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">1</text>
+    <text x="152" y="16" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">2</text>
+    <text x="240" y="16" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">3</text>
+    <text x="328" y="16" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">4</text>
+    <text x="416" y="16" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">5</text>
+    <text x="504" y="16" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">6</text>
+    <text x="14" y="72" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">A</text>
+    <text x="14" y="162" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">B</text>
+    <text x="14" y="252" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">C</text>
+    <text x="14" y="342" text-anchor="middle" fill="#5D82A8" font-family="monospace" font-size="7.5">D</text>
+    ${bodySvg}
+    <!-- Standard KiCad A4 Title Block (bottom-right) -->
+    <g transform="translate(268, 286)">
+      <rect x="0" y="0" width="278" height="96" fill="#081424" stroke="#62B7FF" stroke-width="1.2"/>
+      <line x1="0" y1="26" x2="278" y2="26" stroke="#2D5278" stroke-width="0.9"/>
+      <line x1="0" y1="50" x2="278" y2="50" stroke="#2D5278" stroke-width="0.9"/>
+      <line x1="0" y1="74" x2="278" y2="74" stroke="#2D5278" stroke-width="0.9"/>
+      <line x1="168" y1="74" x2="168" y2="96" stroke="#2D5278" stroke-width="0.9"/>
+      <line x1="224" y1="74" x2="224" y2="96" stroke="#2D5278" stroke-width="0.9"/>
+      <text x="8" y="17" fill="#EAF2FB" font-family="monospace" font-size="10.5" font-weight="700">${escapeXml(tb.title.slice(0, 34))}</text>
+      <text x="8" y="41" fill="#8ED0FF" font-family="monospace" font-size="9">${escapeXml((comments[0] || tb.company).slice(0, 40))}</text>
+      <text x="8" y="65" fill="#8FA9C7" font-family="monospace" font-size="8.5">${escapeXml((comments.slice(1).join(" · ") || `Project: ${state.projectName}`).slice(0, 42))}</text>
+      <text x="8" y="88" fill="#8FA9C7" font-family="monospace" font-size="8">DATE: ${escapeXml(tb.date)} · ${escapeXml(tb.company.slice(0, 14))}</text>
+      <text x="174" y="88" fill="#62B7FF" font-family="monospace" font-size="8">REV: ${escapeXml(tb.rev)}</text>
+      <text x="230" y="88" fill="#62B7FF" font-family="monospace" font-size="8">${escapeXml(paper)} 1/1</text>
+    </g>
+  </svg>`;
+}
+
+function projectStateToArtifact(
+  state: KicadProjectState,
+  summary: string
+): KicadArtifact {
+  const content = renderKicadProjectSchematic(state);
+  const bomCsv = buildBomCsv(
+    state.parts.map((p) => ({
+      ref: p.ref,
+      value: p.value,
+      footprint: p.footprint,
+      lib: p.lib,
+      notes: p.notes,
+    })),
+    state.titleBlock.title
+  );
+  return {
+    id: state.id,
+    name: state.titleBlock.title || state.projectName,
+    filename: path.basename(state.schPath),
+    svgFilename: `${state.slug}.svg`,
+    bomFilename: `${state.slug}_bom.csv`,
+    template: "custom",
+    summary,
+    content,
+    bomCsv,
+    parts: state.parts.map(({ ref, value, footprint }) => ({
+      ref,
+      value,
+      footprint,
+    })),
+    svgPreview: buildKicadProjectSvg(state),
+    savedPath: state.schPath,
+    timestamp: state.updatedAt,
+  };
+}
+
+export function createKicadProject(params: {
+  projectName: string;
+  title?: string;
+  paper?: string;
+  rev?: string;
+  company?: string;
+  date?: string;
+  comment1?: string;
+  comment2?: string;
+  comment3?: string;
+  comment4?: string;
+  components?: KicadComponentInput[];
+}): { project: KicadProjectState; artifact: KicadArtifact } {
+  const cleanProjectName = String(params.projectName || "New KiCad Project").trim();
+  const slug = sanitizeEngineeringName(cleanProjectName, "kicad_project");
+  const kicadRoot = path.resolve(getWorkspaceSubdir("KiCad"));
+  fs.mkdirSync(kicadRoot, { recursive: true });
+
+  const projectDir = path.resolve(kicadRoot, slug);
+  if (!projectDir.startsWith(kicadRoot + path.sep)) {
+    throw new Error("Invalid KiCad project path.");
+  }
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const rootUuid = crypto.randomUUID();
+  const paper = normalizeKicadPaper(params.paper);
+  const titleBlock: KicadTitleBlock = {
+    title: String(params.title || cleanProjectName).trim(),
+    date: String(params.date || new Date().toISOString().slice(0, 10)).trim(),
+    rev: String(params.rev || "1.0").trim(),
+    company: String(params.company || "Maverick").trim(),
+    ...(params.comment1?.trim() ? { comment1: params.comment1.trim() } : {}),
+    ...(params.comment2?.trim() ? { comment2: params.comment2.trim() } : {}),
+    ...(params.comment3?.trim() ? { comment3: params.comment3.trim() } : {}),
+    ...(params.comment4?.trim() ? { comment4: params.comment4.trim() } : {}),
+  };
+
+  const parts: KicadPlacedPart[] = [];
+  if (Array.isArray(params.components)) {
+    for (const input of params.components) {
+      if (!input || !String(input.value || "").trim()) continue;
+      const defaults = resolveComponentDefaults(input, parts);
+      const idx = parts.length;
+      const col = idx % 5;
+      const row = Math.floor(idx / 5);
+      parts.push({
+        ref: defaults.ref,
+        value: String(input.value).trim().slice(0, 48),
+        footprint: defaults.footprint,
+        lib: defaults.lib,
+        x: Number.isFinite(input.x) ? Number(input.x) : 55.88 + col * 38.1,
+        y: Number.isFinite(input.y) ? Number(input.y) : 50.8 + row * 30.48,
+        rotation: Number.isFinite(input.rotation) ? Number(input.rotation) : 0,
+        notes: input.notes?.trim() ? input.notes.trim().slice(0, 80) : undefined,
+      });
+    }
+  }
+
+  const proPath = path.join(projectDir, `${slug}.kicad_pro`);
+  const schPath = path.join(projectDir, `${slug}.kicad_sch`);
+  const pcbPath = path.join(projectDir, `${slug}.kicad_pcb`);
+  const now = Date.now();
+
+  const state: KicadProjectState = {
+    id: `kicad-proj-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    slug,
+    projectName: cleanProjectName,
+    rootUuid,
+    projectDir,
+    proPath,
+    schPath,
+    pcbPath,
+    paper,
+    titleBlock,
+    parts,
+    wires: [],
+    labels: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const schContent = renderKicadProjectSchematic(state);
+  fs.writeFileSync(proPath, buildMinimalKicadPro(slug, rootUuid), "utf8");
+  fs.writeFileSync(schPath, schContent, "utf8");
+  if (!fs.existsSync(pcbPath)) {
+    fs.writeFileSync(pcbPath, buildMinimalKicadPcb(paper), "utf8");
+  }
+
+  saveActiveKicadProject(state);
+
+  const specLines = [
+    titleBlock.comment1,
+    titleBlock.comment2,
+    titleBlock.comment3,
+  ].filter(Boolean);
+  const summary =
+    `KiCad ${paper} project "${titleBlock.title}"` +
+    (specLines.length ? ` (${specLines.join(" · ")})` : "") +
+    (parts.length > 0
+      ? ` with ${parts.length} component${parts.length === 1 ? "" : "s"}.`
+      : " with clean A4 drawing frame & title block, ready to place components.");
+
+  return {
+    project: state,
+    artifact: projectStateToArtifact(state, summary),
+  };
+}
+
+export function updateKicadProject(params: {
+  title?: string;
+  paper?: string;
+  rev?: string;
+  company?: string;
+  date?: string;
+  comment1?: string;
+  comment2?: string;
+  comment3?: string;
+  comment4?: string;
+  addComponents?: KicadComponentInput[];
+  removeRefs?: string[];
+  clearComponents?: boolean;
+}): {
+  ok: boolean;
+  project?: KicadProjectState;
+  artifact?: KicadArtifact;
+  message: string;
+} {
+  const active = getActiveKicadProject();
+  if (!active) {
+    return {
+      ok: false,
+      message:
+        "No active KiCad project yet. Create a KiCad project first before modifying it.",
+    };
+  }
+
+  const kicadRoot = path.resolve(getWorkspaceSubdir("KiCad"));
+  const resolvedSch = path.resolve(active.schPath);
+  if (!resolvedSch.startsWith(kicadRoot + path.sep)) {
+    return {
+      ok: false,
+      message: "Active KiCad project is outside the current Maverick workspace.",
+    };
+  }
+
+  const changes: string[] = [];
+
+  if (params.paper) {
+    active.paper = normalizeKicadPaper(params.paper);
+    changes.push(`paper set to ${active.paper}`);
+  }
+  if (typeof params.title === "string" && params.title.trim()) {
+    active.titleBlock.title = params.title.trim();
+    changes.push(`title updated to "${active.titleBlock.title}"`);
+  }
+  if (typeof params.rev === "string" && params.rev.trim()) {
+    active.titleBlock.rev = params.rev.trim();
+    changes.push(`rev ${active.titleBlock.rev}`);
+  }
+  if (typeof params.company === "string" && params.company.trim()) {
+    active.titleBlock.company = params.company.trim();
+    changes.push(`company "${active.titleBlock.company}"`);
+  }
+  if (typeof params.date === "string" && params.date.trim()) {
+    active.titleBlock.date = params.date.trim();
+  }
+  if (typeof params.comment1 === "string") {
+    active.titleBlock.comment1 = params.comment1.trim() || undefined;
+    changes.push("updated comment 1");
+  }
+  if (typeof params.comment2 === "string") {
+    active.titleBlock.comment2 = params.comment2.trim() || undefined;
+    changes.push("updated comment 2");
+  }
+  if (typeof params.comment3 === "string") {
+    active.titleBlock.comment3 = params.comment3.trim() || undefined;
+    changes.push("updated comment 3");
+  }
+  if (typeof params.comment4 === "string") {
+    active.titleBlock.comment4 = params.comment4.trim() || undefined;
+    changes.push("updated comment 4");
+  }
+
+  if (params.clearComponents) {
+    active.parts = [];
+    active.wires = [];
+    active.labels = [];
+    changes.push("cleared schematic components");
+  }
+
+  if (Array.isArray(params.removeRefs) && params.removeRefs.length > 0) {
+    const removeSet = new Set(
+      params.removeRefs.map((r) => String(r).trim().toUpperCase())
+    );
+    const before = active.parts.length;
+    active.parts = active.parts.filter(
+      (p) => !removeSet.has(p.ref.toUpperCase())
+    );
+    const removed = before - active.parts.length;
+    if (removed > 0) {
+      changes.push(`removed ${removed} component${removed === 1 ? "" : "s"}`);
+    }
+  }
+
+  if (Array.isArray(params.addComponents) && params.addComponents.length > 0) {
+    const addedRefs: string[] = [];
+    for (const input of params.addComponents) {
+      if (!input || !String(input.value || "").trim()) continue;
+      const defaults = resolveComponentDefaults(input, active.parts);
+      const existingIdx = active.parts.findIndex(
+        (p) => p.ref.toUpperCase() === defaults.ref.toUpperCase()
+      );
+      const idx = existingIdx >= 0 ? existingIdx : active.parts.length;
+      const col = idx % 5;
+      const row = Math.floor(idx / 5);
+      const placed: KicadPlacedPart = {
+        ref: defaults.ref,
+        value: String(input.value).trim().slice(0, 48),
+        footprint: defaults.footprint,
+        lib: defaults.lib,
+        x: Number.isFinite(input.x) ? Number(input.x) : 55.88 + col * 38.1,
+        y: Number.isFinite(input.y) ? Number(input.y) : 50.8 + row * 30.48,
+        rotation: Number.isFinite(input.rotation) ? Number(input.rotation) : 0,
+        notes: input.notes?.trim() ? input.notes.trim().slice(0, 80) : undefined,
+      };
+      if (existingIdx >= 0) {
+        active.parts[existingIdx] = placed;
+      } else {
+        active.parts.push(placed);
+      }
+      addedRefs.push(`${placed.ref} (${placed.value})`);
+    }
+    if (addedRefs.length > 0) {
+      changes.push(`placed ${addedRefs.join(", ")}`);
+    }
+  }
+
+  active.updatedAt = Date.now();
+  const schContent = renderKicadProjectSchematic(active);
+  fs.writeFileSync(active.schPath, schContent, "utf8");
+  saveActiveKicadProject(active);
+
+  const summary =
+    changes.length > 0
+      ? `Updated "${active.titleBlock.title}": ${changes.join("; ")}.`
+      : `Refreshed "${active.titleBlock.title}" (${active.paper}).`;
+
+  return {
+    ok: true,
+    project: active,
+    artifact: projectStateToArtifact(active, summary),
+    message: summary,
   };
 }
 
