@@ -8,6 +8,7 @@ export type VoiceState =
   | "idle"
   | "connecting"
   | "listening"
+  | "thinking"
   | "speaking"
   | "error";
 

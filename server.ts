@@ -68,7 +68,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.8";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.9";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -1892,11 +1892,17 @@ async function createApp() {
               if (calls && calls.length > 0 && session) {
                 const activeSession = session;
                 const handleCalls = async () => {
-                  const functionResponses = await Promise.all(
-                    calls.map(async (call) => {
-                      const args = (call.args ?? {}) as Record<string, unknown>;
+                  sendJson(clientWs, {
+                    type: "thinking",
+                    active: true,
+                    task: calls[0]?.name || "working",
+                  });
+                  try {
+                    const functionResponses = await Promise.all(
+                      calls.map(async (call) => {
+                        const args = (call.args ?? {}) as Record<string, unknown>;
 
-                      if (call.name === "get_weather") {
+                        if (call.name === "get_weather") {
                         const city = String(args.city ?? "Durban").trim();
                         try {
                           const weather = await getLiveWeather(city);
@@ -2916,6 +2922,14 @@ async function createApp() {
                       activeSession.sendToolResponse({ functionResponses });
                     } catch {
                       // Ignore if session closed concurrently.
+                    }
+                  }
+                  } finally {
+                    if (!isClosing && myGen === sessionGeneration) {
+                      sendJson(clientWs, {
+                        type: "thinking",
+                        active: false,
+                      });
                     }
                   }
                 };

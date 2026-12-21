@@ -154,25 +154,47 @@ function triggerDownload(filename: string, content: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
+type VisualTone = "standby" | "listening" | "speaking" | "thinking";
+
 interface SegmentedBarProps {
   label: string;
   valuePct: number;
-  speaking: boolean;
+  tone: VisualTone;
 }
 
-function SegmentedBar({ label, valuePct, speaking }: SegmentedBarProps) {
+function SegmentedBar({ label, valuePct, tone }: SegmentedBarProps) {
   const segments = 20;
   const clamped = Math.max(0, Math.min(100, Math.round(valuePct)));
   const activeCount = Math.round((clamped / 100) * segments);
-  const activeClass = speaking ? "bg-[#C97A76]" : "bg-[#70D9F5]";
-  const dimClass = speaking ? "bg-[#2C1819]" : "bg-[#0F2433]";
+  const activeClass =
+    tone === "thinking"
+      ? "bg-[#10B981]"
+      : tone === "speaking"
+      ? "bg-[#2AB2AE]"
+      : tone === "standby"
+      ? "bg-[#FF3B30]"
+      : "bg-[#3B82F6]";
+  const dimClass =
+    tone === "thinking"
+      ? "bg-[#09281E]"
+      : tone === "speaking"
+      ? "bg-[#0B2A2B]"
+      : tone === "standby"
+      ? "bg-[#2E0F0F]"
+      : "bg-[#0D1E3D]";
+  const labelClass =
+    tone === "thinking"
+      ? "text-[#6EE7B7]"
+      : tone === "speaking"
+      ? "text-[#78D0CC]"
+      : tone === "standby"
+      ? "text-[#FF857D]"
+      : "text-[#93C5FD]";
 
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between font-mono text-[10px] tracking-[0.14em] tabular-nums">
-        <span className={speaking ? "text-[#C79C99]" : "text-[#6EA8C2]"}>
-          {label}
-        </span>
+        <span className={labelClass}>{label}</span>
         <span className="text-[#D8EEFA]">{clamped}%</span>
       </div>
       <div
@@ -182,7 +204,7 @@ function SegmentedBar({ label, valuePct, speaking }: SegmentedBarProps) {
         {Array.from({ length: segments }).map((_, i) => (
           <span
             key={i}
-            className={`h-[7px] transition-colors duration-150 ${
+            className={`h-[7px] transition-colors duration-200 ${
               i < activeCount ? activeClass : dimClass
             }`}
           />
@@ -879,17 +901,75 @@ export default function App() {
   }, [handleOrbActivate, voice]);
 
   const isSpeaking = voice.state === "speaking";
+  const isThinking = voice.state === "thinking" || voice.state === "connecting";
+  const isStandby =
+    voice.state === "idle" ||
+    voice.state === "error" ||
+    (voice.state === "listening" && voice.muted);
+  const visualTone: VisualTone = isThinking
+    ? "thinking"
+    : isSpeaking
+    ? "speaking"
+    : isStandby
+    ? "standby"
+    : "listening";
+
   const activeTimeZone = weather?.timezone || DEFAULT_TIMEZONE;
   const clock = formatClock(now, activeTimeZone);
-  const accentText = isSpeaking ? "text-[#D49490]" : "text-[#70D9F5]";
-  const dimText = isSpeaking ? "text-[#9C6C69]" : "text-[#4E8099]";
-  const bracketColor = isSpeaking
-    ? "border-[#C97A76]/55"
-    : "border-[#7BDDF7]/45";
+  const accentText =
+    visualTone === "thinking"
+      ? "text-[#34D399]"
+      : visualTone === "speaking"
+      ? "text-[#5DD4CF]"
+      : visualTone === "standby"
+      ? "text-[#FF5B50]"
+      : "text-[#60A5FA]";
+  const dimText =
+    visualTone === "thinking"
+      ? "text-[#4D9E81]"
+      : visualTone === "speaking"
+      ? "text-[#4B9695]"
+      : visualTone === "standby"
+      ? "text-[#A64F4A]"
+      : "text-[#4E7BB5]";
+  const headerTone =
+    visualTone === "thinking"
+      ? "text-[#6EE7B7] border-[#10B981]/30"
+      : visualTone === "speaking"
+      ? "text-[#78D0CC] border-[#2AB2AE]/28"
+      : visualTone === "standby"
+      ? "text-[#FF857D] border-[#FF3B30]/32"
+      : "text-[#93C5FD] border-[#3B82F6]/28";
+  const dividerTone =
+    visualTone === "thinking"
+      ? "border-[#10B981]/25"
+      : visualTone === "speaking"
+      ? "border-[#2AB2AE]/25"
+      : visualTone === "standby"
+      ? "border-[#FF3B30]/25"
+      : "border-[#3B82F6]/25";
+  const frameToneClass =
+    visualTone === "thinking"
+      ? "hud-frame-thinking"
+      : visualTone === "speaking"
+      ? "hud-frame-speaking"
+      : visualTone === "standby"
+      ? "hud-frame-standby"
+      : "";
+  const bracketColor =
+    visualTone === "thinking"
+      ? "border-[#10B981]/65"
+      : visualTone === "speaking"
+      ? "border-[#2AB2AE]/55"
+      : visualTone === "standby"
+      ? "border-[#FF3B30]/65"
+      : "border-[#3B82F6]/55";
 
   const statusCode =
     voice.state === "connecting"
       ? "CONNECTING"
+      : voice.state === "thinking"
+      ? "THINKING"
       : isSpeaking
       ? "SPEAKING"
       : voice.state === "listening" && voice.muted
@@ -943,13 +1023,23 @@ export default function App() {
           }}
         />
         <div
-          className={`absolute inset-0 transition-opacity duration-700 bg-[radial-gradient(circle_at_50%_54%,rgba(34,126,162,0.16)_0%,rgba(4,12,20,0.42)_44%,rgba(2,5,8,0.96)_100%)] ${
-            isSpeaking ? "opacity-0" : "opacity-100"
+          className={`absolute inset-0 transition-opacity duration-500 bg-[radial-gradient(circle_at_50%_54%,rgba(255,59,48,0.18)_0%,rgba(44,10,10,0.46)_44%,rgba(2,5,8,0.96)_100%)] ${
+            visualTone === "standby" ? "opacity-100" : "opacity-0"
           }`}
         />
         <div
-          className={`absolute inset-0 transition-opacity duration-700 bg-[radial-gradient(circle_at_50%_54%,rgba(148,58,58,0.22)_0%,rgba(40,14,16,0.46)_46%,rgba(2,5,8,0.96)_100%)] ${
-            isSpeaking ? "opacity-100" : "opacity-0"
+          className={`absolute inset-0 transition-opacity duration-500 bg-[radial-gradient(circle_at_50%_54%,rgba(37,99,235,0.22)_0%,rgba(8,18,44,0.46)_44%,rgba(2,5,8,0.96)_100%)] ${
+            visualTone === "listening" ? "opacity-100" : "opacity-0"
+          }`}
+        />
+        <div
+          className={`absolute inset-0 transition-opacity duration-500 bg-[radial-gradient(circle_at_50%_54%,rgba(42,178,174,0.2)_0%,rgba(8,32,34,0.44)_44%,rgba(2,5,8,0.96)_100%)] ${
+            visualTone === "speaking" ? "opacity-100" : "opacity-0"
+          }`}
+        />
+        <div
+          className={`absolute inset-0 transition-opacity duration-500 bg-[radial-gradient(circle_at_50%_54%,rgba(16,185,129,0.22)_0%,rgba(6,34,24,0.46)_44%,rgba(2,5,8,0.96)_100%)] ${
+            visualTone === "thinking" ? "opacity-100" : "opacity-0"
           }`}
         />
       </div>
@@ -981,16 +1071,10 @@ export default function App() {
 
       {/* Top-Left: Compact MAVERICK SYSTEM readout */}
       <aside
-        className={`hidden md:block absolute top-6 left-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${
-          isSpeaking ? "hud-frame-speaking" : ""
-        }`}
+        className={`hidden md:block absolute top-6 left-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${frameToneClass}`}
       >
         <p
-          className={`font-mono text-[10px] tracking-[0.22em] pb-2 mb-2 border-b ${
-            isSpeaking
-              ? "text-[#C79491] border-[#C97A76]/25"
-              : "text-[#6EA8C2] border-[#4EC6EA]/20"
-          }`}
+          className={`font-mono text-[10px] tracking-[0.22em] pb-2 mb-2 border-b ${headerTone}`}
         >
           MAVERICK SYSTEM
         </p>
@@ -1051,9 +1135,13 @@ export default function App() {
                           title={`Keep Maverick globe on Screen ${d.index} (${d.width}×${d.height})`}
                           className={`px-1.5 py-0.5 text-[10px] leading-none border cursor-pointer transition-colors ${
                             active
-                              ? isSpeaking
-                                ? "border-[#C97A76] text-[#F0C2BE] bg-[#2D1719]"
-                                : "border-[#70D9F5] text-[#EAF5FC] bg-[#0D2434]"
+                              ? visualTone === "thinking"
+                                ? "border-[#10B981] text-[#D1FAE5] bg-[#0B2E22]"
+                                : visualTone === "speaking"
+                                ? "border-[#2AB2AE] text-[#CCFBF1] bg-[#0C2B2C]"
+                                : visualTone === "standby"
+                                ? "border-[#FF3B30] text-[#FFE4E1] bg-[#36100F]"
+                                : "border-[#3B82F6] text-[#DBEAFE] bg-[#0F2347]"
                               : "border-[#214056] text-[#5F8BA3] hover:text-[#D8EEFA]"
                           }`}
                         >
@@ -1075,16 +1163,10 @@ export default function App() {
 
       {/* Bottom-Left: Compact TELEMETRY segmented LED bars */}
       <aside
-        className={`hidden md:block absolute bottom-6 left-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${
-          isSpeaking ? "hud-frame-speaking" : ""
-        }`}
+        className={`hidden md:block absolute bottom-6 left-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${frameToneClass}`}
       >
         <p
-          className={`font-mono text-[10px] tracking-[0.22em] pb-2 mb-2.5 border-b ${
-            isSpeaking
-              ? "text-[#C79491] border-[#C97A76]/25"
-              : "text-[#6EA8C2] border-[#4EC6EA]/20"
-          }`}
+          className={`font-mono text-[10px] tracking-[0.22em] pb-2 mb-2.5 border-b ${headerTone}`}
         >
           TELEMETRY
         </p>
@@ -1092,38 +1174,32 @@ export default function App() {
           <SegmentedBar
             label="PROCESSOR"
             valuePct={cpuLoadPct}
-            speaking={isSpeaking}
+            tone={visualTone}
           />
           <SegmentedBar
             label="MEMORY"
             valuePct={memPct}
-            speaking={isSpeaking}
+            tone={visualTone}
           />
           <SegmentedBar
             label="MIC GAIN"
             valuePct={audioMeters.mic}
-            speaking={isSpeaking}
+            tone={visualTone}
           />
           <SegmentedBar
             label="VOICE OUT"
             valuePct={audioMeters.out}
-            speaking={isSpeaking}
+            tone={visualTone}
           />
         </div>
       </aside>
 
       {/* Bottom-Right: EXECUTABLE FUNCTIONS (starting with Google Chrome) */}
       <aside
-        className={`hidden md:block absolute bottom-6 right-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${
-          isSpeaking ? "hud-frame-speaking" : ""
-        }`}
+        className={`hidden md:block absolute bottom-6 right-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${frameToneClass}`}
       >
         <p
-          className={`font-mono text-[10px] tracking-[0.2em] pb-2 mb-2 border-b ${
-            isSpeaking
-              ? "text-[#C79491] border-[#C97A76]/25"
-              : "text-[#6EA8C2] border-[#4EC6EA]/20"
-          }`}
+          className={`font-mono text-[10px] tracking-[0.2em] pb-2 mb-2 border-b ${headerTone}`}
         >
           EXECUTABLE FUNCTIONS
         </p>
@@ -1185,11 +1261,7 @@ export default function App() {
             </dd>
           </div>
         </dl>
-        <div
-          className={`mt-2.5 pt-2 border-t ${
-            isSpeaking ? "border-[#C97A76]/20" : "border-[#4EC6EA]/15"
-          }`}
-        >
+        <div className={`mt-2.5 pt-2 border-t ${dividerTone}`}>
           <div className="flex items-center justify-between gap-2 font-mono text-[9px] tracking-[0.16em]">
             <span className={dimText}>LAST TASK</span>
             {latestGoogleTask ? (
@@ -1263,14 +1335,10 @@ export default function App() {
         <div className="absolute inset-0 z-30 flex items-center justify-center p-4 pointer-events-none">
           <section
             aria-label={`${hudMode} HUD panel`}
-            className={`pointer-events-auto w-[min(680px,92vw)] max-h-[82dvh] overflow-y-auto quiet-scroll p-5 sm:p-6 hud-frame ${
-              isSpeaking ? "hud-frame-speaking" : ""
-            }`}
+            className={`pointer-events-auto w-[min(680px,92vw)] max-h-[82dvh] overflow-y-auto quiet-scroll p-5 sm:p-6 hud-frame ${frameToneClass}`}
           >
             <div
-              className={`flex items-center justify-between gap-4 pb-3 mb-4 border-b ${
-                isSpeaking ? "border-[#C97A76]/25" : "border-[#4EC6EA]/25"
-              }`}
+              className={`flex items-center justify-between gap-4 pb-3 mb-4 border-b ${dividerTone}`}
             >
               <p
                 className={`font-mono text-[11px] tracking-[0.28em] uppercase ${accentText}`}
@@ -1927,15 +1995,22 @@ export default function App() {
         </div>
       )}
 
-      {/* Brief system notice or error only (never repeated speech or instructions) */}
-      {(voice.error || notice) && (
+      {/* Brief system notice, active thinking task, or error */}
+      {(voice.error || voice.thinkingTask || notice) && (
         <div className="pointer-events-none absolute bottom-5 inset-x-0 z-20 flex justify-center px-6">
           <p
             className={`font-mono text-[10px] tracking-[0.2em] uppercase truncate max-w-[82vw] md:max-w-[calc(100vw-490px)] ${
-              voice.error ? "text-[#E6A29C]" : accentText
+              voice.error
+                ? "text-[#FF6B61]"
+                : voice.thinkingTask
+                ? "text-[#34D399]"
+                : accentText
             }`}
           >
-            {voice.error || notice}
+            {voice.error ||
+              (voice.thinkingTask
+                ? `THINKING · ${voice.thinkingTask.replace(/_/g, " ")}`
+                : notice)}
           </p>
         </div>
       )}

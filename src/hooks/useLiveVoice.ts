@@ -56,6 +56,7 @@ interface ServerEvent {
     | "outputTranscript"
     | "interrupted"
     | "turnComplete"
+    | "thinking"
     | "command"
     | "desktopAction"
     | "usage"
@@ -69,6 +70,8 @@ interface ServerEvent {
     | "error";
   data?: string;
   text?: string;
+  active?: boolean;
+  task?: string;
   voiceName?: string;
   message?: string;
   name?: string;
@@ -127,6 +130,7 @@ export function useLiveVoice({
   const [isConnected, setIsConnected] = useState(false);
   const [desktopActions, setDesktopActions] = useState<DesktopActionLog[]>([]);
   const [latestDesktopAction, setLatestDesktopAction] = useState<DesktopActionLog | null>(null);
+  const [thinkingTask, setThinkingTask] = useState<string | null>(null);
 
   // Refs for low-latency audio callbacks and 60fps canvas rendering without re-renders.
   const inputLevelRef = useRef(0);
@@ -134,6 +138,7 @@ export function useLiveVoice({
   const mutedRef = useRef(false);
   const voiceRef = useRef(voiceName);
   const stateRef = useRef<VoiceState>("idle");
+  const isThinkingRef = useRef(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -291,6 +296,8 @@ export function useLiveVoice({
       }
       teardownMedia();
       teardownOutput();
+      isThinkingRef.current = false;
+      setThinkingTask(null);
       setIsConnected(false);
       setState(nextState);
     },
@@ -347,7 +354,7 @@ export function useLiveVoice({
       if (activeSourcesRef.current.size === 0 && outputCtxRef.current) {
         speakingTimerRef.current = window.setTimeout(() => {
           if (activeSourcesRef.current.size === 0 && wsRef.current?.readyState === WebSocket.OPEN) {
-            setState("listening");
+            setState(isThinkingRef.current ? "thinking" : "listening");
             outputLevelRef.current = 0;
           }
         }, 120);
@@ -561,10 +568,24 @@ export function useLiveVoice({
           return;
         }
 
+        if (msg.type === "thinking") {
+          const active = Boolean(msg.active);
+          isThinkingRef.current = active;
+          setThinkingTask(active ? msg.task || "working" : null);
+          if (active) {
+            if (activeSourcesRef.current.size === 0 && stateRef.current !== "speaking") {
+              setState("thinking");
+            }
+          } else if (stateRef.current === "thinking") {
+            setState("listening");
+          }
+          return;
+        }
+
         if (msg.type === "interrupted") {
           stopPlayback();
           finalizeTurn();
-          setState("listening");
+          setState(isThinkingRef.current ? "thinking" : "listening");
           return;
         }
 
@@ -780,6 +801,7 @@ export function useLiveVoice({
     liveAssistantCaption,
     desktopActions,
     latestDesktopAction,
+    thinkingTask,
     inputLevelRef,
     outputLevelRef,
     outputAnalyserRef,

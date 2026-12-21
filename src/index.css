@@ -37,8 +37,8 @@
   /* Chamfered corner-cut HUD framing inspired by technical cockpit optics */
   .hud-frame {
     position: relative;
-    background: rgba(4, 10, 17, 0.78);
-    border: 1px solid rgba(94, 198, 232, 0.34);
+    background: rgba(4, 10, 17, 0.8);
+    border: 1px solid rgba(59, 130, 246, 0.44);
     clip-path: polygon(
       0 0,
       calc(100% - 14px) 0,
@@ -48,10 +48,19 @@
       0 calc(100% - 14px)
     );
     backdrop-filter: blur(8px);
+    transition: border-color 350ms ease;
+  }
+
+  .hud-frame-standby {
+    border-color: rgba(255, 59, 48, 0.56);
   }
 
   .hud-frame-speaking {
-    border-color: rgba(201, 122, 118, 0.48);
+    border-color: rgba(42, 182, 178, 0.5);
+  }
+
+  .hud-frame-thinking {
+    border-color: rgba(16, 185, 129, 0.58);
   }
 
   .hud-frame::before,
@@ -66,13 +75,23 @@
   .hud-frame::before {
     top: -1px;
     left: -1px;
-    border-top: 1px solid rgba(142, 230, 255, 0.72);
-    border-left: 1px solid rgba(142, 230, 255, 0.72);
+    border-top: 1px solid rgba(118, 172, 255, 0.82);
+    border-left: 1px solid rgba(118, 172, 255, 0.82);
+  }
+
+  .hud-frame-standby::before {
+    border-top-color: rgba(255, 86, 74, 0.92);
+    border-left-color: rgba(255, 86, 74, 0.92);
   }
 
   .hud-frame-speaking::before {
-    border-top-color: rgba(214, 138, 134, 0.85);
-    border-left-color: rgba(214, 138, 134, 0.85);
+    border-top-color: rgba(118, 222, 218, 0.82);
+    border-left-color: rgba(118, 222, 218, 0.82);
+  }
+
+  .hud-frame-thinking::before {
+    border-top-color: rgba(110, 231, 183, 0.92);
+    border-left-color: rgba(110, 231, 183, 0.92);
   }
 }
 
