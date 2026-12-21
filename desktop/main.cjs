@@ -307,9 +307,20 @@ function sendUpdateStatus(payload) {
   }
 }
 
+function logMain(message) {
+  try {
+    const file = path.join(app.getPath("userData"), "desktop.log");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `[${new Date().toISOString()}] [main] ${message}\n`, "utf8");
+  } catch {
+    // Non-fatal.
+  }
+}
+
 function configureAutoUpdater() {
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.allowPrerelease = false;
 
   const ghToken = resolveEnvVar("GH_TOKEN");
   if (ghToken) {
@@ -320,13 +331,18 @@ function configureAutoUpdater() {
       private: true,
       token: ghToken,
     });
+    logMain(`Auto-updater initialized v${app.getVersion()} (private repo via GH_TOKEN).`);
+  } else {
+    logMain(`Auto-updater initialized v${app.getVersion()} (public repo feed).`);
   }
 
   autoUpdater.on("checking-for-update", () => {
+    logMain(`Checking for updates (current v${app.getVersion()})...`);
     sendUpdateStatus({ status: "checking", version: app.getVersion() });
   });
 
   autoUpdater.on("update-available", (info) => {
+    logMain(`Update available: v${info?.version || "?"} (current v${app.getVersion()}).`);
     sendUpdateStatus({
       status: "available",
       version: app.getVersion(),
@@ -334,8 +350,15 @@ function configureAutoUpdater() {
     });
   });
 
-  autoUpdater.on("update-not-available", () => {
-    sendUpdateStatus({ status: "up-to-date", version: app.getVersion() });
+  autoUpdater.on("update-not-available", (info) => {
+    logMain(
+      `No update available (current v${app.getVersion()}, remote latest v${info?.version || "?"}).`
+    );
+    sendUpdateStatus({
+      status: "up-to-date",
+      version: app.getVersion(),
+      nextVersion: info?.version,
+    });
   });
 
   autoUpdater.on("download-progress", (progress) => {
@@ -348,6 +371,7 @@ function configureAutoUpdater() {
 
   autoUpdater.on("update-downloaded", (info) => {
     const nextVersion = info?.version || "";
+    logMain(`Update downloaded: v${nextVersion}. Prompting to restart & install.`);
     sendUpdateStatus({
       status: "downloaded",
       version: app.getVersion(),
@@ -358,16 +382,17 @@ function configureAutoUpdater() {
         .showMessageBox(mainWindow || undefined, {
           type: "info",
           title: "Maverick Update Ready",
-          message: `Maverick ${nextVersion} has been downloaded.`,
+          message: `Maverick v${nextVersion} has been downloaded.`,
           detail:
-            "Restart now to apply the update automatically, or choose Later to install when you close Maverick.",
+            "Restart now to install the update automatically, or choose Later to install when you close Maverick.",
           buttons: ["Restart & Install", "Later"],
           defaultId: 0,
           cancelId: 1,
         })
         .then(({ response }) => {
           if (response === 0) {
-            autoUpdater.quitAndInstall();
+            logMain(`User accepted Restart & Install for v${nextVersion}.`);
+            autoUpdater.quitAndInstall(false, true);
           }
         })
         .catch(() => {});
@@ -376,6 +401,7 @@ function configureAutoUpdater() {
 
   autoUpdater.on("error", (err) => {
     const raw = err?.message || "Unable to check for updates right now.";
+    logMain(`Auto-updater error: ${raw.split("\n")[0]}`);
     const friendly = /404|releases\.atom|authentication token/i.test(raw)
       ? "Could not reach GitHub Releases. Set repo to Public or add a read-only GH_TOKEN in your local .env file."
       : raw.split("\n")[0].slice(0, 180);
@@ -414,7 +440,7 @@ function configureAutoUpdater() {
 
   ipcMain.handle("maverick:install-update", () => {
     if (app.isPackaged) {
-      autoUpdater.quitAndInstall();
+      autoUpdater.quitAndInstall(false, true);
     }
   });
 
@@ -484,6 +510,7 @@ function startLocalServer(geminiApiKey) {
     MAVERICK_ROOT_DIR: ROOT_DIR,
     MAVERICK_APPS_CONFIG: APPS_CONFIG_PATH,
     MAVERICK_DISPLAY_TARGET_FILE: getDisplayTargetPath(),
+    MAVERICK_APP_VERSION: app.getVersion(),
     MAVERICK_APP_PATHS_FILE: path.join(app.getPath("userData"), "app-paths.json"),
     ...(geminiApiKey ? { GEMINI_API_KEY: geminiApiKey } : {}),
   };

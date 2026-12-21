@@ -35,6 +35,7 @@ export interface DesktopAppInfo {
 export interface DesktopStatus {
   desktopMode: boolean;
   platform: string;
+  appVersion?: string;
   apps: DesktopAppInfo[];
 }
 

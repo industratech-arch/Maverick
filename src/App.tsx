@@ -142,6 +142,7 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [updateLabel, setUpdateLabel] = useState<string | null>(null);
 
   const [now, setNow] = useState(() => new Date());
   const [city] = useState(() => {
@@ -220,7 +221,12 @@ export default function App() {
     fetch("/api/desktop/status")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: DesktopStatus | null) => {
-        if (active && data) setDesktopStatus(data);
+        if (active && data) {
+          setDesktopStatus(data);
+          if (data.appVersion) {
+            setAppVersion((prev) => prev || data.appVersion || null);
+          }
+        }
       })
       .catch(() => {});
 
@@ -234,17 +240,31 @@ export default function App() {
     }
 
     const unsubscribe = bridge?.onUpdateStatus?.((payload) => {
+      if (payload.version) {
+        setAppVersion(payload.version);
+      }
       if (payload.status === "checking") {
-        showNotice("CHECKING FOR UPDATES...");
+        setUpdateLabel("CHK...");
+        showNotice(`CHECKING FOR UPDATES (v${payload.version ?? ""})...`);
       } else if (payload.status === "available") {
-        showNotice(`UPDATE ${payload.nextVersion ?? ""} FOUND`);
+        setUpdateLabel(`→ ${payload.nextVersion ?? "NEW"}`);
+        showNotice(`UPDATE v${payload.nextVersion ?? ""} FOUND`);
       } else if (payload.status === "downloading") {
-        showNotice(`DOWNLOADING UPDATE ${Math.round(payload.percent ?? 0)}%`);
+        const pct = Math.round(payload.percent ?? 0);
+        setUpdateLabel(`DL ${pct}%`);
+        showNotice(`DOWNLOADING UPDATE ${pct}%`);
       } else if (payload.status === "downloaded") {
-        showNotice("UPDATE READY — RESTART TO APPLY");
+        setUpdateLabel("RESTART");
+        showNotice(`UPDATE v${payload.nextVersion ?? ""} READY — RESTART TO APPLY`);
       } else if (payload.status === "up-to-date") {
-        showNotice("MAVERICK IS UP TO DATE");
+        setUpdateLabel(null);
+        showNotice(
+          `MAVERICK v${payload.version ?? ""} IS UP TO DATE${
+            payload.nextVersion ? ` (LATEST v${payload.nextVersion})` : ""
+          }`
+        );
       } else if (payload.status === "error") {
+        setUpdateLabel("ERR");
         showNotice(payload.message || "UPDATE CHECK UNAVAILABLE");
       }
     });
@@ -615,6 +635,17 @@ export default function App() {
           MAVERICK SYSTEM
         </p>
         <dl className="space-y-1 font-mono text-[10px] tracking-[0.12em] tabular-nums">
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>VERSION</dt>
+            <dd className="text-[#D8EEFA]">
+              {appVersion ? `v${appVersion}` : "—"}
+              {updateLabel ? (
+                <span className="ml-1.5 text-[9px] text-[#70D9F5]">
+                  {updateLabel}
+                </span>
+              ) : null}
+            </dd>
+          </div>
           <div className="flex items-center justify-between gap-2">
             <dt className={dimText}>MODE</dt>
             <dd className={accentText}>{statusCode}</dd>

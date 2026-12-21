@@ -39,6 +39,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.3";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -478,7 +479,7 @@ async function createApp() {
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
-      appVersion: "1.2.2",
+      appVersion: APP_VERSION,
       apps: getDesktopApps(),
     });
   });
@@ -489,7 +490,7 @@ async function createApp() {
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
-      appVersion: "1.2.2",
+      appVersion: APP_VERSION,
       apps: scanned,
     });
   });
@@ -499,7 +500,7 @@ async function createApp() {
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
-      appVersion: "1.2.2",
+      appVersion: APP_VERSION,
       running,
     });
   });
@@ -816,7 +817,7 @@ async function createApp() {
                 .join(", ") || "none"
             }.`
           : "";
-        const liveSystemInstruction = `${SYSTEM_INSTRUCTION} Default browser: ${detectedBrowser.name}.${statusSummary}${runningSummary}`;
+        const liveSystemInstruction = `${SYSTEM_INSTRUCTION} Running version: v${APP_VERSION}. Default browser: ${detectedBrowser.name}.${statusSummary}${runningSummary}`;
 
         const connected = (await liveAi.live.connect({
           model: "gemini-4-live",
@@ -1028,6 +1029,7 @@ async function createApp() {
                           name: call.name,
                           response: {
                             ok: true,
+                            appVersion: APP_VERSION,
                             localTime: now.toLocaleTimeString(),
                             localDate: now.toLocaleDateString(),
                             hostname: sys.hostname,
@@ -1233,7 +1235,11 @@ async function createApp() {
                         return {
                           id: call.id,
                           name: call.name,
-                          response: { ok: true, result: "Checking for Maverick updates." },
+                          response: {
+                            ok: true,
+                            appVersion: APP_VERSION,
+                            result: `Running Maverick v${APP_VERSION}. Checking GitHub Releases for a newer version now.`,
+                          },
                         };
                       }
 
