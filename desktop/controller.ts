@@ -2061,14 +2061,73 @@ async function forceCloseKicad(
 }
 
 /**
- * Single-instance KiCad reloader (same rhythm as FreeCAD):
- * Never stacks duplicate KiCad windows — if KiCad / Schematic Editor is already open,
- * cleanly closes the open schematic window, clears any stale .lck lock file, and
- * reopens the updated .kicad_sch inside one clean Eeschema window on the work monitor.
+ * Attempts a gentle in-place "File -> Revert" inside an ALREADY-OPEN KiCad Schematic Editor
+ * window on Windows using UI Automation — ZERO closing or reopening of KiCad!
+ */
+async function refreshOpenKicadInPlace(): Promise<boolean> {
+  if (process.platform !== "win32") return false;
+  const psScript = [
+    "Add-Type -AssemblyName UIAutomationClient",
+    "Add-Type -AssemblyName UIAutomationTypes",
+    "$procs = Get-Process -Name 'eeschema','kicad' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }",
+    "if (-not $procs) { Write-Output 'NO_WINDOW'; exit 0 }",
+    "$target = $procs | Where-Object { $_.MainWindowTitle -match 'Schematic Editor|\\.kicad_sch' } | Select-Object -First 1",
+    "if (-not $target) { $target = $procs | Select-Object -First 1 }",
+    "$root = [System.Windows.Automation.AutomationElement]::FromHandle($target.MainWindowHandle)",
+    "if (-not $root) { Write-Output 'NO_ROOT'; exit 0 }",
+    "$fileCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'File')",
+    "$fileMenu = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $fileCond)",
+    "if (-not $fileMenu) { Write-Output 'NO_FILE_MENU'; exit 0 }",
+    "try {",
+    "  $ec = $fileMenu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)",
+    "  $ec.Expand()",
+    "  Start-Sleep -Milliseconds 180",
+    "  $allItems = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)))",
+    "  $revert = $null",
+    "  foreach ($it in $allItems) { if ($it.Current.Name -match '^Revert') { $revert = $it; break } }",
+    "  if (-not $revert) { try { $ec.Collapse() } catch {}; Write-Output 'NO_REVERT'; exit 0 }",
+    "  $inv = $revert.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)",
+    "  $inv.Invoke()",
+    "  Start-Sleep -Milliseconds 250",
+    "  $desk = [System.Windows.Automation.AutomationElement]::RootElement",
+    "  $btns = $desk.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))",
+    "  foreach ($b in $btns) {",
+    "    if ($b.Current.Name -match '^(Revert|Yes)$') {",
+    "      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); break } catch {}",
+    "    }",
+    "  }",
+    "  Write-Output 'REVERTED'",
+    "} catch {",
+    "  Write-Output 'UIA_ERR'",
+    "}",
+  ].join("\n");
+
+  try {
+    const out = await execFileStdout(
+      getPowerShellExe(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+      5500
+    );
+    const ok = out.includes("REVERTED");
+    logDesktop(`KiCad in-place UIA revert result: ${out.trim() || "empty"}`);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Non-disruptive KiCad project handler:
+ * - If KiCad is NOT open yet: launches ONE clean Eeschema window on the work monitor.
+ * - If KiCad IS ALREADY open: NEVER kills/reopens it on edits! Attempts gentle in-place
+ *   File -> Revert inside the open window, or leaves KiCad open cleanly while the live
+ *   supervision view shows every edit immediately on the fly.
+ * - Only closes & reopens KiCad if the user explicitly requests `forceReopen: true`.
  */
 export async function openOrReloadKicadProject(
   schPath: string,
-  proPath?: string
+  proPath?: string,
+  options?: { forceReopen?: boolean; openIfClosed?: boolean }
 ): Promise<DesktopActionResult> {
   const workspaceRoot = path.resolve(getWorkspaceRoot());
   const resolvedSch = path.resolve(schPath);
@@ -2109,13 +2168,37 @@ export async function openOrReloadKicadProject(
 
   const projectDir = path.dirname(resolvedSch);
   const runningStatus = await verifyProcessRunning(spec, 300);
+
   if (runningStatus.running) {
+    if (!options?.forceReopen) {
+      // NEVER kill & reopen KiCad during live modifications!
+      const reverted = await refreshOpenKicadInPlace();
+      return {
+        ok: true,
+        executed: true,
+        target: path.basename(resolvedSch),
+        savedPath: resolvedSch,
+        message: reverted
+          ? `Updated ${path.basename(resolvedSch)} live inside your open KiCad window without closing KiCad.`
+          : `Updated ${path.basename(resolvedSch)} in place (KiCad stayed open — live monitor updated immediately, or press File -> Revert in KiCad to refresh).`,
+      };
+    }
+
     logDesktop(
-      `KiCad already running (PID ${runningStatus.pid ?? "?"}) — closing cleanly before reloading ${path.basename(resolvedSch)}.`
+      `Explicit KiCad reopen requested (PID ${runningStatus.pid ?? "?"}) — closing cleanly before reopening ${path.basename(resolvedSch)}.`
     );
     await forceCloseKicad(spec, projectDir);
     await new Promise((r) => setTimeout(r, 350));
   } else {
+    if (options?.openIfClosed === false) {
+      return {
+        ok: true,
+        executed: true,
+        target: path.basename(resolvedSch),
+        savedPath: resolvedSch,
+        message: `Updated ${path.basename(resolvedSch)} on disk (live supervision monitor updated on the fly).`,
+      };
+    }
     cleanStaleKicadLocks(projectDir);
   }
 
@@ -2129,9 +2212,7 @@ export async function openOrReloadKicadProject(
       target: path.basename(proPath),
       savedPath: resolvedSch,
       message: fallback.ok
-        ? runningStatus.running
-          ? `Closed the previous KiCad window and reopened ${path.basename(proPath)} on the other screen.`
-          : `Opened ${path.basename(proPath)} in KiCad on the other screen.`
+        ? `Opened ${path.basename(proPath)} in KiCad on the other screen.`
         : fallback.message,
     };
   }
@@ -2142,9 +2223,7 @@ export async function openOrReloadKicadProject(
     target: path.basename(resolvedSch),
     savedPath: resolvedSch,
     message: launched.ok
-      ? runningStatus.running
-        ? `Closed the previous KiCad window and reloaded ${path.basename(resolvedSch)} in KiCad.`
-        : `Opened ${path.basename(resolvedSch)} in KiCad on the other screen.`
+      ? `Opened ${path.basename(resolvedSch)} in KiCad on the other screen.`
       : launched.message,
   };
 }

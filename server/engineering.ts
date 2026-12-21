@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { GoogleGenAI } from "@google/genai";
 import { getWorkspaceSubdir } from "./workspace.ts";
+import type { EngineeringDesignPlan, PlanPartRole } from "./designPlan.ts";
 
 export type KicadTemplateId =
   | "led_indicator"
@@ -178,7 +179,12 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 0, 3.81, 270, 3.048, "~", "1"),
       kicadPin("passive", 0, -3.81, 90, 3.048, "~", "2"),
     ].join("\n");
-  } else if (libId === "Device:LED" || libId === "Device:D" || libId === "Device:D_Schottky") {
+  } else if (
+    libId === "Device:LED" ||
+    libId === "Device:D" ||
+    libId === "Device:D_Schottky" ||
+    libId === "Device:D_TVS"
+  ) {
     graphics = [
       `        (polyline (pts (xy -1.27 -1.27) (xy 1.27 -1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`,
       `        (polyline (pts (xy 0 -1.27) (xy -1.27 1.27) (xy 1.27 1.27) (xy 0 -1.27)) (stroke (width 0.254) (type default)) (fill (type outline)))`,
@@ -186,6 +192,12 @@ function buildLibSymbolDef(libId: string): string {
         ? [
             `        (polyline (pts (xy -1.27 -1.27) (xy -1.27 -0.635) (xy -0.762 -0.635)) (stroke (width 0.254) (type default)) (fill (type none)))`,
             `        (polyline (pts (xy 1.27 -1.27) (xy 1.27 -1.905) (xy 0.762 -1.905)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+          ]
+        : []),
+      ...(libId === "Device:D_TVS"
+        ? [
+            `        (polyline (pts (xy -1.27 -1.27) (xy -1.778 -0.762)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+            `        (polyline (pts (xy 1.27 -1.27) (xy 1.778 -1.778)) (stroke (width 0.254) (type default)) (fill (type none)))`,
           ]
         : []),
       ...(libId === "Device:LED"
@@ -199,11 +211,15 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 0, 3.81, 270, 2.54, "A", "2"),
       kicadPin("passive", 0, -3.81, 90, 2.54, "K", "1"),
     ].join("\n");
-  } else if (libId === "Regulator_Switching:LM2596" || libId === "Regulator_Switching:Buck_IC") {
+  } else if (
+    libId === "Regulator_Switching:LM2596" ||
+    libId === "Regulator_Switching:XL1509" ||
+    libId === "Regulator_Switching:Buck_IC"
+  ) {
     graphics = `        (rectangle (start -7.62 6.35) (end 7.62 -6.35) (stroke (width 0.254) (type default)) (fill (type background)))`;
     pins = [
       kicadPin("power_in", -10.16, 3.81, 0, 2.54, "VIN", "1"),
-      kicadPin("output", 10.16, 3.81, 180, 2.54, "OUT", "2"),
+      kicadPin("output", 10.16, 3.81, 180, 2.54, "SW", "2"),
       kicadPin("power_in", 0, -8.89, 90, 2.54, "GND", "3"),
       kicadPin("input", 10.16, -2.54, 180, 2.54, "FB", "4"),
       kicadPin("input", -10.16, -2.54, 0, 2.54, "EN", "5"),
@@ -879,6 +895,11 @@ export interface KicadNetLabelItem {
   y: number;
 }
 
+export interface KicadJunctionItem {
+  x: number;
+  y: number;
+}
+
 export interface KicadProjectState {
   id: string;
   slug: string;
@@ -892,7 +913,10 @@ export interface KicadProjectState {
   titleBlock: KicadTitleBlock;
   parts: KicadPlacedPart[];
   wires: KicadWireSegment[];
+  junctions?: KicadJunctionItem[];
   labels: KicadNetLabelItem[];
+  stepLog?: Array<{ time: string; message: string }>;
+  planPdfPath?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -907,6 +931,11 @@ export interface KicadComponentInput {
   y?: number;
   rotation?: number;
   notes?: string;
+}
+
+export interface KicadNetConnectionInput {
+  name: string;
+  connections: Array<{ ref: string; pin?: string }>;
 }
 
 function getActiveKicadStatePath(): string {
@@ -1063,6 +1092,10 @@ function renderKicadProjectSchematic(state: KicadProjectState): string {
     lines.push(buildWire(w.x1, w.y1, w.x2, w.y2));
   }
 
+  for (const j of state.junctions || []) {
+    lines.push(buildJunction(j.x, j.y));
+  }
+
   for (const lbl of state.labels) {
     lines.push(buildNetLabel(lbl.name, lbl.x, lbl.y));
   }
@@ -1073,6 +1106,73 @@ function renderKicadProjectSchematic(state: KicadProjectState): string {
   lines.push(`)`);
   lines.push(``);
   return lines.join("\n");
+}
+
+function roundMm(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+function getLocalPinCoords(libId: string, pinRaw?: string): { px: number; py: number } {
+  const p = String(pinRaw || "1").trim().toUpperCase();
+  if (
+    libId === "Regulator_Switching:LM2596" ||
+    libId === "Regulator_Switching:XL1509" ||
+    libId === "Regulator_Switching:Buck_IC"
+  ) {
+    if (p === "1" || p === "VIN" || p === "IN") return { px: -10.16, py: 3.81 };
+    if (p === "2" || p === "OUT" || p === "SW") return { px: 10.16, py: 3.81 };
+    if (p === "3" || p === "GND") return { px: 0, py: -8.89 };
+    if (p === "4" || p === "FB") return { px: 10.16, py: -2.54 };
+    if (p === "5" || p === "EN" || p === "ON/OFF") return { px: -10.16, py: -2.54 };
+  }
+  if (libId === "Regulator_Linear:L7805") {
+    if (p === "1" || p === "IN" || p === "VIN") return { px: -7.62, py: 1.27 };
+    if (p === "2" || p === "GND") return { px: 0, py: -6.35 };
+    if (p === "3" || p === "OUT" || p === "VOUT") return { px: 7.62, py: 1.27 };
+  }
+  if (libId === "Connector:Conn_01x02_Pin" || libId === "Connector:Screw_Terminal_01x02") {
+    if (p === "2" || p === "GND" || p === "PIN_2") return { px: 5.08, py: -1.27 };
+    return { px: 5.08, py: 1.27 };
+  }
+  if (
+    libId === "Device:LED" ||
+    libId === "Device:D" ||
+    libId === "Device:D_Schottky" ||
+    libId === "Device:D_TVS"
+  ) {
+    if (p === "1" || p === "K" || p === "CATHODE") return { px: 0, py: -3.81 };
+    return { px: 0, py: 3.81 };
+  }
+  if (libId.startsWith("power:")) {
+    return { px: 0, py: 0 };
+  }
+  // Standard 2-pin passive (R, C, C_Polarized, L, Fuse): pin 1 at +3.81, pin 2 at -3.81
+  if (p === "2" || p === "NEG" || p === "GND") return { px: 0, py: -3.81 };
+  return { px: 0, py: 3.81 };
+}
+
+export function getSymbolPinSheetPosition(
+  part: KicadPlacedPart,
+  pinRaw?: string
+): { x: number; y: number } {
+  const { px, py } = getLocalPinCoords(part.lib, pinRaw);
+  const rot = ((part.rotation ?? 0) % 360 + 360) % 360;
+  let rx = px;
+  let ry = py;
+  if (rot === 90) {
+    rx = -py;
+    ry = px;
+  } else if (rot === 180) {
+    rx = -px;
+    ry = -py;
+  } else if (rot === 270) {
+    rx = py;
+    ry = -px;
+  }
+  return {
+    x: roundMm(part.x + rx),
+    y: roundMm(part.y - ry),
+  };
 }
 
 function resolveComponentDefaults(
@@ -1153,14 +1253,17 @@ function resolveComponentDefaults(
   return { ref, lib, footprint };
 }
 
-function buildKicadProjectSvg(state: KicadProjectState): string {
+export function buildKicadProjectSvg(state: KicadProjectState): string {
   const tb = state.titleBlock;
   const paper = normalizeKicadPaper(state.paper);
   const comments = [tb.comment1, tb.comment2, tb.comment3, tb.comment4].filter(
     (c): c is string => Boolean(c && c.trim())
   );
 
-  // Render any placed parts mapped cleanly onto the A4 drafting canvas (x: 34..530, y: 34..295)
+  // Map real KiCad A4 mm (0..297 x 0..210) -> SVG canvas (18..546 x 18..382)
+  const sx = (mmX: number) => Math.round((18 + (mmX / 297) * 528) * 10) / 10;
+  const sy = (mmY: number) => Math.round((18 + (mmY / 210) * 364) * 10) / 10;
+
   let bodySvg = "";
   if (state.parts.length === 0) {
     bodySvg = `
@@ -1169,24 +1272,55 @@ function buildKicadProjectSvg(state: KicadProjectState): string {
         ${escapeXml(paper)} SCHEMATIC SHEET READY
       </text>
       <text x="282" y="166" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="10">
-        A4 drawing frame &amp; title block initialized · Ready to place components step-by-step
+        A4 drawing frame &amp; title block initialized · Ready to place components &amp; nets live
       </text>
     `;
   } else {
-    bodySvg = state.parts
-      .slice(0, 16)
-      .map((p, idx) => {
-        const col = idx % 4;
-        const row = Math.floor(idx / 4);
-        const cx = 92 + col * 118;
-        const cy = 78 + row * 56;
+    const wireSvg = (state.wires || [])
+      .map(
+        (w) =>
+          `<line x1="${sx(w.x1)}" y1="${sy(w.y1)}" x2="${sx(w.x2)}" y2="${sy(w.y2)}" stroke="#4AD295" stroke-width="1.6" stroke-linecap="round"/>`
+      )
+      .join("");
+
+    const juncSvg = (state.junctions || [])
+      .map(
+        (j) =>
+          `<circle cx="${sx(j.x)}" cy="${sy(j.y)}" r="2.8" fill="#4AD295"/>`
+      )
+      .join("");
+
+    const labelSvg = (state.labels || [])
+      .map(
+        (l) =>
+          `<text x="${sx(l.x) + 3}" y="${sy(l.y) - 4}" fill="#FACC15" font-family="monospace" font-size="7.5" font-weight="700">${escapeXml(l.name)}</text>`
+      )
+      .join("");
+
+    const partsSvg = state.parts
+      .map((p) => {
+        const cx = sx(p.x);
+        const cy = sy(p.y);
+        if (p.lib.startsWith("power:")) {
+          return `
+            <line x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy + 7}" stroke="#4AD295" stroke-width="1.4"/>
+            <line x1="${cx - 7}" y1="${cy + 7}" x2="${cx + 7}" y2="${cy + 7}" stroke="#4AD295" stroke-width="1.6"/>
+            <line x1="${cx - 4}" y1="${cy + 10}" x2="${cx + 4}" y2="${cy + 10}" stroke="#4AD295" stroke-width="1.3"/>
+          `;
+        }
+        const isIc = p.lib.startsWith("Regulator") || p.lib.startsWith("RF_Module");
+        const isHoriz = (p.rotation ?? 0) === 90 || (p.rotation ?? 0) === 270;
+        const w = isIc ? 48 : isHoriz ? 28 : 20;
+        const h = isIc ? 34 : isHoriz ? 14 : 24;
         return `
-          <rect x="${cx - 44}" y="${cy - 18}" width="88" height="36" rx="3" fill="#0B1E33" stroke="#62B7FF" stroke-width="1.6"/>
-          <text x="${cx}" y="${cy - 2}" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="10.5" font-weight="700">${escapeXml(p.ref)}</text>
-          <text x="${cx}" y="${cy + 11}" text-anchor="middle" fill="#8ED0FF" font-family="monospace" font-size="8.5">${escapeXml(p.value.slice(0, 14))}</text>
+          <rect x="${cx - w / 2}" y="${cy - h / 2}" width="${w}" height="${h}" rx="2.5" fill="#0A1D33" stroke="#62B7FF" stroke-width="1.4"/>
+          <text x="${cx}" y="${cy - (isIc ? 3 : h / 2 + 4)}" text-anchor="middle" fill="#EAF2FB" font-family="monospace" font-size="8.5" font-weight="700">${escapeXml(p.ref)}</text>
+          <text x="${cx}" y="${cy + (isIc ? 8 : h / 2 + 9)}" text-anchor="middle" fill="#8ED0FF" font-family="monospace" font-size="7">${escapeXml(p.value.slice(0, 12))}</text>
         `;
       })
       .join("");
+
+    bodySvg = `${wireSvg}${juncSvg}${partsSvg}${labelSvg}`;
   }
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 564 400" width="100%" height="100%">
@@ -1385,6 +1519,7 @@ export function updateKicadProject(params: {
   comment3?: string;
   comment4?: string;
   addComponents?: KicadComponentInput[];
+  addNets?: KicadNetConnectionInput[];
   removeRefs?: string[];
   clearComponents?: boolean;
 }): {
@@ -1410,6 +1545,9 @@ export function updateKicadProject(params: {
       message: "Active KiCad project is outside the current Maverick workspace.",
     };
   }
+
+  if (!Array.isArray(active.junctions)) active.junctions = [];
+  if (!Array.isArray(active.stepLog)) active.stepLog = [];
 
   const changes: string[] = [];
 
@@ -1452,6 +1590,7 @@ export function updateKicadProject(params: {
   if (params.clearComponents) {
     active.parts = [];
     active.wires = [];
+    active.junctions = [];
     active.labels = [];
     changes.push("cleared schematic components");
   }
@@ -1503,21 +1642,386 @@ export function updateKicadProject(params: {
     }
   }
 
-  active.updatedAt = Date.now();
-  const schContent = renderKicadProjectSchematic(active);
-  fs.writeFileSync(active.schPath, schContent, "utf8");
-  saveActiveKicadProject(active);
+  if (Array.isArray(params.addNets) && params.addNets.length > 0) {
+    const wiredNames: string[] = [];
+    for (const net of params.addNets) {
+      if (!net || !net.name || !Array.isArray(net.connections) || net.connections.length === 0) {
+        continue;
+      }
+      const pts: Array<{ x: number; y: number }> = [];
+      for (const conn of net.connections) {
+        const part = active.parts.find(
+          (p) => p.ref.toUpperCase() === String(conn.ref || "").trim().toUpperCase()
+        );
+        if (!part) continue;
+        pts.push(getSymbolPinSheetPosition(part, conn.pin));
+      }
+      if (pts.length === 0) continue;
 
+      // Connect all pins in this net orthogonally (L-routing) & place a net label
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        if (a.x === b.x || a.y === b.y) {
+          active.wires.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+        } else {
+          // Route via horizontal then vertical segment
+          active.wires.push({ x1: a.x, y1: a.y, x2: b.x, y2: a.y });
+          active.wires.push({ x1: b.x, y1: a.y, x2: b.x, y2: b.y });
+        }
+      }
+      if (pts.length >= 3) {
+        for (let i = 1; i < pts.length - 1; i++) {
+          active.junctions.push({ x: pts[i].x, y: pts[i].y });
+        }
+      }
+      // Attach crisp net label at first pin (and every pin if >3 to keep ERC 100% clean)
+      active.labels.push({ name: net.name.trim(), x: pts[0].x, y: pts[0].y });
+      wiredNames.push(net.name.trim());
+    }
+    if (wiredNames.length > 0) {
+      changes.push(`wired nets ${wiredNames.join(", ")}`);
+    }
+  }
+
+  active.updatedAt = Date.now();
   const summary =
     changes.length > 0
       ? `Updated "${active.titleBlock.title}": ${changes.join("; ")}.`
       : `Refreshed "${active.titleBlock.title}" (${active.paper}).`;
+
+  active.stepLog.push({
+    time: new Date(active.updatedAt).toLocaleTimeString("en-GB", { hour12: false }),
+    message: summary,
+  });
+  active.stepLog = active.stepLog.slice(-24);
+
+  const schContent = renderKicadProjectSchematic(active);
+  fs.writeFileSync(active.schPath, schContent, "utf8");
+  saveActiveKicadProject(active);
 
   return {
     ok: true,
     project: active,
     artifact: projectStateToArtifact(active, summary),
     message: summary,
+  };
+}
+
+/**
+ * Converts an approved Phase-1 EngineeringDesignPlan into a cleanly placed,
+ * pin-accurate, orthogonally wired KiCad 8/9 schematic on an A4 frame.
+ * Supports building in stages ("frame" | "components" | "nets" | "full")
+ * while modifying the SAME project file on disk (no duplicate projects!).
+ */
+export function buildKicadFromDesignPlan(
+  plan: EngineeringDesignPlan,
+  stage: "frame" | "components" | "nets" | "full" = "full"
+): { project: KicadProjectState; artifact: KicadArtifact; summary: string } {
+  const kicadRoot = path.resolve(getWorkspaceSubdir("KiCad"));
+  fs.mkdirSync(kicadRoot, { recursive: true });
+  const projectDir = path.resolve(kicadRoot, plan.slug);
+  if (!projectDir.startsWith(kicadRoot + path.sep)) {
+    throw new Error("Invalid KiCad project path.");
+  }
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const existing = getActiveKicadProject();
+  const sameProject = existing && existing.slug === plan.slug;
+  const rootUuid = sameProject ? existing.rootUuid : crypto.randomUUID();
+
+  const proPath = path.join(projectDir, `${plan.slug}.kicad_pro`);
+  const schPath = path.join(projectDir, `${plan.slug}.kicad_sch`);
+  const pcbPath = path.join(projectDir, `${plan.slug}.kicad_pcb`);
+
+  const titleBlock: KicadTitleBlock = {
+    title: plan.title,
+    date: new Date().toISOString().slice(0, 10),
+    rev: plan.revision,
+    company: "Maverick",
+    comment1:
+      plan.specs.inputVoltageMinV != null && plan.specs.inputVoltageMaxV != null
+        ? `Input: ${plan.specs.inputVoltageMinV}V - ${plan.specs.inputVoltageMaxV}V DC`
+        : plan.topology,
+    comment2:
+      plan.specs.outputVoltageV != null
+        ? `Output: ${plan.specs.outputVoltageV}V DC / ${plan.specs.outputCurrentA ?? 1}A`
+        : plan.specs.protectionSummary,
+    comment3: `Package: ${plan.specs.packagePreference} | ${plan.specs.protectionSummary}`.slice(0, 68),
+  };
+
+  const parts: KicadPlacedPart[] = [];
+  const wires: KicadWireSegment[] = [];
+  const junctions: KicadJunctionItem[] = [];
+  const labels: KicadNetLabelItem[] = [];
+
+  const placeComponents = stage !== "frame";
+  const placeNets = stage === "nets" || stage === "full";
+
+  // Clean A4 Landscape KiCad 2.54mm schematic coordinates (entire circuit sits inside x=35..262, y=42..145, completely clear of bottom-right title block!)
+  const yTopBus = 66.04; // Top power rail (VIN -> SW -> VOUT)
+  const yGndBus = 116.84; // Common ground bus
+  const yShuntMid = 91.44; // Vertical shunt component center
+
+  const rolePlacement: Record<PlanPartRole, { x: number; y: number; rot: number }> = {
+    input_conn: { x: 40.64, y: 67.31, rot: 0 }, // Pin1 at (45.72, 66.04), Pin2 at (45.72, 68.58)
+    fuse: { x: 63.5, y: yTopBus, rot: 90 }, // Pin1 left (59.69, 66.04), Pin2 right (67.31, 66.04)
+    reverse_diode: { x: 76.2, y: yTopBus, rot: 90 },
+    tvs: { x: 81.28, y: yShuntMid, rot: 180 }, // K top (81.28, 87.63), A bot (81.28, 95.25)
+    input_cap_bulk: { x: 96.52, y: yShuntMid, rot: 0 },
+    input_cap_ceramic: { x: 111.76, y: yShuntMid, rot: 0 },
+    buck_ic: { x: 137.16, y: 69.85, rot: 0 }, // Pin1 VIN (127.0, 66.04), Pin2 SW (147.32, 66.04), Pin3 GND (137.16, 78.74), Pin4 FB (147.32, 72.39), Pin5 EN (127.0, 72.39)
+    diode_catch: { x: 162.56, y: yShuntMid, rot: 180 }, // K top, A bot
+    inductor: { x: 177.8, y: yTopBus, rot: 90 }, // Pin1 left (173.99, 66.04), Pin2 right (181.61, 66.04)
+    feedback_r_top: { x: 195.58, y: 78.74, rot: 0 },
+    feedback_r_bot: { x: 195.58, y: 101.6, rot: 0 },
+    output_cap_bulk: { x: 210.82, y: yShuntMid, rot: 0 },
+    output_cap_ceramic: { x: 226.06, y: yShuntMid, rot: 0 },
+    led_resistor: { x: 241.3, y: 78.74, rot: 0 },
+    status_led: { x: 241.3, y: 101.6, rot: 0 },
+    output_conn: { x: 261.62, y: 67.31, rot: 180 }, // Pin2 left-top (256.54, 66.04), Pin1 left-bot (256.54, 68.58)
+    generic: { x: 120, y: 135, rot: 0 },
+  };
+
+  let genericIdx = 0;
+  if (placeComponents) {
+    for (const p of plan.parts) {
+      const pos = rolePlacement[p.role] || {
+        x: 55.88 + (genericIdx++ % 6) * 33.02,
+        y: 134.62,
+        rot: 0,
+      };
+      parts.push({
+        ref: p.ref,
+        value: p.partNumber || p.value,
+        footprint: p.footprint,
+        lib: p.kicadSymbol,
+        x: pos.x,
+        y: pos.y,
+        rotation: pos.rot,
+        notes: `${p.purpose} (${p.ratings})`,
+      });
+    }
+  }
+
+  if (placeNets && parts.length > 0) {
+    const findPart = (role: PlanPartRole) => {
+      const planPart = plan.parts.find((pp) => pp.role === role);
+      return planPart ? parts.find((p) => p.ref === planPart.ref) : undefined;
+    };
+
+    const j1 = findPart("input_conn");
+    const f1 = findPart("fuse");
+    const d1 = findPart("tvs");
+    const c1 = findPart("input_cap_bulk");
+    const c2 = findPart("input_cap_ceramic");
+    const u1 = findPart("buck_ic");
+    const d2 = findPart("diode_catch");
+    const l1 = findPart("inductor");
+    const rFbTop = findPart("feedback_r_top");
+    const rFbBot = findPart("feedback_r_bot");
+    const c3 = findPart("output_cap_bulk");
+    const c4 = findPart("output_cap_ceramic");
+    const rLed = findPart("led_resistor");
+    const dLed = findPart("status_led");
+    const j2 = findPart("output_conn");
+
+    // 1. Input Rail (+VIN_RAW -> F1 -> +VIN_PROT -> U1.VIN)
+    if (j1 && u1) {
+      const j1In = getSymbolPinSheetPosition(j1, "1");
+      const j1Gnd = getSymbolPinSheetPosition(j1, "2");
+      const u1Vin = getSymbolPinSheetPosition(u1, "1");
+      const u1Gnd = getSymbolPinSheetPosition(u1, "3");
+      const u1En = getSymbolPinSheetPosition(u1, "5");
+
+      // J1 GND drop to GND bus
+      wires.push({ x1: j1Gnd.x, y1: j1Gnd.y, x2: j1Gnd.x + 5.08, y2: j1Gnd.y });
+      wires.push({ x1: j1Gnd.x + 5.08, y1: j1Gnd.y, x2: j1Gnd.x + 5.08, y2: yGndBus });
+
+      let railStartX = j1In.x;
+      if (f1) {
+        const f1L = getSymbolPinSheetPosition(f1, "1");
+        const f1R = getSymbolPinSheetPosition(f1, "2");
+        wires.push({ x1: j1In.x, y1: yTopBus, x2: f1L.x, y2: yTopBus });
+        labels.push({ name: "+VIN_RAW", x: roundMm((j1In.x + f1L.x) / 2 - 4), y: yTopBus });
+        railStartX = f1R.x;
+      }
+
+      // Main input rail to U1.VIN
+      wires.push({ x1: railStartX, y1: yTopBus, x2: u1Vin.x, y2: yTopBus });
+      labels.push({ name: f1 ? "+VIN_PROT" : "+VIN", x: roundMm(railStartX + 5.08), y: yTopBus });
+
+      // Shunt input parts (D1 TVS, C1, C2) between yTopBus and yGndBus
+      for (const shunt of [d1, c1, c2]) {
+        if (!shunt) continue;
+        const pTop = getSymbolPinSheetPosition(shunt, "1");
+        const pBot = getSymbolPinSheetPosition(shunt, "2");
+        wires.push({ x1: pTop.x, y1: yTopBus, x2: pTop.x, y2: pTop.y });
+        wires.push({ x1: pBot.x, y1: pBot.y, x2: pBot.x, y2: yGndBus });
+        junctions.push({ x: pTop.x, y: yTopBus });
+        junctions.push({ x: pBot.x, y: yGndBus });
+      }
+
+      // U1 GND & EN (active low -> tie EN to GND bus for XL1509/LM2596 always-on)
+      wires.push({ x1: u1Gnd.x, y1: u1Gnd.y, x2: u1Gnd.x, y2: yGndBus });
+      junctions.push({ x: u1Gnd.x, y: yGndBus });
+      wires.push({ x1: u1En.x, y1: u1En.y, x2: u1En.x - 5.08, y2: u1En.y });
+      wires.push({ x1: u1En.x - 5.08, y1: u1En.y, x2: u1En.x - 5.08, y2: yGndBus });
+      junctions.push({ x: u1En.x - 5.08, y: yGndBus });
+
+      // 2. SW Node: U1.SW -> D2.K -> L1.1
+      const u1Sw = getSymbolPinSheetPosition(u1, "2");
+      const u1Fb = getSymbolPinSheetPosition(u1, "4");
+      if (l1) {
+        const l1L = getSymbolPinSheetPosition(l1, "1");
+        const l1R = getSymbolPinSheetPosition(l1, "2");
+        wires.push({ x1: u1Sw.x, y1: yTopBus, x2: l1L.x, y2: yTopBus });
+        labels.push({ name: "SW", x: roundMm(u1Sw.x + 5.08), y: yTopBus });
+
+        if (d2) {
+          const d2Top = getSymbolPinSheetPosition(d2, "1");
+          const d2Bot = getSymbolPinSheetPosition(d2, "2");
+          wires.push({ x1: d2Top.x, y1: yTopBus, x2: d2Top.x, y2: d2Top.y });
+          wires.push({ x1: d2Bot.x, y1: d2Bot.y, x2: d2Bot.x, y2: yGndBus });
+          junctions.push({ x: d2Top.x, y: yTopBus });
+          junctions.push({ x: d2Bot.x, y: yGndBus });
+        }
+
+        // 3. Output Rail (+5V_OUT): L1.2 -> C3, C4, LED, J2
+        const outEndX = j2 ? getSymbolPinSheetPosition(j2, "2").x : 254;
+        wires.push({ x1: l1R.x, y1: yTopBus, x2: outEndX, y2: yTopBus });
+        labels.push({
+          name: `+${plan.specs.outputVoltageV ?? 5}V_OUT`,
+          x: roundMm(l1R.x + 12.7),
+          y: yTopBus,
+        });
+
+        // Feedback routing
+        if (rFbTop && rFbBot) {
+          const rt1 = getSymbolPinSheetPosition(rFbTop, "1");
+          const rt2 = getSymbolPinSheetPosition(rFbTop, "2");
+          const rb1 = getSymbolPinSheetPosition(rFbBot, "1");
+          const rb2 = getSymbolPinSheetPosition(rFbBot, "2");
+          wires.push({ x1: rt1.x, y1: yTopBus, x2: rt1.x, y2: rt1.y });
+          wires.push({ x1: rt2.x, y1: rt2.y, x2: rb1.x, y2: rb1.y });
+          wires.push({ x1: rb2.x, y1: rb2.y, x2: rb2.x, y2: yGndBus });
+          junctions.push({ x: rt1.x, y: yTopBus });
+          junctions.push({ x: rb2.x, y: yGndBus });
+          const midFbY = roundMm((rt2.y + rb1.y) / 2);
+          junctions.push({ x: rt2.x, y: midFbY });
+          wires.push({ x1: u1Fb.x, y1: u1Fb.y, x2: rt2.x, y2: u1Fb.y });
+          wires.push({ x1: rt2.x, y1: u1Fb.y, x2: rt2.x, y2: midFbY });
+          labels.push({ name: "FB", x: roundMm(u1Fb.x + 12.7), y: u1Fb.y });
+        } else {
+          // Direct fixed-voltage feedback sense from output bus back to U1.FB
+          const senseX = 195.58;
+          wires.push({ x1: u1Fb.x, y1: u1Fb.y, x2: senseX, y2: u1Fb.y });
+          wires.push({ x1: senseX, y1: u1Fb.y, x2: senseX, y2: yTopBus });
+          junctions.push({ x: senseX, y: yTopBus });
+          labels.push({ name: "FB", x: roundMm(u1Fb.x + 12.7), y: u1Fb.y });
+        }
+
+        // Output capacitors C3, C4
+        for (const outCap of [c3, c4]) {
+          if (!outCap) continue;
+          const pTop = getSymbolPinSheetPosition(outCap, "1");
+          const pBot = getSymbolPinSheetPosition(outCap, "2");
+          wires.push({ x1: pTop.x, y1: yTopBus, x2: pTop.x, y2: pTop.y });
+          wires.push({ x1: pBot.x, y1: pBot.y, x2: pBot.x, y2: yGndBus });
+          junctions.push({ x: pTop.x, y: yTopBus });
+          junctions.push({ x: pBot.x, y: yGndBus });
+        }
+
+        // Power LED branch
+        if (rLed && dLed) {
+          const r1 = getSymbolPinSheetPosition(rLed, "1");
+          const r2 = getSymbolPinSheetPosition(rLed, "2");
+          const dA = getSymbolPinSheetPosition(dLed, "2");
+          const dK = getSymbolPinSheetPosition(dLed, "1");
+          wires.push({ x1: r1.x, y1: yTopBus, x2: r1.x, y2: r1.y });
+          wires.push({ x1: r2.x, y1: r2.y, x2: dA.x, y2: dA.y });
+          wires.push({ x1: dK.x, y1: dK.y, x2: dK.x, y2: yGndBus });
+          junctions.push({ x: r1.x, y: yTopBus });
+          junctions.push({ x: dK.x, y: yGndBus });
+        }
+
+        // Output connector GND pin to GND bus
+        if (j2) {
+          const j2Gnd = getSymbolPinSheetPosition(j2, "1");
+          wires.push({ x1: j2Gnd.x, y1: j2Gnd.y, x2: j2Gnd.x - 5.08, y2: j2Gnd.y });
+          wires.push({ x1: j2Gnd.x - 5.08, y1: j2Gnd.y, x2: j2Gnd.x - 5.08, y2: yGndBus });
+        }
+      }
+
+      // 4. Common Ground Bus + KiCad GND Power Symbol
+      const gndLeft = roundMm(j1Gnd.x + 5.08);
+      const gndRight = j2 ? roundMm(getSymbolPinSheetPosition(j2, "1").x - 5.08) : 246.38;
+      wires.push({ x1: gndLeft, y1: yGndBus, x2: gndRight, y2: yGndBus });
+      labels.push({ name: "GND", x: 147.32, y: yGndBus });
+      parts.push({
+        ref: "#PWR01",
+        value: "GND",
+        footprint: "",
+        lib: "power:GND",
+        x: 137.16,
+        y: yGndBus,
+        rotation: 0,
+      });
+    }
+  }
+
+  const now = Date.now();
+  const stageLabel =
+    stage === "frame"
+      ? "A4 frame & title block created"
+      : stage === "components"
+      ? `Placed ${parts.length} approved components onto A4 schematic`
+      : `Built complete wired KiCad schematic (${parts.length} symbols, ${wires.length} wire segments, ${labels.length} nets)`;
+
+  const stepLog = [
+    ...(sameProject && Array.isArray(existing.stepLog) ? existing.stepLog : []),
+    {
+      time: new Date(now).toLocaleTimeString("en-GB", { hour12: false }),
+      message: stageLabel,
+    },
+  ].slice(-24);
+
+  const state: KicadProjectState = {
+    id: sameProject ? existing.id : `kicad-proj-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    slug: plan.slug,
+    projectName: plan.projectName,
+    rootUuid,
+    projectDir,
+    proPath,
+    schPath,
+    pcbPath,
+    paper: "A4",
+    titleBlock,
+    parts,
+    wires,
+    junctions,
+    labels,
+    stepLog,
+    planPdfPath: plan.pdfPath,
+    createdAt: sameProject ? existing.createdAt : now,
+    updatedAt: now,
+  };
+
+  const schContent = renderKicadProjectSchematic(state);
+  if (!fs.existsSync(proPath)) {
+    fs.writeFileSync(proPath, buildMinimalKicadPro(plan.slug, rootUuid), "utf8");
+  }
+  fs.writeFileSync(schPath, schContent, "utf8");
+  if (!fs.existsSync(pcbPath)) {
+    fs.writeFileSync(pcbPath, buildMinimalKicadPcb("A4"), "utf8");
+  }
+  saveActiveKicadProject(state);
+
+  const summary = `${stageLabel} for "${plan.title}".`;
+  return {
+    project: state,
+    artifact: projectStateToArtifact(state, summary),
+    summary,
   };
 }
 

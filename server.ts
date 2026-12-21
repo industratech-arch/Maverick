@@ -32,6 +32,8 @@ import {
   triggerLocalHardware,
 } from "./server/services.ts";
 import {
+  buildKicadFromDesignPlan,
+  buildKicadProjectSvg,
   createKicadProject,
   generateFreecadMacro,
   generateKicadSchematic,
@@ -41,8 +43,15 @@ import {
   updateKicadProject,
   type FreecadTemplateId,
   type KicadComponentInput,
+  type KicadNetConnectionInput,
   type KicadTemplateId,
 } from "./server/engineering.ts";
+import {
+  createDesignPlan,
+  getActiveDesignPlan,
+  saveActiveDesignPlan,
+  updateDesignPlan,
+} from "./server/designPlan.ts";
 import {
   resolveAndDownloadPdf,
   resolveYouTubeVideo,
@@ -83,7 +92,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.3.3";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.0";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -161,9 +170,116 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "create_design_plan",
+    description:
+      "PHASE 1 OF CIRCUIT DESIGN (ALWAYS CALL THIS FIRST before KiCad when designing a new circuit!): Researches low-cost, high-availability China / LCSC / JLCPCB components online, calculates exact values & derated max ratings, creates an initial schematic parts list (NOT a final procurement BOM yet), draws a 2-page Engineering Design Plan PDF (Page 1: Specs, Calculations, Parts List, Review Questions; Page 2: A4 Vector Concept Schematic with nets & title block), and opens the PDF on the other screen for user review. After calling this, present a crisp summary and ask 1-2 clarifying questions before moving to KiCad.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectName: {
+          type: Type.STRING,
+          description: "Project name (e.g. 'DC to DC Converter 5V 1A').",
+        },
+        title: {
+          type: Type.STRING,
+          description: "Drawing title (e.g. '1A DC to DC Converter (8-30V to 5V)').",
+        },
+        description: {
+          type: Type.STRING,
+          description: "Design requirements, cost/robustness goals, or special notes.",
+        },
+        inputVoltageMinV: {
+          type: Type.NUMBER,
+          description: "Minimum DC input voltage in volts (e.g. 8).",
+        },
+        inputVoltageMaxV: {
+          type: Type.NUMBER,
+          description: "Maximum DC input voltage in volts (e.g. 30).",
+        },
+        outputVoltageV: {
+          type: Type.NUMBER,
+          description: "Target output voltage in volts (e.g. 5).",
+        },
+        outputCurrentA: {
+          type: Type.NUMBER,
+          description: "Target output current in amps (e.g. 1).",
+        },
+        packagePreference: {
+          type: Type.STRING,
+          description: "Component package preference: 'SMD', 'THT', or 'Mixed'. Defaults to 'SMD'.",
+        },
+        icChoice: {
+          type: Type.STRING,
+          description: "Optional preferred regulator IC (e.g. 'XL1509-5.0', 'LM2596S-5.0', 'TPS54302').",
+        },
+        includeProtection: {
+          type: Type.BOOLEAN,
+          description: "Include input resettable polyfuse and TVS surge clamp (default true).",
+        },
+        includeLed: {
+          type: Type.BOOLEAN,
+          description: "Include output power indicator LED (default true).",
+        },
+      },
+      required: ["projectName"],
+    },
+  },
+  {
+    name: "update_design_plan",
+    description:
+      "Updates, refines, or approves the CURRENT Phase-1 Engineering Design Plan PDF before moving to KiCad (e.g. switch SMD/THT, change IC, adjust voltage/current specs, add/remove protection or LED, or set approve=true when the user confirms the plan looks good). Recalculates ratings and refreshes the PDF on screen.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Updated title (optional)." },
+        inputVoltageMinV: { type: Type.NUMBER, description: "Updated min input V (optional)." },
+        inputVoltageMaxV: { type: Type.NUMBER, description: "Updated max input V (optional)." },
+        outputVoltageV: { type: Type.NUMBER, description: "Updated output V (optional)." },
+        outputCurrentA: { type: Type.NUMBER, description: "Updated output A (optional)." },
+        packagePreference: { type: Type.STRING, description: "'SMD', 'THT', or 'Mixed' (optional)." },
+        icChoice: { type: Type.STRING, description: "Switch buck IC (e.g. 'XL1509-5.0', 'LM2596S-5.0', 'TPS54302')." },
+        includeProtection: { type: Type.BOOLEAN, description: "Include/remove input fuse & TVS." },
+        includeLed: { type: Type.BOOLEAN, description: "Include/remove power indicator LED." },
+        changeNotes: { type: Type.STRING, description: "Any additional change notes to research & apply." },
+        approve: { type: Type.BOOLEAN, description: "Set true ONLY when the user approves the PDF plan and is ready to move into KiCad." },
+      },
+    },
+  },
+  {
+    name: "get_active_design_plan",
+    description:
+      "Reads the current Phase-1 Engineering Design Plan (status, specs, calculations, initial parts list, nets, open questions, and PDF path).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "build_kicad_from_plan",
+    description:
+      "PHASE 2 OF CIRCUIT DESIGN (call AFTER the user approves the PDF Design Plan!): Converts the approved Design Plan into a real, cleanly placed, orthogonally wired KiCad 8/9 schematic (.kicad_pro, .kicad_sch, .kicad_pcb) with A4 frame, title block, embedded symbols, pin-to-pin wires, junctions, and net labels — WITHOUT closing and reopening KiCad on every edit! Supports stage='frame', 'components', 'nets', or 'full' (default 'full').",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        stage: {
+          type: Type.STRING,
+          description: "Build stage: 'full' (frame + all components + all wired nets, default), 'frame', 'components', or 'nets'.",
+        },
+        openInKicad: {
+          type: Type.BOOLEAN,
+          description: "Set true to open KiCad once (if not already open) or refresh in-place via File->Revert without closing KiCad. Defaults to true for 'full'.",
+        },
+        forceReopen: {
+          type: Type.BOOLEAN,
+          description: "ONLY set true if the user explicitly asks to close and reopen KiCad. Default false (NEVER closes KiCad on edits!).",
+        },
+      },
+    },
+  },
+  {
     name: "create_kicad_project",
     description:
-      "Creates a NEW real KiCad 8/9 project folder (.kicad_pro, .kicad_sch with a crisp A4/A3 drawing frame & populated title block, and .kicad_pcb) inside the active Maverick workspace (KiCad/<project>/), tracks it as the active KiCad project, and opens/reloads it in ONE single KiCad Schematic Editor window on the other screen (never stacking duplicate KiCad windows!). ALWAYS use this when the user asks to start a new KiCad project, place an A4 frame, and label the title block (e.g. 'DC to DC Converter 5V 1A', 'Max 30V In, Output 5V 1A').",
+      "Creates a blank KiCad 8/9 project folder (.kicad_pro, .kicad_sch with A4 drawing frame & title block, .kicad_pcb) inside the active Maverick workspace when the user specifically wants a blank A4 sheet without a design plan. For full circuit designs, ALWAYS start with create_design_plan first! For ANY modification or component/net addition to an already-open KiCad project, NEVER call this — ALWAYS call update_kicad_project!",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -210,7 +326,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "update_kicad_project",
     description:
-      "Modifies the CURRENT active KiCad project in-place — updates the A4/sheet frame size or title block labels, OR adds/removes components incrementally step-by-step — overwrites the same .kicad_sch file, and cleanly reloads it in ONE single KiCad window (closing the old window first so duplicate windows never stack!). ALWAYS use this for any edit or component addition to the open KiCad project.",
+      "Modifies the CURRENT active KiCad schematic ON THE FLY in-place — updates title block/frame, places or removes components, OR wires nets between component pins (addNets) — preserving ALL existing parts and wires and NEVER closing/reopening KiCad automatically! Attempts gentle in-place KiCad File->Revert if KiCad is open and refreshes the live supervision preview immediately.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -248,17 +364,40 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         },
         addComponents: {
           type: Type.ARRAY,
-          description: "Optional list of components to place onto the active KiCad schematic.",
+          description: "Optional list of components to place onto the active KiCad schematic (appends to existing parts).",
           items: {
             type: Type.OBJECT,
             properties: {
               ref: { type: Type.STRING, description: "Optional designator like U1, L1, C1, D1, R1, J1." },
-              value: { type: Type.STRING, description: "Component value or part number (e.g. 'LM2596-5.0', '47uH', '100uF 50V', 'SS34')." },
-              type: { type: Type.STRING, description: "Component type hint: buck, regulator, inductor, schottky, diode, led, electrolytic, capacitor, resistor, fuse, terminal, connector, transistor, relay." },
+              value: { type: Type.STRING, description: "Component value or part number (e.g. 'XL1509-5.0', '47uH', '100uF 50V', 'SS34')." },
+              type: { type: Type.STRING, description: "Component type hint: buck, regulator, inductor, schottky, tvs, diode, led, electrolytic, capacitor, resistor, fuse, terminal, connector, transistor, relay." },
               footprint: { type: Type.STRING, description: "Optional KiCad footprint." },
               notes: { type: Type.STRING, description: "Optional short note." },
             },
             required: ["value"],
+          },
+        },
+        addNets: {
+          type: Type.ARRAY,
+          description: "Optional list of electrical nets to wire orthogonally between placed component pins on the active KiCad schematic.",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING, description: "Net name (e.g. '+VIN_PROT', 'SW', '+5V_OUT', 'GND')." },
+              connections: {
+                type: Type.ARRAY,
+                description: "Pins to wire together on this net.",
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    ref: { type: Type.STRING, description: "Component reference (e.g. 'U1', 'L1', 'D2')." },
+                    pin: { type: Type.STRING, description: "Pin number or name (e.g. '1', '2', 'VIN', 'SW', 'GND', 'FB')." },
+                  },
+                  required: ["ref"],
+                },
+              },
+            },
+            required: ["name", "connections"],
           },
         },
         removeRefs: {
@@ -270,13 +409,17 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
           type: Type.BOOLEAN,
           description: "Set true only if the user explicitly asks to clear all components back to a blank frame.",
         },
+        forceReopen: {
+          type: Type.BOOLEAN,
+          description: "ONLY set true if the user explicitly asks to close and reopen KiCad. Leave false (default) so KiCad is modified in-place without closing!",
+        },
       },
     },
   },
   {
     name: "get_active_kicad_project",
     description:
-      "Returns details of the currently active KiCad project (name, folder path, paper frame size, title block labels, and placed components).",
+      "Returns details of the currently active KiCad project (name, folder path, paper frame size, title block labels, placed components, and wired nets).",
     parameters: {
       type: Type.OBJECT,
       properties: {},
@@ -896,7 +1039,8 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
   "DASHBOARD & GLOBE COLOR LEGEND: Red still = standby/off/muted. Deep royal blue rotating = listening. Vivid yellow = speaking. Emerald green with radar scan sweep & orbital rings = thinking/executing a task. ALWAYS call get_dashboard_state when asked what is currently on the dashboard or screen, and ALWAYS call preview_globe_state when asked to show or preview a globe color/mode (e.g. 'show me your thinking globe' -> preview_globe_state(state='thinking'); 'back to normal' -> preview_globe_state(state='live')).",
   "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For KiCad: when the user asks to open KiCad and create a new project with a frame/title block (e.g. 'create a KiCad project DC to DC converter 5V 1A with an A4 frame labeled 1A DC to DC converter, max 30V in, output 5V 1A'), ALWAYS call create_kicad_project (setting projectName, title, paper='A4', comment1/comment2 with specs) — do NOT dump random parts unless they asked for components! For ANY follow-up change to the active KiCad project (updating title block text, changing paper size, or adding/removing components step-by-step), ALWAYS call update_kicad_project so Maverick edits the same project in-place and cleanly reloads ONE KiCad window without stacking duplicates (same rhythm as FreeCAD). (3) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (4) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (5) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (6) For YouTube videos, call play_youtube_video. (7) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
+  "ELECTRONICS & KICAD 2-PHASE WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick updates the schematic ON THE FLY without closing & reopening KiCad on every edit (only set forceReopen=true if the user explicitly asks to close and reopen KiCad).",
+  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 3 short natural sentences, no markdown, bullets, emojis, or asterisks, and ask clear questions whenever a design decision needs the user's input.",
 ].join(" ");
 
 interface LiveSession {
@@ -1706,6 +1850,144 @@ async function createApp() {
     }
   });
 
+  app.get("/api/engineering/plan/active", (_req, res) => {
+    const active = getActiveDesignPlan();
+    res.json({ ok: Boolean(active), plan: active });
+  });
+
+  app.post("/api/engineering/plan/create", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const plan = await createDesignPlan(ai, {
+        projectName: String(req.body?.projectName || "DC to DC Converter 5V 1A"),
+        title: typeof req.body?.title === "string" ? req.body.title : undefined,
+        description: typeof req.body?.description === "string" ? req.body.description : undefined,
+        inputVoltageMinV: req.body?.inputVoltageMinV != null ? Number(req.body.inputVoltageMinV) : undefined,
+        inputVoltageMaxV: req.body?.inputVoltageMaxV != null ? Number(req.body.inputVoltageMaxV) : undefined,
+        outputVoltageV: req.body?.outputVoltageV != null ? Number(req.body.outputVoltageV) : undefined,
+        outputCurrentA: req.body?.outputCurrentA != null ? Number(req.body.outputCurrentA) : undefined,
+        packagePreference:
+          req.body?.packagePreference === "THT" || req.body?.packagePreference === "Mixed"
+            ? req.body.packagePreference
+            : "SMD",
+        icChoice: typeof req.body?.icChoice === "string" ? req.body.icChoice : undefined,
+        includeProtection:
+          typeof req.body?.includeProtection === "boolean" ? req.body.includeProtection : undefined,
+        includeLed: typeof req.body?.includeLed === "boolean" ? req.body.includeLed : undefined,
+      });
+
+      let openMsg = `Generated 2-page design plan PDF: ${path.basename(plan.pdfPath)}.`;
+      if (req.body?.openPdf !== false && isDesktopModeEnabled()) {
+        const opened = await openLocalPdf(plan.pdfPath);
+        if (opened.message) openMsg = opened.message;
+      }
+
+      res.json({ ok: true, message: openMsg, plan });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not create engineering design plan.",
+      });
+    }
+  });
+
+  app.post("/api/engineering/plan/update", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const updated = await updateDesignPlan(ai, {
+        title: typeof req.body?.title === "string" ? req.body.title : undefined,
+        inputVoltageMinV: req.body?.inputVoltageMinV != null ? Number(req.body.inputVoltageMinV) : undefined,
+        inputVoltageMaxV: req.body?.inputVoltageMaxV != null ? Number(req.body.inputVoltageMaxV) : undefined,
+        outputVoltageV: req.body?.outputVoltageV != null ? Number(req.body.outputVoltageV) : undefined,
+        outputCurrentA: req.body?.outputCurrentA != null ? Number(req.body.outputCurrentA) : undefined,
+        packagePreference:
+          req.body?.packagePreference === "SMD" ||
+          req.body?.packagePreference === "THT" ||
+          req.body?.packagePreference === "Mixed"
+            ? req.body.packagePreference
+            : undefined,
+        icChoice: typeof req.body?.icChoice === "string" ? req.body.icChoice : undefined,
+        includeProtection:
+          typeof req.body?.includeProtection === "boolean" ? req.body.includeProtection : undefined,
+        includeLed: typeof req.body?.includeLed === "boolean" ? req.body.includeLed : undefined,
+        changeNotes: typeof req.body?.changeNotes === "string" ? req.body.changeNotes : undefined,
+        approve: Boolean(req.body?.approve),
+      });
+      if (!updated.ok || !updated.plan) {
+        res.status(400).json({ ok: false, error: updated.message });
+        return;
+      }
+      if (req.body?.openPdf !== false && isDesktopModeEnabled()) {
+        await openLocalPdf(updated.plan.pdfPath);
+      }
+      res.json({ ok: true, message: updated.message, plan: updated.plan });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not update design plan.",
+      });
+    }
+  });
+
+  app.post("/api/engineering/kicad/from-plan", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const plan = getActiveDesignPlan();
+      if (!plan) {
+        res.status(400).json({ ok: false, error: "No active design plan found. Create a design plan first." });
+        return;
+      }
+      const stageRaw = String(req.body?.stage || "full").toLowerCase();
+      const stage =
+        stageRaw === "frame" || stageRaw === "components" || stageRaw === "nets"
+          ? stageRaw
+          : "full";
+      const built = buildKicadFromDesignPlan(plan, stage);
+      if (stage === "full" || stage === "nets") {
+        plan.status = "built_in_kicad";
+        saveActiveDesignPlan(plan);
+      }
+
+      let openResult = { ok: true, executed: false, message: built.summary };
+      if (req.body?.openInKicad !== false && isDesktopModeEnabled()) {
+        openResult = await openOrReloadKicadProject(built.project.schPath, built.project.proPath, {
+          forceReopen: Boolean(req.body?.forceReopen),
+          openIfClosed: stage === "full" || Boolean(req.body?.openInKicad),
+        });
+      }
+      res.json({
+        ok: openResult.ok,
+        executed: openResult.executed,
+        message: `${built.summary} ${openResult.message}`.trim(),
+        project: built.project,
+        artifact: built.artifact,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not build KiCad schematic from plan.",
+      });
+    }
+  });
+
+  app.get("/api/engineering/kicad/live-data", (_req, res) => {
+    const project = getActiveKicadProject();
+    const plan = getActiveDesignPlan();
+    res.json({
+      ok: Boolean(project || plan),
+      plan,
+      project,
+      svg: project ? buildKicadProjectSvg(project) : null,
+      updatedAt: Math.max(project?.updatedAt || 0, plan?.updatedAt || 0),
+    });
+  });
+
   app.get("/api/engineering/kicad/active", (_req, res) => {
     const active = getActiveKicadProject();
     res.json({ ok: Boolean(active), active });
@@ -1737,7 +2019,9 @@ async function createApp() {
         message: `Created KiCad project "${project.projectName}" (${project.paper}).`,
       };
       if (openInApp && isDesktopModeEnabled()) {
-        openResult = await openOrReloadKicadProject(project.schPath, project.proPath);
+        openResult = await openOrReloadKicadProject(project.schPath, project.proPath, {
+          forceReopen: Boolean(req.body?.forceReopen),
+        });
       }
 
       res.json({
@@ -1773,6 +2057,9 @@ async function createApp() {
         addComponents: Array.isArray(req.body?.addComponents)
           ? (req.body.addComponents as KicadComponentInput[])
           : undefined,
+        addNets: Array.isArray(req.body?.addNets)
+          ? (req.body.addNets as KicadNetConnectionInput[])
+          : undefined,
         removeRefs: Array.isArray(req.body?.removeRefs)
           ? req.body.removeRefs.map((r: unknown) => String(r))
           : undefined,
@@ -1792,7 +2079,8 @@ async function createApp() {
       if (openInApp && isDesktopModeEnabled()) {
         openResult = await openOrReloadKicadProject(
           updated.project.schPath,
-          updated.project.proPath
+          updated.project.proPath,
+          { forceReopen: Boolean(req.body?.forceReopen), openIfClosed: false }
         );
       }
 
@@ -2673,6 +2961,247 @@ async function createApp() {
                         };
                       }
 
+                      if (call.name === "create_design_plan") {
+                        const projectName = String(
+                          args.projectName ?? args.title ?? "DC to DC Converter 5V 1A"
+                        ).trim();
+                        const plan = await createDesignPlan(ai, {
+                          projectName,
+                          title: args.title ? String(args.title) : undefined,
+                          description: args.description ? String(args.description) : undefined,
+                          inputVoltageMinV:
+                            args.inputVoltageMinV != null ? Number(args.inputVoltageMinV) : undefined,
+                          inputVoltageMaxV:
+                            args.inputVoltageMaxV != null ? Number(args.inputVoltageMaxV) : undefined,
+                          outputVoltageV:
+                            args.outputVoltageV != null ? Number(args.outputVoltageV) : undefined,
+                          outputCurrentA:
+                            args.outputCurrentA != null ? Number(args.outputCurrentA) : undefined,
+                          packagePreference:
+                            args.packagePreference === "THT" || args.packagePreference === "Mixed"
+                              ? (args.packagePreference as "THT" | "Mixed")
+                              : "SMD",
+                          icChoice: args.icChoice ? String(args.icChoice) : undefined,
+                          includeProtection:
+                            typeof args.includeProtection === "boolean"
+                              ? args.includeProtection
+                              : undefined,
+                          includeLed:
+                            typeof args.includeLed === "boolean" ? args.includeLed : undefined,
+                        });
+
+                        let openOk = true;
+                        let openExecuted = false;
+                        let openNote = `Created 2-page Engineering Design Plan PDF (${path.basename(plan.pdfPath)}).`;
+                        if (isDesktopModeEnabled()) {
+                          const opened = await openLocalPdf(plan.pdfPath);
+                          openOk = opened.ok;
+                          openExecuted = opened.executed;
+                          openNote = opened.executed
+                            ? `Opened ${path.basename(plan.pdfPath)} on your other screen for review.`
+                            : opened.message;
+                        }
+
+                        emitAction(
+                          "create_design_plan",
+                          path.basename(plan.pdfPath),
+                          openOk,
+                          openExecuted,
+                          openNote
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            executed: openExecuted,
+                            status: plan.status,
+                            title: plan.title,
+                            topology: plan.topology,
+                            pdfPath: plan.pdfPath,
+                            specs: plan.specs,
+                            calculations: plan.calculations,
+                            partsCount: plan.parts.length,
+                            keyParts: plan.parts.map(
+                              (p) => `${p.ref} ${p.partNumber} (${p.package}, ${p.ratings}, LCSC ${p.lcscPart || "China"} ${p.approxUsd || ""})`
+                            ),
+                            openQuestions: plan.openQuestions,
+                            result: `${openNote} Review the PDF plan and answer the open questions before approving it for KiCad.`,
+                          },
+                        };
+                      }
+
+                      if (call.name === "update_design_plan") {
+                        const updated = await updateDesignPlan(ai, {
+                          title: args.title ? String(args.title) : undefined,
+                          inputVoltageMinV:
+                            args.inputVoltageMinV != null ? Number(args.inputVoltageMinV) : undefined,
+                          inputVoltageMaxV:
+                            args.inputVoltageMaxV != null ? Number(args.inputVoltageMaxV) : undefined,
+                          outputVoltageV:
+                            args.outputVoltageV != null ? Number(args.outputVoltageV) : undefined,
+                          outputCurrentA:
+                            args.outputCurrentA != null ? Number(args.outputCurrentA) : undefined,
+                          packagePreference:
+                            args.packagePreference === "SMD" ||
+                            args.packagePreference === "THT" ||
+                            args.packagePreference === "Mixed"
+                              ? (args.packagePreference as "SMD" | "THT" | "Mixed")
+                              : undefined,
+                          icChoice: args.icChoice ? String(args.icChoice) : undefined,
+                          includeProtection:
+                            typeof args.includeProtection === "boolean"
+                              ? args.includeProtection
+                              : undefined,
+                          includeLed:
+                            typeof args.includeLed === "boolean" ? args.includeLed : undefined,
+                          changeNotes: args.changeNotes ? String(args.changeNotes) : undefined,
+                          approve: Boolean(args.approve),
+                        });
+
+                        if (!updated.ok || !updated.plan) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: { ok: false, result: updated.message },
+                          };
+                        }
+
+                        let openExecuted = false;
+                        if (isDesktopModeEnabled()) {
+                          const opened = await openLocalPdf(updated.plan.pdfPath);
+                          openExecuted = opened.executed;
+                        }
+                        emitAction(
+                          "update_design_plan",
+                          path.basename(updated.plan.pdfPath),
+                          true,
+                          openExecuted,
+                          updated.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            executed: openExecuted,
+                            status: updated.plan.status,
+                            revision: updated.plan.revision,
+                            pdfPath: updated.plan.pdfPath,
+                            partsCount: updated.plan.parts.length,
+                            openQuestions: updated.plan.openQuestions,
+                            result: updated.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "get_active_design_plan") {
+                        const plan = getActiveDesignPlan();
+                        if (!plan) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              hasActivePlan: false,
+                              result: "No active engineering design plan yet. Call create_design_plan first.",
+                            },
+                          };
+                        }
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            hasActivePlan: true,
+                            title: plan.title,
+                            status: plan.status,
+                            revision: plan.revision,
+                            topology: plan.topology,
+                            pdfPath: plan.pdfPath,
+                            specs: plan.specs,
+                            partsCount: plan.parts.length,
+                            netsCount: plan.nets.length,
+                            openQuestions: plan.openQuestions,
+                          },
+                        };
+                      }
+
+                      if (call.name === "build_kicad_from_plan") {
+                        const plan = getActiveDesignPlan();
+                        if (!plan) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              result: "No active design plan yet. Create and review the PDF design plan first.",
+                            },
+                          };
+                        }
+                        const stageRaw = String(args.stage ?? "full").toLowerCase();
+                        const stage =
+                          stageRaw === "frame" || stageRaw === "components" || stageRaw === "nets"
+                            ? stageRaw
+                            : "full";
+                        const built = buildKicadFromDesignPlan(plan, stage);
+                        if (stage === "full" || stage === "nets") {
+                          plan.status = "built_in_kicad";
+                          saveActiveDesignPlan(plan);
+                        }
+
+                        const wantOpen =
+                          typeof args.openInKicad === "boolean"
+                            ? args.openInKicad
+                            : stage === "full" || stage === "nets";
+                        let openOk = true;
+                        let openExecuted = false;
+                        let openNote = built.summary;
+                        if (wantOpen && isDesktopModeEnabled()) {
+                          const launched = await openOrReloadKicadProject(
+                            built.project.schPath,
+                            built.project.proPath,
+                            {
+                              forceReopen: Boolean(args.forceReopen),
+                              openIfClosed: wantOpen,
+                            }
+                          );
+                          openOk = launched.ok;
+                          openExecuted = launched.executed;
+                          openNote = `${built.summary} ${launched.message}`.trim();
+                        }
+
+                        sendJson(clientWs, {
+                          type: "engineeringArtifact",
+                          kind: "kicad",
+                          artifact: built.artifact,
+                        });
+                        emitAction(
+                          "build_kicad_from_plan",
+                          `${built.project.slug}.kicad_sch`,
+                          openOk,
+                          openExecuted,
+                          openNote
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: openOk,
+                            executed: openExecuted,
+                            stage,
+                            projectName: built.project.projectName,
+                            schPath: built.project.schPath,
+                            proPath: built.project.proPath,
+                            componentCount: built.project.parts.length,
+                            wireCount: built.project.wires.length,
+                            netCount: built.project.labels.length,
+                            summary: built.summary,
+                            result: openNote,
+                          },
+                        };
+                      }
+
                       if (call.name === "get_active_kicad_project") {
                         const active = getActiveKicadProject();
                         if (!active) {
@@ -2682,7 +3211,7 @@ async function createApp() {
                             response: {
                               ok: false,
                               hasActiveProject: false,
-                              result: "No active KiCad project yet. Ask Maverick to create a KiCad project first.",
+                              result: "No active KiCad project yet. Start with create_design_plan or create_kicad_project.",
                             },
                           };
                         }
@@ -2699,6 +3228,8 @@ async function createApp() {
                             schPath: active.schPath,
                             proPath: active.proPath,
                             componentCount: active.parts.length,
+                            wireCount: active.wires.length,
+                            netLabels: active.labels.map((l) => l.name),
                             components: active.parts.map((p) => `${p.ref}: ${p.value}`),
                           },
                         };
@@ -2726,7 +3257,8 @@ async function createApp() {
                         if (isDesktopModeEnabled()) {
                           const launched = await openOrReloadKicadProject(
                             project.schPath,
-                            project.proPath
+                            project.proPath,
+                            { forceReopen: false, openIfClosed: true }
                           );
                           openOk = launched.ok;
                           openExecuted = launched.executed;
@@ -2768,6 +3300,9 @@ async function createApp() {
                         const addComponents = Array.isArray(args.addComponents)
                           ? (args.addComponents as KicadComponentInput[])
                           : undefined;
+                        const addNets = Array.isArray(args.addNets)
+                          ? (args.addNets as KicadNetConnectionInput[])
+                          : undefined;
                         const removeRefs = Array.isArray(args.removeRefs)
                           ? (args.removeRefs as unknown[]).map((r) => String(r))
                           : undefined;
@@ -2785,6 +3320,7 @@ async function createApp() {
                           comment4:
                             typeof args.comment4 === "string" ? args.comment4 : undefined,
                           addComponents,
+                          addNets,
                           removeRefs,
                           clearComponents: Boolean(args.clearComponents),
                         });
@@ -2814,7 +3350,11 @@ async function createApp() {
                         if (isDesktopModeEnabled()) {
                           const launched = await openOrReloadKicadProject(
                             updated.project.schPath,
-                            updated.project.proPath
+                            updated.project.proPath,
+                            {
+                              forceReopen: Boolean(args.forceReopen),
+                              openIfClosed: false,
+                            }
                           );
                           openOk = launched.ok;
                           openExecuted = launched.executed;
@@ -2844,6 +3384,8 @@ async function createApp() {
                             titleBlock: updated.project.titleBlock,
                             schPath: updated.project.schPath,
                             componentCount: updated.project.parts.length,
+                            wireCount: updated.project.wires.length,
+                            netCount: updated.project.labels.length,
                             summary: updated.artifact.summary,
                             result: openNote,
                           },
