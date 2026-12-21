@@ -8,6 +8,7 @@ import {
 import type {
   DesktopActionLog,
   FreecadArtifact,
+  GoogleTaskRecord,
   KicadArtifact,
   SearchEntry,
   TranscriptEntry,
@@ -58,6 +59,7 @@ interface ServerEvent {
     | "usage"
     | "weatherUpdate"
     | "searchUpdate"
+    | "googleTasksUpdate"
     | "engineeringArtifact"
     | "closed"
     | "error";
@@ -71,6 +73,7 @@ interface ServerEvent {
   usage?: TurnUsage;
   weather?: WeatherData;
   search?: SearchEntry;
+  tasks?: GoogleTaskRecord[];
   kind?: "kicad" | "freecad";
   artifact?: KicadArtifact | FreecadArtifact;
 }
@@ -85,6 +88,7 @@ interface UseLiveVoiceOptions {
   onUsage?: (usage: TurnUsage) => void;
   onWeatherUpdate?: (weather: WeatherData) => void;
   onSearchUpdate?: (search: SearchEntry) => void;
+  onGoogleTasksUpdate?: (tasks: GoogleTaskRecord[]) => void;
   onEngineeringArtifact?: (
     kind: "kicad" | "freecad",
     artifact: KicadArtifact | FreecadArtifact
@@ -101,6 +105,7 @@ export function useLiveVoice({
   onUsage,
   onWeatherUpdate,
   onSearchUpdate,
+  onGoogleTasksUpdate,
   onEngineeringArtifact,
 }: UseLiveVoiceOptions) {
   const [state, setState] = useState<VoiceState>("idle");
@@ -136,6 +141,7 @@ export function useLiveVoice({
   const onUsageRef = useRef(onUsage);
   const onWeatherUpdateRef = useRef(onWeatherUpdate);
   const onSearchUpdateRef = useRef(onSearchUpdate);
+  const onGoogleTasksUpdateRef = useRef(onGoogleTasksUpdate);
   const onEngineeringArtifactRef = useRef(onEngineeringArtifact);
   const onHudModeCommandRef = useRef(onHudModeCommand);
   const onCheckUpdatesCommandRef = useRef(onCheckUpdatesCommand);
@@ -150,6 +156,9 @@ export function useLiveVoice({
   useEffect(() => {
     onSearchUpdateRef.current = onSearchUpdate;
   }, [onSearchUpdate]);
+  useEffect(() => {
+    onGoogleTasksUpdateRef.current = onGoogleTasksUpdate;
+  }, [onGoogleTasksUpdate]);
   useEffect(() => {
     onEngineeringArtifactRef.current = onEngineeringArtifact;
   }, [onEngineeringArtifact]);
@@ -558,6 +567,11 @@ export function useLiveVoice({
 
         if (msg.type === "searchUpdate" && msg.search) {
           onSearchUpdateRef.current?.(msg.search);
+          return;
+        }
+
+        if (msg.type === "googleTasksUpdate" && Array.isArray(msg.tasks)) {
+          onGoogleTasksUpdateRef.current?.(msg.tasks);
           return;
         }
 

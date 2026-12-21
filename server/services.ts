@@ -4,6 +4,7 @@ import type { GoogleGenAI } from "@google/genai";
 export interface WeatherResult {
   location: string;
   country?: string;
+  timezone?: string;
   temperatureC: number;
   feelsLikeC: number;
   humidity: number;
@@ -87,7 +88,7 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 8000): Promise<unkn
 }
 
 export async function getLiveWeather(cityInput?: string): Promise<WeatherResult> {
-  const queryCity = (cityInput || "Johannesburg").trim().slice(0, 80);
+  const queryCity = (cityInput || "Durban").trim().slice(0, 80);
 
   const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
     queryCity
@@ -132,6 +133,7 @@ export async function getLiveWeather(cityInput?: string): Promise<WeatherResult>
       weather_code?: number[];
     };
     utc_offset_seconds?: number;
+    timezone?: string;
   };
 
   if (!data.current) {
@@ -166,6 +168,7 @@ export async function getLiveWeather(cityInput?: string): Promise<WeatherResult>
   return {
     location: label,
     country: place.country,
+    timezone: data.timezone || "Africa/Johannesburg",
     temperatureC: Math.round(data.current.temperature_2m * 10) / 10,
     feelsLikeC: Math.round(data.current.apparent_temperature * 10) / 10,
     humidity: Math.round(data.current.relative_humidity_2m),

@@ -8,6 +8,7 @@ import { useUsageTracker } from "./hooks/useUsageTracker";
 import type {
   DesktopStatus,
   FreecadArtifact,
+  GoogleTaskRecord,
   KicadArtifact,
   SearchEntry,
   SystemMetrics,
@@ -17,6 +18,7 @@ import type { DesktopDisplaysState } from "./global";
 
 type HudMode =
   | "standby"
+  | "tasks"
   | "kicad"
   | "freecad"
   | "weather"
@@ -26,6 +28,7 @@ type HudMode =
 
 const VALID_HUD_MODES = new Set<HudMode>([
   "standby",
+  "tasks",
   "kicad",
   "freecad",
   "weather",
@@ -34,8 +37,10 @@ const VALID_HUD_MODES = new Set<HudMode>([
   "tokens",
 ]);
 
-const CITY_STORAGE_KEY = "maverick_weather_city_v2";
-const DEFAULT_CITY = "Johannesburg";
+const CITY_STORAGE_KEY = "maverick_weather_city_v3";
+const GOOGLE_TASKS_STORAGE_KEY = "maverick_google_tasks_v1";
+const DEFAULT_CITY = "Durban";
+const DEFAULT_TIMEZONE = "Africa/Johannesburg";
 
 function svgToDataUri(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
@@ -62,23 +67,67 @@ function formatUptime(seconds: number): string {
   return `${h}H ${m}M`;
 }
 
-function formatClock(date: Date): { time: string; period: string } {
-  const hours24 = date.getHours();
-  const period = hours24 >= 12 ? "PM" : "AM";
-  const hours12 = hours24 % 12 || 12;
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  return { time: `${hours12}:${minutes}`, period };
+function formatClock(
+  date: Date,
+  timeZone: string
+): { time: string; period: string } {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).formatToParts(date);
+    const hour = parts.find((p) => p.type === "hour")?.value ?? "12";
+    const minute = parts.find((p) => p.type === "minute")?.value ?? "00";
+    const period = (parts.find((p) => p.type === "dayPeriod")?.value ?? "AM").toUpperCase();
+    return { time: `${hour}:${minute}`, period };
+  } catch {
+    const hours24 = date.getHours();
+    const period = hours24 >= 12 ? "PM" : "AM";
+    const hours12 = hours24 % 12 || 12;
+    const minutes = String(date.getMinutes()).padStart(2, "0");
+    return { time: `${hours12}:${minutes}`, period };
+  }
 }
 
-function formatDateUpper(date: Date): string {
-  return date
-    .toLocaleDateString([], {
+function formatDateUpper(date: Date, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone,
       weekday: "long",
       month: "long",
       day: "numeric",
       year: "numeric",
     })
-    .toUpperCase();
+      .format(date)
+      .toUpperCase();
+  } catch {
+    return date
+      .toLocaleDateString([], {
+        weekday: "long",
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+      })
+      .toUpperCase();
+  }
+}
+
+function formatShortTime(timestamp: number, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(new Date(timestamp));
+  } catch {
+    const d = new Date(timestamp);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(
+      d.getMinutes()
+    ).padStart(2, "0")}`;
+  }
 }
 
 function triggerDownload(filename: string, content: string, mime: string) {
@@ -155,6 +204,16 @@ export default function App() {
   const [weather, setWeather] = useState<WeatherData | null>(null);
   const [systemMetrics, setSystemMetrics] = useState<SystemMetrics | null>(null);
   const [searches, setSearches] = useState<SearchEntry[]>([]);
+  const [googleTasks, setGoogleTasks] = useState<GoogleTaskRecord[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(GOOGLE_TASKS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? (parsed as GoogleTaskRecord[]).slice(0, 30) : [];
+    } catch {
+      return [];
+    }
+  });
   const [kicadArtifacts, setKicadArtifacts] = useState<KicadArtifact[]>([]);
   const [freecadArtifacts, setFreecadArtifacts] = useState<FreecadArtifact[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
@@ -225,6 +284,23 @@ export default function App() {
           setDesktopStatus(data);
           if (data.appVersion) {
             setAppVersion((prev) => prev || data.appVersion || null);
+          }
+        }
+      })
+      .catch(() => {});
+
+    fetch("/api/google/tasks")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { tasks?: GoogleTaskRecord[] } | null) => {
+        if (active && Array.isArray(data?.tasks)) {
+          setGoogleTasks(data.tasks);
+          try {
+            window.localStorage.setItem(
+              GOOGLE_TASKS_STORAGE_KEY,
+              JSON.stringify(data.tasks)
+            );
+          } catch {
+            // Ignore storage errors.
           }
         }
       })
@@ -305,6 +381,56 @@ export default function App() {
     },
     [showNotice]
   );
+
+  const handleGoogleTasksUpdate = useCallback((tasks: GoogleTaskRecord[]) => {
+    setGoogleTasks(tasks);
+    try {
+      window.localStorage.setItem(GOOGLE_TASKS_STORAGE_KEY, JSON.stringify(tasks));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, []);
+
+  const handleOpenGoogleTask = useCallback(
+    async (task: GoogleTaskRecord, asPdf = false) => {
+      try {
+        const res = await fetch("/api/google/tasks/open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: task.id, asPdf }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          tasks?: GoogleTaskRecord[];
+          message?: string;
+        };
+        if (Array.isArray(data.tasks)) {
+          handleGoogleTasksUpdate(data.tasks);
+        }
+        showNotice(
+          (
+            data.message ||
+            `${asPdf ? "PDF" : task.kind.toUpperCase()} · ${task.label}`
+          ).toUpperCase()
+        );
+      } catch {
+        showNotice("COULD NOT REOPEN GOOGLE TASK");
+      }
+    },
+    [handleGoogleTasksUpdate, showNotice]
+  );
+
+  const handleClearGoogleTasks = useCallback(async () => {
+    try {
+      const res = await fetch("/api/google/tasks", { method: "DELETE" });
+      if (res.ok) {
+        handleGoogleTasksUpdate([]);
+        showNotice("GOOGLE TASK HISTORY CLEARED");
+      }
+    } catch {
+      showNotice("COULD NOT CLEAR TASK HISTORY");
+    }
+  }, [handleGoogleTasksUpdate, showNotice]);
 
   const handleEngineeringArtifact = useCallback(
     (kind: "kicad" | "freecad", artifact: KicadArtifact | FreecadArtifact) => {
@@ -401,6 +527,7 @@ export default function App() {
     onUsage: usageTracker.recordUsage,
     onWeatherUpdate: handleWeatherUpdate,
     onSearchUpdate: handleSearchUpdate,
+    onGoogleTasksUpdate: handleGoogleTasksUpdate,
     onEngineeringArtifact: handleEngineeringArtifact,
   });
 
@@ -512,7 +639,8 @@ export default function App() {
   }, [handleOrbActivate, voice]);
 
   const isSpeaking = voice.state === "speaking";
-  const clock = formatClock(now);
+  const activeTimeZone = weather?.timezone || DEFAULT_TIMEZONE;
+  const clock = formatClock(now, activeTimeZone);
   const accentText = isSpeaking ? "text-[#D49490]" : "text-[#70D9F5]";
   const dimText = isSpeaking ? "text-[#9C6C69]" : "text-[#4E8099]";
   const bracketColor = isSpeaking
@@ -551,15 +679,7 @@ export default function App() {
   const latestKicad = kicadArtifacts[0] ?? null;
   const latestFreecad = freecadArtifacts[0] ?? null;
   const latestSearch = searches[0] ?? null;
-
-  const kicadInstalled = Boolean(
-    desktopStatus?.apps.some((a) => a.id === "kicad" || /kicad/i.test(a.name))
-  );
-  const freecadInstalled = Boolean(
-    desktopStatus?.apps.some(
-      (a) => a.id === "freecad" || /freecad/i.test(a.name)
-    )
-  );
+  const latestGoogleTask = googleTasks[0] ?? null;
 
   const locationLabel = weather
     ? `${weather.location.split(",")[0].trim()}${
@@ -655,58 +775,61 @@ export default function App() {
             <dd className="text-[#D8EEFA]">{audioInStatus}</dd>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <dt className={dimText}>KICAD</dt>
-            <dd className="text-[#D8EEFA]">
-              {kicadArtifacts.length > 0
-                ? `${kicadArtifacts.length} READY`
-                : kicadInstalled
-                ? "LINKED"
-                : "STANDBY"}
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <dt className={dimText}>FREECAD</dt>
-            <dd className="text-[#D8EEFA]">
-              {freecadArtifacts.length > 0
-                ? `${freecadArtifacts.length} READY`
-                : freecadInstalled
-                ? "LINKED"
-                : "STANDBY"}
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-2">
             <dt className={dimText}>TOKENS</dt>
             <dd className="text-[#D8EEFA]">
               {usageTracker.sessionTotals.totalTokens.toLocaleString()}
             </dd>
           </div>
-          {displayState && displayState.displays.length > 1 && (
-            <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#4EC6EA]/15">
-              <dt className={dimText}>SCREEN</dt>
-              <dd className="flex items-center gap-1.5">
-                {displayState.displays.map((d) => {
-                  const active = d.index === displayState.activeDisplayIndex;
-                  return (
-                    <button
-                      key={d.id}
-                      type="button"
-                      onClick={() => handleMoveScreenCommand(d.index)}
-                      title={`Run Maverick on Screen ${d.index} (${d.width}×${d.height})`}
-                      className={`px-1.5 py-0.5 text-[10px] leading-none border cursor-pointer transition-colors ${
-                        active
-                          ? isSpeaking
-                            ? "border-[#C97A76] text-[#F0C2BE] bg-[#2D1719]"
-                            : "border-[#70D9F5] text-[#EAF5FC] bg-[#0D2434]"
-                          : "border-[#214056] text-[#5F8BA3] hover:text-[#D8EEFA]"
-                      }`}
-                    >
-                      {d.index}
-                    </button>
-                  );
-                })}
-              </dd>
-            </div>
-          )}
+          {(() => {
+            const screens =
+              displayState && displayState.displays.length > 1
+                ? displayState.displays
+                : [
+                    { index: 1, id: 1, width: 1920, height: 1080, isPrimary: true },
+                    { index: 2, id: 2, width: 1920, height: 1080, isPrimary: false },
+                  ];
+            const activeIdx =
+              displayState && displayState.displays.length > 1
+                ? displayState.activeDisplayIndex
+                : 1;
+            const workIdx =
+              displayState && displayState.displays.length > 1
+                ? displayState.workDisplayIndex
+                : 2;
+            return (
+              <>
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#4EC6EA]/15">
+                  <dt className={dimText}>GLOBE</dt>
+                  <dd className="flex items-center gap-1.5">
+                    {screens.map((d) => {
+                      const active = d.index === activeIdx;
+                      return (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => handleMoveScreenCommand(d.index)}
+                          title={`Keep Maverick globe on Screen ${d.index} (${d.width}×${d.height})`}
+                          className={`px-1.5 py-0.5 text-[10px] leading-none border cursor-pointer transition-colors ${
+                            active
+                              ? isSpeaking
+                                ? "border-[#C97A76] text-[#F0C2BE] bg-[#2D1719]"
+                                : "border-[#70D9F5] text-[#EAF5FC] bg-[#0D2434]"
+                              : "border-[#214056] text-[#5F8BA3] hover:text-[#D8EEFA]"
+                          }`}
+                        >
+                          S{d.index}
+                        </button>
+                      );
+                    })}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className={dimText}>TASKS</dt>
+                  <dd className="text-[#D8EEFA]">SCREEN {workIdx}</dd>
+                </div>
+              </>
+            );
+          })()}
         </dl>
       </aside>
 
@@ -749,6 +872,79 @@ export default function App() {
         </div>
       </aside>
 
+      {/* Bottom-Right: EXECUTABLE FUNCTIONS (starting with Google Chrome) */}
+      <aside
+        className={`hidden md:block absolute bottom-6 right-6 z-20 w-[206px] xl:w-[228px] px-4 py-3 hud-frame ${
+          isSpeaking ? "hud-frame-speaking" : ""
+        }`}
+      >
+        <p
+          className={`font-mono text-[10px] tracking-[0.2em] pb-2 mb-2 border-b ${
+            isSpeaking
+              ? "text-[#C79491] border-[#C97A76]/25"
+              : "text-[#6EA8C2] border-[#4EC6EA]/20"
+          }`}
+        >
+          EXECUTABLE FUNCTIONS
+        </p>
+        <dl className="space-y-1 font-mono text-[10px] tracking-[0.12em] tabular-nums">
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>CHROME</dt>
+            <dd className={accentText}>ACTIVE</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>SEARCH</dt>
+            <dd className="text-[#D8EEFA]">READY</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>PDF DOCS</dt>
+            <dd className="text-[#D8EEFA]">READY</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>HISTORY</dt>
+            <dd>
+              <button
+                type="button"
+                onClick={() => setHudMode("tasks")}
+                className="text-[#70D9F5] hover:text-[#EAF5FC] transition-colors cursor-pointer"
+                title="View previous Google Chrome tasks"
+              >
+                {googleTasks.length} {googleTasks.length === 1 ? "TASK" : "TASKS"}
+              </button>
+            </dd>
+          </div>
+        </dl>
+        <div
+          className={`mt-2.5 pt-2 border-t ${
+            isSpeaking ? "border-[#C97A76]/20" : "border-[#4EC6EA]/15"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 font-mono text-[9px] tracking-[0.16em]">
+            <span className={dimText}>LAST TASK</span>
+            {latestGoogleTask ? (
+              <span className={accentText}>
+                {latestGoogleTask.kind.toUpperCase()} ·{" "}
+                {formatShortTime(latestGoogleTask.timestamp, activeTimeZone)}
+              </span>
+            ) : null}
+          </div>
+          {latestGoogleTask ? (
+            <button
+              type="button"
+              onClick={() => void handleOpenGoogleTask(latestGoogleTask)}
+              title={`Reopen ${latestGoogleTask.label} in Google Chrome`}
+              className="mt-1 w-full text-left font-mono text-[10px] tracking-[0.06em] text-[#D8EEFA] hover:text-[#70D9F5] truncate cursor-pointer transition-colors uppercase"
+            >
+              {latestGoogleTask.label}
+            </button>
+          ) : (
+            <p className="mt-1 font-mono text-[10px] tracking-[0.1em] text-[#4E8099]">
+              NONE YET
+            </p>
+          )}
+        </div>
+      </aside>
+
       {/* Top-Right: Clock + Date + South Africa location */}
       <div className="hidden md:flex flex-col items-end text-right absolute top-6 right-14 z-20 max-w-[230px]">
         <div className="flex items-baseline gap-1.5 leading-none font-mono tabular-nums">
@@ -760,7 +956,7 @@ export default function App() {
           </span>
         </div>
         <p className={`mt-1.5 font-mono text-[9px] tracking-[0.15em] ${dimText}`}>
-          {formatDateUpper(now)}
+          {formatDateUpper(now, activeTimeZone)}
         </p>
         <p className="mt-0.5 font-mono text-[10px] tracking-[0.16em] uppercase text-[#9DC5D9]">
           {locationLabel}
@@ -808,7 +1004,7 @@ export default function App() {
               <p
                 className={`font-mono text-[11px] tracking-[0.28em] uppercase ${accentText}`}
               >
-                [ • {hudMode} ]
+                [ • {hudMode === "tasks" ? "GOOGLE TASKS" : hudMode} ]
               </p>
               <button
                 type="button"
@@ -819,6 +1015,79 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {hudMode === "tasks" && (
+              <div className="space-y-3">
+                {googleTasks.length > 0 ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 font-mono text-[10px] tracking-[0.14em]">
+                      <span className={dimText}>
+                        PREVIOUS GOOGLE CHROME TASKS ({googleTasks.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleClearGoogleTasks()}
+                        className="text-[#6EA8C2] hover:text-[#E6A29C] cursor-pointer transition-colors"
+                      >
+                        CLEAR
+                      </button>
+                    </div>
+                    <ul className="divide-y divide-[#1A3446]/80 border border-[#214056]/80 bg-[#030A11]">
+                      {googleTasks.slice(0, 12).map((task, idx) => {
+                        const safeHref = safeHttpUrl(task.url);
+                        return (
+                          <li
+                            key={task.id}
+                            className="flex items-center justify-between gap-3 px-3 py-2.5 hover:bg-[#081A27]/80 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenGoogleTask(task)}
+                              className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <span className="font-mono text-[10px] text-[#5F95AF] tabular-nums shrink-0 w-5">
+                                #{idx + 1}
+                              </span>
+                              <span className="font-mono text-[9px] tracking-[0.14em] uppercase px-1.5 py-0.5 border border-[#4EC6EA]/35 text-[#8EE6FF] shrink-0">
+                                {task.kind}
+                              </span>
+                              <span className="min-w-0 flex-1">
+                                <span className="block font-mono text-[11px] text-[#EAF5FC] truncate uppercase">
+                                  {task.label}
+                                </span>
+                                <span className="block font-mono text-[9px] text-[#5F8BA3] truncate">
+                                  {task.query || task.url}
+                                </span>
+                              </span>
+                            </button>
+                            <div className="flex items-center gap-2.5 shrink-0 font-mono text-[9px] text-[#6EA8C2] tabular-nums">
+                              <span>
+                                {formatShortTime(task.timestamp, activeTimeZone)}
+                              </span>
+                              {!isElectron && safeHref ? (
+                                <a
+                                  href={safeHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title="Open in new tab"
+                                  className="text-[#70D9F5] hover:text-[#EAF5FC]"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                </a>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </>
+                ) : (
+                  <p className="py-8 text-center font-mono text-xs tracking-[0.18em] text-[#6EA8C2]">
+                    NO PREVIOUS GOOGLE TASKS YET
+                  </p>
+                )}
+              </div>
+            )}
 
             {hudMode === "kicad" && (
               <div className="space-y-4">
@@ -1159,7 +1428,7 @@ export default function App() {
       {(voice.error || notice) && (
         <div className="pointer-events-none absolute bottom-5 inset-x-0 z-20 flex justify-center px-6">
           <p
-            className={`font-mono text-[10px] tracking-[0.2em] uppercase truncate max-w-[60vw] ${
+            className={`font-mono text-[10px] tracking-[0.2em] uppercase truncate max-w-[82vw] md:max-w-[calc(100vw-490px)] ${
               voice.error ? "text-[#E6A29C]" : accentText
             }`}
           >

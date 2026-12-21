@@ -97,6 +97,7 @@ export interface DesktopUpdateStatus {
 export interface WeatherData {
   location: string;
   country?: string;
+  timezone?: string;
   temperatureC: number;
   feelsLikeC: number;
   humidity: number;
@@ -119,6 +120,18 @@ export interface SearchEntry {
   answer: string;
   sources: SearchSource[];
   timestamp: number;
+}
+
+export type GoogleTaskKind = "search" | "pdf" | "open";
+
+export interface GoogleTaskRecord {
+  id: string;
+  kind: GoogleTaskKind;
+  label: string;
+  query: string;
+  url: string;
+  timestamp: number;
+  ok: boolean;
 }
 
 export interface SystemMetrics {

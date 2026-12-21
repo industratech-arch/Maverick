@@ -898,6 +898,7 @@ function scheduleMoveForegroundToWorkMonitor() {
     '  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);',
     "}",
     '"@',
+    "$moved = @()",
     "for ($i = 0; $i -lt 24; $i++) {",
     "  Start-Sleep -Milliseconds 450",
     "  $hwnd = [MavWin]::GetForegroundWindow()",
@@ -905,10 +906,12 @@ function scheduleMoveForegroundToWorkMonitor() {
     "  [uint32]$winPid = 0",
     "  [MavWin]::GetWindowThreadProcessId($hwnd, [ref]$winPid) | Out-Null",
     `  if ($winPid -eq ${mavPid} -or $winPid -eq 0) { continue }`,
+    "  $key = $hwnd.ToInt64()",
+    "  if ($moved -contains $key) { continue }",
     "  [MavWin]::ShowWindow($hwnd, 9) | Out-Null",
     `  [MavWin]::MoveWindow($hwnd, ${x}, ${y}, ${w}, ${h}, $true) | Out-Null`,
     `  [MavWin]::ShowWindow($hwnd, ${maximizeAfter}) | Out-Null`,
-    "  break",
+    "  $moved += $key",
     "}",
   ].join("\n");
 
