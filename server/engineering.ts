@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { GoogleGenAI } from "@google/genai";
+import { getWorkspaceSubdir } from "./workspace.ts";
 
 export type KicadTemplateId =
   | "led_indicator"
@@ -858,6 +861,156 @@ function clampDim(val: unknown, fallback: number, min = 1, max = 1000): number {
   return Math.max(min, Math.min(max, Math.round(num * 10) / 10));
 }
 
+export interface ActiveFreecadState {
+  id: string;
+  filename: string;
+  title: string;
+  summary: string;
+  template: string;
+  dimensions: Record<string, number>;
+  content: string;
+  updatedAt: number;
+}
+
+let activeFreecadCache: ActiveFreecadState | null = null;
+
+function getActiveMacroStateFile(): string {
+  return path.join(getWorkspaceSubdir("FreeCAD"), ".maverick_active_macro.json");
+}
+
+function saveActiveFreecadState(artifact: FreecadArtifact): void {
+  const state: ActiveFreecadState = {
+    id: artifact.id,
+    filename: artifact.filename,
+    title: artifact.name,
+    summary: artifact.summary,
+    template: artifact.template,
+    dimensions: artifact.dimensions,
+    content: artifact.content,
+    updatedAt: artifact.timestamp,
+  };
+  activeFreecadCache = state;
+  try {
+    const file = getActiveMacroStateFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(state, null, 2), "utf8");
+  } catch {
+    // Keep in-memory state if workspace folder is temporarily read-only.
+  }
+}
+
+export function getActiveFreecadMacro(): ActiveFreecadState | null {
+  if (activeFreecadCache) return activeFreecadCache;
+  try {
+    const file = getActiveMacroStateFile();
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as ActiveFreecadState;
+      if (parsed && typeof parsed.content === "string" && parsed.content.trim()) {
+        activeFreecadCache = parsed;
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore malformed state file.
+  }
+  return null;
+}
+
+function isCompoundOrModificationText(text: string): boolean {
+  const lower = text.toLowerCase();
+  const hasMultipleShapes =
+    [
+      /\bcube|box|square|block|rectangle|rectangular|plate|base\b/,
+      /\bcylinder|rod|shaft|pin|post|peg|pillar|boss|neck|pipe|tube\b/,
+      /\bsphere|ball|dome\b/,
+      /\bcone|pyramid|wedge|prism\b/,
+      /\bhole|bore|cutout|slot|pocket|recess|cavity|hollow\b/,
+    ].filter((rx) => rx.test(lower)).length >= 2;
+
+  if (hasMultipleShapes) return true;
+
+  return /\b(with a|on top|coming out|sticking out|protrud|attached|joined|fused|combined|stacked|mounted on|cut out|drill|through|flange|boss|rib|handle|arm|lid|cap|step|tier|chamfer|fillet|add |remove |modify|change |adjust |update |tweak |make the |make it |taller|shorter|wider|narrower|thicker|thinner|bigger|smaller|longer)\b/.test(
+    lower
+  );
+}
+
+function sanitizeGeneratedFreecadCode(raw: string, title: string): string | null {
+  const cleaned = raw
+    .replace(/^```(?:python|py)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  if (!cleaned) return null;
+  if (!/\bPart\b/.test(cleaned) || !/\b(?:FreeCAD|App)\b/.test(cleaned)) return null;
+  if (
+    /\b(subprocess|socket|urllib|requests|shutil|os\.system|os\.popen|os\.remove|os\.unlink|__import__|eval\s*\()\b/.test(
+      cleaned
+    )
+  ) {
+    return null;
+  }
+  let code = cleaned;
+  if (!/recompute\s*\(/.test(code)) {
+    code += `\n\n${freecadViewFooter(title)}`;
+  }
+  return code;
+}
+
+function buildBoxPlusTopCylinderScript(
+  title: string,
+  length: number,
+  width: number,
+  height: number,
+  cylDia: number,
+  cylHeight: number
+): string {
+  return [
+    `# Maverick FreeCAD Macro — ${title}`,
+    `import FreeCAD as App, Part`,
+    ``,
+    `BASE_LENGTH = ${length}`,
+    `BASE_WIDTH = ${width}`,
+    `BASE_HEIGHT = ${height}`,
+    `CYLINDER_DIA = ${cylDia}`,
+    `CYLINDER_HEIGHT = ${cylHeight}`,
+    ``,
+    `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
+    `base = Part.makeBox(BASE_LENGTH, BASE_WIDTH, BASE_HEIGHT)`,
+    `cyl_pos = App.Vector(BASE_LENGTH / 2.0, BASE_WIDTH / 2.0, BASE_HEIGHT)`,
+    `cyl = Part.makeCylinder(CYLINDER_DIA / 2.0, CYLINDER_HEIGHT, cyl_pos, App.Vector(0, 0, 1))`,
+    `solid = base.fuse(cyl)`,
+    `obj = doc.addObject("Part::Feature", "MaverickModel")`,
+    `obj.Shape = solid`,
+    freecadViewFooter(title),
+  ].join("\n");
+}
+
+function buildBoxCylinderSvg(title: string, dims: Record<string, number>): string {
+  const dimLabels = Object.entries(dims)
+    .slice(0, 5)
+    .map(([k, v]) => `${k}: ${v}mm`)
+    .join(" · ");
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 265" width="100%" height="100%">
+    <defs>
+      <pattern id="cadGrid" width="20" height="20" patternUnits="userSpaceOnUse">
+        <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#132236" stroke-width="0.6"/>
+      </pattern>
+    </defs>
+    <rect width="560" height="265" fill="#060C15"/>
+    <rect width="560" height="265" fill="url(#cadGrid)"/>
+    <rect x="14" y="14" width="532" height="237" fill="none" stroke="#223B5C" stroke-width="1.2"/>
+    <text x="28" y="36" fill="#EAF2FB" font-family="sans-serif" font-size="13.5" font-weight="600">${escapeXml(title)}</text>
+    <text x="532" y="36" text-anchor="end" fill="#62B7FF" font-family="monospace" font-size="10">FREECAD · .FCMACRO</text>
+    <polygon points="210,126 280,96 350,126 350,188 280,218 210,188" fill="#0B1E33" stroke="#62B7FF" stroke-width="2"/>
+    <polyline points="210,126 280,156 350,126" fill="none" stroke="#4DA3FF" stroke-width="1.4"/>
+    <line x1="280" y1="156" x2="280" y2="218" stroke="#4DA3FF" stroke-width="1.4"/>
+    <ellipse cx="280" cy="126" rx="28" ry="10" fill="#0B1E33" stroke="#E0948F" stroke-width="1.5"/>
+    <line x1="252" y1="74" x2="252" y2="126" stroke="#62B7FF" stroke-width="2"/>
+    <line x1="308" y1="74" x2="308" y2="126" stroke="#62B7FF" stroke-width="2"/>
+    <ellipse cx="280" cy="74" rx="28" ry="10" fill="#102C49" stroke="#62B7FF" stroke-width="2"/>
+    <text x="280" y="238" text-anchor="middle" fill="#8FA9C7" font-family="monospace" font-size="10.5">${escapeXml(dimLabels)}</text>
+  </svg>`;
+}
+
 export async function generateFreecadMacro(
   ai: GoogleGenAI | null,
   params: {
@@ -865,20 +1018,34 @@ export async function generateFreecadMacro(
     name?: string;
     description?: string;
     dimensions?: Record<string, number>;
+    modifyExisting?: boolean;
+    previousScript?: string;
+    previousFilename?: string;
   }
 ): Promise<FreecadArtifact> {
   const combinedText = `${params.name || ""} ${params.description || ""}`.toLowerCase();
   const nums = parseNumbersFromText(combinedText);
+  const existing = getActiveFreecadMacro();
+  const isModifying = Boolean(
+    params.modifyExisting || (params.previousScript && params.previousScript.trim())
+  );
+  const baseScript = params.previousScript?.trim() || (isModifying ? existing?.content || "" : "");
+  const isCompound = isCompoundOrModificationText(combinedText);
 
-  // Detect primitive intent even if the caller passed "custom"!
+  // ONLY map to a simple single primitive when it is NOT a modification and NOT a compound part!
   let shape: FreecadTemplateId = params.template;
-  if (shape === "custom") {
+  if (isModifying || isCompound) {
+    shape = "custom";
+  } else if (shape === "custom") {
     if (/\bcube\b/.test(combinedText)) shape = "cube";
     else if (/\b(?:tube|pipe|hollow cylinder)\b/.test(combinedText)) shape = "tube";
     else if (/\bcylinder|rod|shaft\b/.test(combinedText)) shape = "cylinder";
     else if (/\bsphere|ball\b/.test(combinedText)) shape = "sphere";
     else if (/\bplate|flat|sheet\b/.test(combinedText)) shape = "plate";
-    else if (/\b(?:box|block|brick|rectangular prism)\b/.test(combinedText) && !/\benclosure|hollow|lid\b/.test(combinedText)) {
+    else if (
+      /\b(?:box|block|brick|rectangular prism)\b/.test(combinedText) &&
+      !/\benclosure|hollow|lid\b/.test(combinedText)
+    ) {
       shape = "box";
     }
   }
@@ -887,6 +1054,7 @@ export async function generateFreecadMacro(
   let summary = "";
   let dims: Record<string, number> = {};
   let script = "";
+  let customSvg: string | null = null;
 
   if (shape === "cube" || shape === "box") {
     const length = clampDim(params.dimensions?.length ?? params.dimensions?.width ?? nums[0], 30);
@@ -912,7 +1080,7 @@ export async function generateFreecadMacro(
       `WIDTH = ${width}`,
       `HEIGHT = ${height}`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickCube")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `solid = Part.makeBox(LENGTH, WIDTH, HEIGHT)`,
       `obj = doc.addObject("Part::Feature", "${isCube ? "Cube" : "SolidBox"}")`,
       `obj.Shape = solid`,
@@ -931,7 +1099,7 @@ export async function generateFreecadMacro(
       `DIAMETER = ${diameter}`,
       `HEIGHT = ${height}`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickCylinder")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `cyl = Part.makeCylinder(DIAMETER / 2.0, HEIGHT)`,
       `obj = doc.addObject("Part::Feature", "Cylinder")`,
       `obj.Shape = cyl`,
@@ -952,7 +1120,7 @@ export async function generateFreecadMacro(
       `INNER_DIA = ${innerDia}`,
       `HEIGHT = ${height}`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickTube")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `outer = Part.makeCylinder(OUTER_DIA / 2.0, HEIGHT)`,
       `inner = Part.makeCylinder(INNER_DIA / 2.0, HEIGHT + 2, App.Vector(0, 0, -1))`,
       `obj = doc.addObject("Part::Feature", "Tube")`,
@@ -970,7 +1138,7 @@ export async function generateFreecadMacro(
       ``,
       `DIAMETER = ${diameter}`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickSphere")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `ball = Part.makeSphere(DIAMETER / 2.0)`,
       `obj = doc.addObject("Part::Feature", "Sphere")`,
       `obj.Shape = ball`,
@@ -991,7 +1159,7 @@ export async function generateFreecadMacro(
       `WIDTH = ${width}`,
       `THICKNESS = ${thickness}`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickPlate")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `plate = Part.makeBox(LENGTH, WIDTH, THICKNESS)`,
       `obj = doc.addObject("Part::Feature", "BasePlate")`,
       `obj.Shape = plate`,
@@ -1016,7 +1184,7 @@ export async function generateFreecadMacro(
       `THICKNESS = ${thickness}`,
       `HOLE_DIA = ${hole}`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickBracket")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `vertical = Part.makeBox(THICKNESS, WIDTH, HEIGHT)`,
       `horizontal = Part.makeBox(LEG, WIDTH, THICKNESS)`,
       `bracket = vertical.fuse(horizontal)`,
@@ -1047,7 +1215,7 @@ export async function generateFreecadMacro(
       `BOLT_DIA = ${bolt}`,
       `OFFSET = 8.5`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickBearingMount")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `plate = Part.makeBox(LENGTH, WIDTH, THICKNESS)`,
       `center_hole = Part.makeCylinder(BORE_DIA / 2.0, THICKNESS + 2, App.Vector(LENGTH / 2.0, WIDTH / 2.0, -1))`,
       `plate = plate.cut(center_hole)`,
@@ -1074,7 +1242,7 @@ export async function generateFreecadMacro(
       `BORE_DIA = ${bore}`,
       `RADIUS = (FLAT_TO_FLAT / 2.0) / math.cos(math.radians(30))`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickHexSpacer")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `pts = [App.Vector(RADIUS * math.cos(math.radians(60 * i)), RADIUS * math.sin(math.radians(60 * i)), 0) for i in range(6)]`,
       `pts.append(pts[0])`,
       `hex_body = Part.Face(Part.makePolygon(pts)).extrude(App.Vector(0, 0, HEIGHT))`,
@@ -1083,35 +1251,101 @@ export async function generateFreecadMacro(
       `obj.Shape = hex_body.cut(hole)`,
       freecadViewFooter(title),
     ].join("\n");
-  } else if (shape === "custom" && params.description && ai && process.env.GEMINI_API_KEY) {
-    title = params.name || "Custom FreeCAD Part";
-    summary = params.description.trim();
-    dims = params.dimensions ?? (nums.length >= 2 ? { length: nums[0], width: nums[1], height: nums[2] ?? nums[1] } : { length: 30, width: 30, height: 30 });
-    try {
-      const interaction = await ai.interactions.create({
-        model: "gemini-helium",
-        input: [
-          `Write a clean, safe, self-contained FreeCAD Python macro (.FCMacro) using ONLY FreeCAD as App, Part, math.`,
-          `Do NOT use os, subprocess, socket, urllib, open(), or filesystem writes.`,
-          `Include doc.recompute() and safe "if App.GuiUp: import FreeCADGui as Gui; Gui.ActiveDocument.ActiveView.viewIsometric(); Gui.SendMsgToActiveView('ViewFit')".`,
-          `Part request: ${params.description.trim().slice(0, 450)}`,
-          `Return ONLY Python code with no markdown fences.`,
-        ].join("\n"),
-        store: false,
-      });
-      const code = (interaction.output_text || "")
-        .replace(/^```(?:python|py)?\s*/i, "")
-        .replace(/```\s*$/, "")
-        .trim();
-      if (code.includes("Part") && code.includes("FreeCAD") && !/\b(subprocess|socket|urllib|os\.system)\b/.test(code)) {
-        script = code;
+  } else if (shape === "custom") {
+    title =
+      params.name ||
+      (isModifying && existing?.title ? `${existing.title}` : "Custom FreeCAD Part");
+    summary =
+      params.description?.trim() ||
+      (isModifying && existing?.summary ? existing.summary : "Custom parametric FreeCAD model.");
+    dims =
+      params.dimensions ??
+      (isModifying && existing?.dimensions
+        ? existing.dimensions
+        : nums.length >= 2
+        ? { length: nums[0], width: nums[1], height: nums[2] ?? nums[1] }
+        : { length: 30, width: 30, height: 30 });
+
+    if (ai && process.env.GEMINI_API_KEY) {
+      const promptParts = [
+        `You are an expert FreeCAD Python macro engineer.`,
+        `Write a clean, safe, self-contained FreeCAD Python macro (.FCMacro) using ONLY: import FreeCAD as App, Part, math.`,
+        `STRICT RULES:`,
+        `- Do NOT import or use os, subprocess, socket, urllib, requests, shutil, or open().`,
+        `- Put clear UPPERCASE dimension constants in millimeters at the top.`,
+        `- Create a clean document with: doc = App.ActiveDocument or App.newDocument("MaverickPart").`,
+        `- Use Part primitives (makeBox, makeCylinder, makeSphere, makeCone, makePolygon/Face.extrude) and .fuse() / .cut() with EXACT App.Vector positions.`,
+        `- Example: if a box is LENGTH x WIDTH x HEIGHT at origin (0,0,0) and a cylinder rises out of the center of its top face, place the cylinder at App.Vector(LENGTH / 2.0, WIDTH / 2.0, HEIGHT) with axis App.Vector(0, 0, 1) and fuse it: solid = base.fuse(cyl).`,
+        `- Finish with doc.recompute() and safe "if App.GuiUp: import FreeCADGui as Gui; Gui.ActiveDocument.ActiveView.viewIsometric(); Gui.SendMsgToActiveView('ViewFit')".`,
+        `- Return ONLY valid Python code. No markdown fences, no commentary.`,
+      ];
+
+      if (baseScript) {
+        promptParts.push(
+          ``,
+          `CURRENT ACTIVE MACRO TO MODIFY (preserve ALL existing features unless asked to remove/change them):`,
+          baseScript,
+          ``,
+          `REQUESTED MODIFICATION: ${(params.description || params.name || "adjust part").trim().slice(0, 600)}`
+        );
+      } else {
+        promptParts.push(
+          ``,
+          `3D MODEL REQUEST: ${(params.description || params.name || "parametric part").trim().slice(0, 600)}`
+        );
       }
-    } catch {
-      // Fall through cleanly below using parsed dimensions.
+
+      if (params.dimensions && Object.keys(params.dimensions).length > 0) {
+        promptParts.push(`Explicit dimensions (mm): ${JSON.stringify(params.dimensions)}`);
+      }
+
+      try {
+        const interaction = await ai.interactions.create({
+          model: "gemini-helium",
+          input: promptParts.join("\n"),
+          store: false,
+        });
+        const generated = sanitizeGeneratedFreecadCode(interaction.output_text || "", title);
+        if (generated) {
+          script = generated;
+          if (/\bcube|box|square|block\b/.test(combinedText) && /\bcylinder|rod|post|pin|boss\b/.test(combinedText)) {
+            customSvg = buildBoxCylinderSvg(title, dims);
+          }
+        }
+      } catch {
+        // Fall through to smart deterministic fallback below.
+      }
+    }
+
+    // Smart deterministic fallback for cube/square/box + cylinder on top (if Gemini is unreachable)
+    if (
+      !script &&
+      /\b(?:cube|box|square|block|base)\b/.test(`${combinedText} ${baseScript.toLowerCase()}`) &&
+      /\bcylinder|rod|post|pin|boss|pillar\b/.test(combinedText)
+    ) {
+      const prevLen = Number(existing?.dimensions?.length ?? nums[0] ?? 40);
+      const prevWid = Number(existing?.dimensions?.width ?? nums[1] ?? prevLen);
+      const prevH = Number(existing?.dimensions?.height ?? nums[2] ?? prevLen);
+      const length = clampDim(params.dimensions?.length ?? prevLen, 40);
+      const width = clampDim(params.dimensions?.width ?? prevWid, length);
+      const height = clampDim(params.dimensions?.height ?? prevH, length);
+      const cylDia = clampDim(
+        params.dimensions?.diameter ?? (nums.length >= 4 ? nums[3] : Math.round(Math.min(length, width) * 0.5)),
+        Math.max(6, Math.round(Math.min(length, width) * 0.5))
+      );
+      const cylHeight = clampDim(
+        nums.length >= 5 ? nums[4] : Math.round(height * 0.8),
+        Math.max(8, Math.round(height * 0.8))
+      );
+      dims = { length, width, height, cylDia, cylHeight };
+      title = params.name || `Box ${length}×${width}×${height}mm + Cylinder Ø${cylDia}×${cylHeight}mm`;
+      summary = `Solid base ${length} × ${width} × ${height} mm with a fused cylinder Ø${cylDia} × ${cylHeight} mm rising from the top center.`;
+      script = buildBoxPlusTopCylinderScript(title, length, width, height, cylDia, cylHeight);
+      customSvg = buildBoxCylinderSvg(title, dims);
     }
   }
 
-  if (!script) {
+  if (!script && shape === "enclosure") {
     const length = clampDim(params.dimensions?.length ?? nums[0], 95, 5, 600);
     const width = clampDim(params.dimensions?.width ?? nums[1], 65, 5, 600);
     const height = clampDim(params.dimensions?.height ?? nums[2], 36, 5, 400);
@@ -1130,7 +1364,7 @@ export async function generateFreecadMacro(
       `HEIGHT = ${height}`,
       `WALL = ${wall}`,
       ``,
-      `doc = App.ActiveDocument or App.newDocument("MaverickEnclosure")`,
+      `doc = App.ActiveDocument or App.newDocument("MaverickPart")`,
       `outer = Part.makeBox(LENGTH, WIDTH, HEIGHT)`,
       `inner = Part.makeBox(LENGTH - 2 * WALL, WIDTH - 2 * WALL, HEIGHT)`,
       `inner.translate(App.Vector(WALL, WALL, WALL))`,
@@ -1146,20 +1380,53 @@ export async function generateFreecadMacro(
     ].join("\n");
   }
 
-  const safeBase = sanitizeEngineeringName(
-    params.name || `${shape}_${Object.values(dims).slice(0, 3).join("x")}`,
-    "maverick_part"
-  );
+  if (!script) {
+    throw new Error(
+      "Could not generate that custom FreeCAD macro right now. Please try describing the exact shape and millimeter dimensions again."
+    );
+  }
 
-  return {
+  // When iterating on the active macro, overwrite the SAME .FCMacro file so FreeCAD reloads cleanly!
+  const filename =
+    isModifying && (params.previousFilename || existing?.filename)
+      ? path.basename(params.previousFilename || existing!.filename)
+      : `${sanitizeEngineeringName(
+          params.name || `${shape}_${Object.values(dims).slice(0, 3).join("x")}`,
+          "maverick_part"
+        )}.FCMacro`;
+
+  const artifact: FreecadArtifact = {
     id: `freecad-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: title,
-    filename: `${safeBase}.FCMacro`,
+    filename,
     template: shape,
     summary,
     content: script,
     dimensions: dims,
-    svgPreview: buildPartSvg(title, dims, shape),
+    svgPreview: customSvg || buildPartSvg(title, dims, shape),
     timestamp: Date.now(),
   };
+
+  saveActiveFreecadState(artifact);
+  return artifact;
+}
+
+export async function modifyFreecadMacro(
+  ai: GoogleGenAI | null,
+  params: {
+    changeDescription: string;
+    name?: string;
+    dimensions?: Record<string, number>;
+  }
+): Promise<FreecadArtifact> {
+  const existing = getActiveFreecadMacro();
+  return await generateFreecadMacro(ai, {
+    template: "custom",
+    name: params.name || existing?.title,
+    description: params.changeDescription,
+    dimensions: params.dimensions,
+    modifyExisting: true,
+    previousScript: existing?.content,
+    previousFilename: existing?.filename,
+  });
 }

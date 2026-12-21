@@ -297,7 +297,7 @@ export function listWorkspaceContents(relativeSubpath = ""): {
   try {
     const dirents = fs.readdirSync(check.absolutePath, { withFileTypes: true });
     const entries: WorkspaceEntry[] = dirents
-      .filter((d) => !d.name.startsWith("_autorun_"))
+      .filter((d) => !d.name.startsWith("_autorun_") && !d.name.startsWith(".maverick_"))
       .map((d) => {
         const full = path.join(check.absolutePath, d.name);
         let sizeBytes = 0;

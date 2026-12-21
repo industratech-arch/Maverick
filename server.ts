@@ -33,6 +33,8 @@ import {
 import {
   generateFreecadMacro,
   generateKicadSchematic,
+  getActiveFreecadMacro,
+  modifyFreecadMacro,
   type FreecadTemplateId,
   type KicadTemplateId,
 } from "./server/engineering.ts";
@@ -66,7 +68,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.7";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.8";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -178,22 +180,22 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "create_freecad_macro",
     description:
-      "Generates a real FreeCAD Python parametric macro (.FCMacro) with exact dimensions from the user's description, saves it inside the active Maverick workspace folder (FreeCAD/), opens a new FreeCAD instance on the other screen, AND AUTOMATICALLY EXECUTES ('pushes play' on) the macro via a companion autorun script with isometric ViewFit so the 3D solid is immediately visible! Supports cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, and custom.",
+      "Generates a NEW real FreeCAD Python parametric macro (.FCMacro) from the user's description (including compound shapes like a square/box with a cylinder coming out the top), saves it in the active Maverick workspace folder (FreeCAD/), and opens/reloads it in FreeCAD with live hot-reload enabled (closes any previous file inside FreeCAD — never stacks duplicate FreeCAD windows!). For modifying the CURRENT active macro (e.g. 'add a cylinder on top', 'make it taller', 'add a hole'), ALWAYS prefer modify_freecad_macro.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         template: {
           type: Type.STRING,
           description:
-            "One of: cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, custom.",
+            "One of: custom (ALWAYS use 'custom' for compound/combined shapes like a cube with a cylinder!), cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer.",
         },
         name: {
           type: Type.STRING,
-          description: "Short part name (e.g. 'cube_30x30x30').",
+          description: "Short part name (e.g. 'cube_with_cylinder').",
         },
         description: {
           type: Type.STRING,
-          description: "Part description including dimensions in millimeters (e.g. 'solid cube 30x30x30 mm').",
+          description: "Full 3D model description including ALL features and millimeter dimensions (e.g. '40mm cube with a 20mm diameter cylinder 30mm tall coming out the center of the top face').",
         },
         length: {
           type: Type.NUMBER,
@@ -211,8 +213,47 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
           type: Type.NUMBER,
           description: "Diameter in mm for cylinder/sphere/tube (optional).",
         },
+        modifyExisting: {
+          type: Type.BOOLEAN,
+          description: "Set true to modify and overwrite the currently active FreeCAD macro instead of starting a brand new file.",
+        },
       },
       required: ["template"],
+    },
+  },
+  {
+    name: "modify_freecad_macro",
+    description:
+      "Iteratively edits the CURRENT active FreeCAD macro (.FCMacro) while preserving all existing geometry (e.g. 'add a cylinder coming out the top', 'make the cube taller', 'add a 10mm hole through the center', 'change base to 60x60mm'), overwrites the same macro file, and HOT-RELOADS it inside the existing FreeCAD window (closes the previous file inside FreeCAD and runs the updated macro — never opens a duplicate FreeCAD window!).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        changeDescription: {
+          type: Type.STRING,
+          description: "Exact requested modification in millimeters (e.g. 'keep the 40x40x40mm cube and add a 20mm diameter cylinder 30mm tall fused to the center of its top face').",
+        },
+        name: {
+          type: Type.STRING,
+          description: "Optional updated title for the part.",
+        },
+        length: {
+          type: Type.NUMBER,
+          description: "Updated length in mm (optional).",
+        },
+        width: {
+          type: Type.NUMBER,
+          description: "Updated width in mm (optional).",
+        },
+        height: {
+          type: Type.NUMBER,
+          description: "Updated height in mm (optional).",
+        },
+        diameter: {
+          type: Type.NUMBER,
+          description: "Diameter in mm for cylinder/hole/boss (optional).",
+        },
+      },
+      required: ["changeDescription"],
     },
   },
   {
@@ -692,7 +733,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
   "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD macros, call create_freecad_macro — Maverick saves the .FCMacro inside the workspace AND launches FreeCAD with an autorun bootstrap so FreeCAD executes ('pushes play' on) the macro automatically with isometric ViewFit on the other screen! (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
+  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model ('add a cylinder coming out the top', 'make it taller', 'put a hole in it', 'adjust the dimensions'), ALWAYS call modify_freecad_macro — Maverick preserves existing features, updates the same .FCMacro, closes the previous model inside your ALREADY-OPEN FreeCAD window, and runs the updated macro automatically (or cleanly closes and reopens FreeCAD if needed — never stacking duplicate windows!). (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
 ].join(" ");
 
 interface LiveSession {
@@ -1418,6 +1459,11 @@ async function createApp() {
     }
   });
 
+  app.get("/api/engineering/freecad/active", (_req, res) => {
+    const active = getActiveFreecadMacro();
+    res.json({ ok: Boolean(active), active });
+  });
+
   app.post("/api/engineering/freecad", async (req, res) => {
     if (!isSameOriginLocalRequest(req)) {
       res.status(403).json({ error: "Forbidden origin." });
@@ -1432,6 +1478,7 @@ async function createApp() {
         req.body?.dimensions && typeof req.body.dimensions === "object"
           ? (req.body.dimensions as Record<string, number>)
           : undefined;
+      const modifyExisting = Boolean(req.body?.modifyExisting);
       const openInApp = Boolean(req.body?.openInApp);
 
       const artifact = await generateFreecadMacro(ai, {
@@ -1439,6 +1486,7 @@ async function createApp() {
         name,
         description,
         dimensions,
+        modifyExisting,
       });
 
       if (openInApp && isDesktopModeEnabled()) {
@@ -1455,6 +1503,49 @@ async function createApp() {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : "Could not generate FreeCAD macro.",
+      });
+    }
+  });
+
+  app.post("/api/engineering/freecad/modify", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const changeDescription =
+        typeof req.body?.changeDescription === "string" ? req.body.changeDescription : "";
+      if (!changeDescription.trim()) {
+        res.status(400).json({ error: "Please provide changeDescription." });
+        return;
+      }
+      const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+      const dimensions =
+        req.body?.dimensions && typeof req.body.dimensions === "object"
+          ? (req.body.dimensions as Record<string, number>)
+          : undefined;
+      const openInApp = Boolean(req.body?.openInApp);
+
+      const artifact = await modifyFreecadMacro(ai, {
+        changeDescription,
+        name,
+        dimensions,
+      });
+
+      if (openInApp && isDesktopModeEnabled()) {
+        const saved = await saveAndOpenEngineeringFile(
+          "freecad",
+          artifact.filename,
+          artifact.content,
+          true
+        );
+        artifact.savedPath = saved.savedPath;
+      }
+
+      res.json(artifact);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not modify FreeCAD macro.",
       });
     }
   });
@@ -2269,21 +2360,27 @@ async function createApp() {
                         };
                       }
 
-                      if (call.name === "create_freecad_macro") {
-                        const template = String(args.template ?? "custom") as FreecadTemplateId;
-                        const name = args.name ? String(args.name) : undefined;
-                        const description = args.description ? String(args.description) : undefined;
+                      if (call.name === "create_freecad_macro" || call.name === "modify_freecad_macro") {
+                        const isModifyTool = call.name === "modify_freecad_macro";
                         const dimensions: Record<string, number> = {};
                         for (const k of ["length", "width", "height", "diameter", "thickness"] as const) {
                           const v = Number(args[k]);
                           if (Number.isFinite(v) && v > 0) dimensions[k] = v;
                         }
-                        const artifact = await generateFreecadMacro(ai, {
-                          template,
-                          name,
-                          description,
-                          dimensions: Object.keys(dimensions).length > 0 ? dimensions : undefined,
-                        });
+                        const hasDims = Object.keys(dimensions).length > 0;
+                        const artifact = isModifyTool
+                          ? await modifyFreecadMacro(ai, {
+                              changeDescription: String(args.changeDescription ?? args.description ?? ""),
+                              name: args.name ? String(args.name) : undefined,
+                              dimensions: hasDims ? dimensions : undefined,
+                            })
+                          : await generateFreecadMacro(ai, {
+                              template: String(args.template ?? "custom") as FreecadTemplateId,
+                              name: args.name ? String(args.name) : undefined,
+                              description: args.description ? String(args.description) : undefined,
+                              dimensions: hasDims ? dimensions : undefined,
+                              modifyExisting: Boolean(args.modifyExisting),
+                            });
                         let openNote = "Ready in the Engineering Studio for preview and download.";
                         let openOk = true;
                         let openExecuted = false;
@@ -2305,7 +2402,7 @@ async function createApp() {
                           artifact,
                         });
                         emitAction(
-                          "create_freecad_macro",
+                          call.name,
                           artifact.filename,
                           openOk,
                           openExecuted,
