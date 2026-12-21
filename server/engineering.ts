@@ -162,10 +162,30 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 0, 3.81, 270, 1.27, "1", "1"),
       kicadPin("passive", 0, -3.81, 90, 1.27, "2", "2"),
     ].join("\n");
+  } else if (libId === "Device:L_H") {
+    graphics = [
+      `        (arc (start -2.54 0) (mid -1.905 0.635) (end -1.27 0) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (arc (start -1.27 0) (mid -0.635 0.635) (end 0 0) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (arc (start 0 0) (mid 0.635 0.635) (end 1.27 0) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (arc (start 1.27 0) (mid 1.905 0.635) (end 2.54 0) (stroke (width 0.254) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", -3.81, 0, 0, 1.27, "1", "1"),
+      kicadPin("passive", 3.81, 0, 180, 1.27, "2", "2"),
+    ].join("\n");
   } else if (libId === "Device:Fuse") {
     graphics = [
       `        (rectangle (start -1.016 2.54) (end 1.016 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`,
       `        (polyline (pts (xy 0 2.54) (xy 0 -2.54)) (stroke (width 0.203) (type default)) (fill (type none)))`,
+    ].join("\n");
+  } else if (libId === "Device:Fuse_H") {
+    graphics = [
+      `        (rectangle (start -2.54 1.016) (end 2.54 -1.016) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -2.54 0) (xy 2.54 0)) (stroke (width 0.203) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", -3.81, 0, 0, 1.27, "~", "1"),
+      kicadPin("passive", 3.81, 0, 180, 1.27, "~", "2"),
     ].join("\n");
   } else if (libId === "Device:C" || libId === "Device:C_Polarized") {
     graphics = [
@@ -178,6 +198,24 @@ function buildLibSymbolDef(libId: string): string {
     pins = [
       kicadPin("passive", 0, 3.81, 270, 3.048, "~", "1"),
       kicadPin("passive", 0, -3.81, 90, 3.048, "~", "2"),
+    ].join("\n");
+  } else if (libId === "Device:D_Schottky_Up" || libId === "Device:D_TVS_Up") {
+    graphics = [
+      `        (polyline (pts (xy -1.27 1.27) (xy 1.27 1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 0 1.27) (xy -1.27 -1.27) (xy 1.27 -1.27) (xy 0 1.27)) (stroke (width 0.254) (type default)) (fill (type outline)))`,
+      ...(libId === "Device:D_Schottky_Up"
+        ? [
+            `        (polyline (pts (xy -1.27 1.27) (xy -1.27 0.635) (xy -0.762 0.635)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+            `        (polyline (pts (xy 1.27 1.27) (xy 1.27 1.905) (xy 0.762 1.905)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+          ]
+        : [
+            `        (polyline (pts (xy -1.27 1.27) (xy -1.778 0.762)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+            `        (polyline (pts (xy 1.27 1.27) (xy 1.778 1.778)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+          ]),
+    ].join("\n");
+    pins = [
+      kicadPin("passive", 0, 3.81, 270, 2.54, "K", "1"),
+      kicadPin("passive", 0, -3.81, 90, 2.54, "A", "2"),
     ].join("\n");
   } else if (
     libId === "Device:LED" ||
@@ -466,12 +504,17 @@ function computeSymbolLabelLayout(
     };
   }
 
-  // Horizontal 2-pin passives (rot 90 / 270, e.g. F1 fuse, L1 inductor) — Reference centered tightly ABOVE, Value centered tightly BELOW
-  if (rot === 90 || rot === 270) {
-    const halfH = libId === "Device:C" || libId === "Device:C_Polarized" ? 2.05 : 1.3;
+  // Horizontal 2-pin passives (native _H symbols OR rot 90 / 270) — Reference centered tightly ABOVE, Value centered tightly BELOW
+  if (
+    libId === "Device:Fuse_H" ||
+    libId === "Device:L_H" ||
+    rot === 90 ||
+    rot === 270
+  ) {
+    const halfH = libId === "Device:C" || libId === "Device:C_Polarized" ? 2.05 : 1.15;
     return {
       refX: r(x),
-      refY: r(y - halfH - 1.45),
+      refY: r(y - halfH - 1.4),
       valX: r(x),
       valY: r(y + halfH + 1.35),
       justify: "",
@@ -490,19 +533,21 @@ function computeSymbolLabelLayout(
   }
 
   // Vertical 2-pin passives (rot 0 / 180) — vertically centered on component middle, tucked tightly beside body right edge (clear of vertical top/bottom wires!)
-  let bodyRight = 1.1;
-  if (libId === "Device:L") bodyRight = 0.75;
-  else if (libId === "Device:C" || libId === "Device:C_Polarized") bodyRight = 2.05;
-  else if (libId === "Device:LED") bodyRight = 3.35;
+  let bodyRight = 1.15;
+  if (libId === "Device:L") bodyRight = 0.8;
+  else if (libId === "Device:C" || libId === "Device:C_Polarized") bodyRight = 2.1;
+  else if (libId === "Device:LED") bodyRight = 3.4;
   else if (
     libId === "Device:D" ||
     libId === "Device:D_Schottky" ||
-    libId === "Device:D_TVS"
+    libId === "Device:D_TVS" ||
+    libId === "Device:D_Schottky_Up" ||
+    libId === "Device:D_TVS_Up"
   ) {
-    bodyRight = 1.65;
+    bodyRight = 1.75;
   }
 
-  const labelX = r(x + bodyRight + 0.85);
+  const labelX = r(x + bodyRight + 0.95);
   return {
     refX: labelX,
     refY: r(y - 0.95),
@@ -1304,6 +1349,14 @@ function getLocalPinCoords(libId: string, pinRaw?: string): { px: number; py: nu
     if (p === "2" || p === "GND" || p === "PIN_2") return { px: -5.08, py: -1.27 };
     return { px: -5.08, py: 1.27 };
   }
+  if (libId === "Device:Fuse_H" || libId === "Device:L_H") {
+    if (p === "2" || p === "OUT" || p === "RIGHT") return { px: 3.81, py: 0 };
+    return { px: -3.81, py: 0 };
+  }
+  if (libId === "Device:D_Schottky_Up" || libId === "Device:D_TVS_Up") {
+    if (p === "2" || p === "A" || p === "ANODE") return { px: 0, py: -3.81 };
+    return { px: 0, py: 3.81 };
+  }
   if (
     libId === "Device:LED" ||
     libId === "Device:D" ||
@@ -1946,14 +1999,14 @@ export function buildKicadFromDesignPlan(
 
   const rolePlacement: Record<PlanPartRole, { x: number; y: number; rot: number }> = {
     input_conn: { x: 30.48, y: 67.31, rot: 0 }, // Pin1 (35.56, 66.04), Pin2 (35.56, 68.58)
-    fuse: { x: 53.34, y: yTopBus, rot: 90 }, // Pin1 left (49.53, 66.04), Pin2 right (57.15, 66.04)
-    reverse_diode: { x: 63.5, y: yTopBus, rot: 90 },
-    tvs: { x: 68.58, y: yShuntMid, rot: 180 }, // K top (68.58, 90.17), A bot (68.58, 97.79)
+    fuse: { x: 53.34, y: yTopBus, rot: 0 }, // Device:Fuse_H: Pin1 left (49.53, 66.04), Pin2 right (57.15, 66.04)
+    reverse_diode: { x: 63.5, y: yTopBus, rot: 0 },
+    tvs: { x: 68.58, y: yShuntMid, rot: 0 }, // Device:D_TVS_Up: K top (68.58, 90.17), A bot (68.58, 97.79)
     input_cap_bulk: { x: 86.36, y: yShuntMid, rot: 0 },
     input_cap_ceramic: { x: 104.14, y: yShuntMid, rot: 0 },
     buck_ic: { x: 137.16, y: 69.85, rot: 0 }, // Pin1 VIN (127.0, 66.04), Pin2 SW (147.32, 66.04), Pin3 GND (137.16, 78.74), Pin4 FB (147.32, 72.39), Pin5 EN (127.0, 72.39)
-    diode_catch: { x: 157.48, y: yShuntMid, rot: 180 }, // K top, A bot
-    inductor: { x: 175.26, y: yTopBus, rot: 90 }, // Pin1 left (171.45, 66.04), Pin2 right (179.07, 66.04)
+    diode_catch: { x: 157.48, y: yShuntMid, rot: 0 }, // Device:D_Schottky_Up: K top, A bot
+    inductor: { x: 175.26, y: yTopBus, rot: 0 }, // Device:L_H: Pin1 left (171.45, 66.04), Pin2 right (179.07, 66.04)
     feedback_r_top: { x: 193.04, y: 83.82, rot: 0 },
     feedback_r_bot: { x: 193.04, y: 106.68, rot: 0 },
     output_cap_bulk: { x: 208.28, y: yShuntMid, rot: 0 },
@@ -1994,10 +2047,18 @@ export function buildKicadFromDesignPlan(
         y: 142.24,
         rot: 0,
       };
-      const kicadLib =
-        p.role === "output_conn" && p.kicadSymbol === "Connector:Screw_Terminal_01x02"
-          ? "Connector:Screw_Terminal_01x02_Left"
-          : p.kicadSymbol;
+      let kicadLib = p.kicadSymbol;
+      if (p.role === "output_conn" && kicadLib === "Connector:Screw_Terminal_01x02") {
+        kicadLib = "Connector:Screw_Terminal_01x02_Left";
+      } else if (p.role === "fuse" && kicadLib === "Device:Fuse") {
+        kicadLib = "Device:Fuse_H";
+      } else if (p.role === "inductor" && kicadLib === "Device:L") {
+        kicadLib = "Device:L_H";
+      } else if (p.role === "tvs" && kicadLib === "Device:D_TVS") {
+        kicadLib = "Device:D_TVS_Up";
+      } else if (p.role === "diode_catch" && kicadLib === "Device:D_Schottky") {
+        kicadLib = "Device:D_Schottky_Up";
+      }
       parts.push({
         ref: p.ref,
         value: formatCompactSchematicValue(p),

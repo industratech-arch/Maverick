@@ -18,6 +18,7 @@ import {
   openFolderInExplorer,
   openLocalExcelFile,
   openLocalPdf,
+  openOrReloadKicadPcb,
   openOrReloadKicadProject,
   openSafeUrl,
   runMediaControl,
@@ -52,6 +53,16 @@ import {
   saveActiveDesignPlan,
   updateDesignPlan,
 } from "./server/designPlan.ts";
+import {
+  buildKicadPcbFromSchematic,
+  buildKicadPcbSvg,
+  getActivePcbBoard,
+  getPcbPlanningQuestions,
+  type PcbBoardOptions,
+  type PcbConnectorPlacement,
+  type PcbMountingHoleType,
+  type PcbSizeMode,
+} from "./server/kicadPcb.ts";
 import {
   resolveAndDownloadPdf,
   resolveYouTubeVideo,
@@ -92,7 +103,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.1";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.2";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -420,6 +431,74 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     name: "get_active_kicad_project",
     description:
       "Returns details of the currently active KiCad project (name, folder path, paper frame size, title block labels, placed components, and wired nets).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "plan_pcb_from_schematic",
+    description:
+      "PHASE 3 STEP 1 — ALWAYS call this FIRST when the user asks to create the PCB / board from the schematic! Inspects the active KiCad schematic, estimates the compact board footprint in mm, and returns the practical PCB planning questions (board size compact vs custom mm, corner mounting holes M3/M2.5/none, connector placement opposite edges / same edge / underside, and 2-layer bottom GND pour). Ask the user these concise questions BEFORE calling create_pcb_from_schematic unless the user already specified all choices.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "create_pcb_from_schematic",
+    description:
+      "PHASE 3 STEP 2 — Generates or updates the real, routed KiCad 8/9 `.kicad_pcb` board from the active schematic (real footprints, Edge.Cuts outline, corner mounting holes, power/signal copper tracks, GND stitching vias, and optional solid B.Cu GND pour) and opens or live-refreshes KiCad PCB Editor (`pcbnew.exe`) in place without closing Schematic Editor. Call ONLY after asking the planning questions via plan_pcb_from_schematic (or when the user requests live PCB layout changes such as board size, mounting holes, or connector side/edge).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        sizeMode: {
+          type: Type.STRING,
+          description: "Board sizing mode: 'compact' (as small as cleanly possible, default), 'standard' (roomier prototyping margins), or 'custom' (use widthMm and heightMm).",
+        },
+        widthMm: {
+          type: Type.NUMBER,
+          description: "Optional custom board width in millimeters (used when sizeMode='custom' or user specifies width).",
+        },
+        heightMm: {
+          type: Type.NUMBER,
+          description: "Optional custom board height in millimeters (used when sizeMode='custom' or user specifies height).",
+        },
+        mountingHoles: {
+          type: Type.STRING,
+          description: "Corner mounting holes: 'none', 'm2', 'm2.5', 'm3' (3.2mm drill, default), or 'm4'.",
+        },
+        connectorPlacement: {
+          type: Type.STRING,
+          description: "Input/output connector placement: 'opposite_edges' (J1 left, J2 right — default), 'same_edge' (both on left edge), or 'bottom_side' (mounted on B.Cu underside).",
+        },
+        groundPlane: {
+          type: Type.BOOLEAN,
+          description: "Include a solid B.Cu GND copper pour with stitching vias (default true, strongly recommended for switching power supplies).",
+        },
+        layers: {
+          type: Type.NUMBER,
+          description: "Copper layer count: 2 (default) or 4.",
+        },
+        powerTraceWidthMm: {
+          type: Type.NUMBER,
+          description: "Power net trace width in mm (default 1.2).",
+        },
+        cornerRadiusMm: {
+          type: Type.NUMBER,
+          description: "Rounded board corner radius in mm (default 2.0).",
+        },
+        silkscreenTitle: {
+          type: Type.STRING,
+          description: "Optional custom silkscreen label text along the bottom edge of the board.",
+        },
+      },
+    },
+  },
+  {
+    name: "get_active_pcb_board",
+    description:
+      "Returns the currently active KiCad PCB board layout details (dimensions in mm, layer count, mounting holes, connector placement, footprint/track/via counts, and .kicad_pcb file path).",
     parameters: {
       type: Type.OBJECT,
       properties: {},
@@ -1039,7 +1118,7 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
   "DASHBOARD & GLOBE COLOR LEGEND: Red still = standby/off/muted. Deep royal blue rotating = listening. Vivid yellow = speaking. Emerald green with radar scan sweep & orbital rings = thinking/executing a task. ALWAYS call get_dashboard_state when asked what is currently on the dashboard or screen, and ALWAYS call preview_globe_state when asked to show or preview a globe color/mode (e.g. 'show me your thinking globe' -> preview_globe_state(state='thinking'); 'back to normal' -> preview_globe_state(state='live')).",
   "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "ELECTRONICS & KICAD 2-PHASE WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick saves the update to the same .kicad_sch file and automatically refreshes the open KiCad Schematic Editor window in place so changes appear immediately without spawning duplicate windows.",
+  "ELECTRONICS & KICAD 3-PHASE WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up schematic change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick saves the update to the same .kicad_sch file and automatically refreshes the open KiCad Schematic Editor window in place without spawning duplicate windows. (C) PHASE 3 — COLLABORATIVE PCB BOARD LAYOUT: Whenever the user asks to create the PCB or board from the schematic, ALWAYS call plan_pcb_from_schematic FIRST and ask the practical board-planning questions (1: as compact as possible vs custom mm size, 2: corner mounting holes like M3/M2.5/none, 3: connectors on opposite edges, same edge, or underside/bottom, 4: 2-layer with wide 1.2mm power tracks and solid bottom GND pour) BEFORE calling create_pcb_from_schematic (unless the user already gave all answers!). Once confirmed, call create_pcb_from_schematic to generate the routed KiCad 8/9 .kicad_pcb file and open/live-refresh KiCad PCB Editor in place without disturbing the Schematic Editor. For any subsequent PCB tweak (size, mounting holes, connector side/edge, trace widths, GND pour), call create_pcb_from_schematic again to update the board live.",
   "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 3 short natural sentences, no markdown, bullets, emojis, or asterisks, and ask clear questions whenever a design decision needs the user's input.",
 ].join(" ");
 
@@ -1979,18 +2058,114 @@ async function createApp() {
   app.get("/api/engineering/kicad/live-data", (_req, res) => {
     const project = getActiveKicadProject();
     const plan = getActiveDesignPlan();
+    const pcb = getActivePcbBoard();
     res.json({
-      ok: Boolean(project || plan),
+      ok: Boolean(project || plan || pcb),
       plan,
       project,
+      pcb,
       svg: project ? buildKicadProjectSvg(project) : null,
-      updatedAt: Math.max(project?.updatedAt || 0, plan?.updatedAt || 0),
+      pcbSvg: pcb ? buildKicadPcbSvg(pcb) : null,
+      updatedAt: Math.max(project?.updatedAt || 0, plan?.updatedAt || 0, pcb?.updatedAt || 0),
     });
   });
 
   app.get("/api/engineering/kicad/active", (_req, res) => {
     const active = getActiveKicadProject();
     res.json({ ok: Boolean(active), active });
+  });
+
+  app.get("/api/engineering/kicad/pcb/plan", (_req, res) => {
+    const project = getActiveKicadProject();
+    if (!project) {
+      res.status(400).json({
+        ok: false,
+        error: "No active KiCad schematic found yet. Build the schematic first before planning the PCB.",
+      });
+      return;
+    }
+    const plan = getActiveDesignPlan();
+    res.json({
+      ok: true,
+      projectName: project.projectName,
+      ...getPcbPlanningQuestions(project, plan),
+    });
+  });
+
+  app.get("/api/engineering/kicad/pcb/active", (_req, res) => {
+    const board = getActivePcbBoard();
+    res.json({
+      ok: Boolean(board),
+      board,
+      svg: board ? buildKicadPcbSvg(board) : null,
+    });
+  });
+
+  app.post("/api/engineering/kicad/pcb/build", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const project = getActiveKicadProject();
+      if (!project) {
+        res.status(400).json({
+          ok: false,
+          error: "No active KiCad schematic found yet. Build the schematic before creating the PCB.",
+        });
+        return;
+      }
+      const plan = getActiveDesignPlan();
+      const rawOptions: Partial<PcbBoardOptions> = {
+        ...(typeof req.body?.sizeMode === "string"
+          ? { sizeMode: req.body.sizeMode as PcbSizeMode }
+          : {}),
+        ...(typeof req.body?.widthMm === "number" ? { widthMm: req.body.widthMm } : {}),
+        ...(typeof req.body?.heightMm === "number" ? { heightMm: req.body.heightMm } : {}),
+        ...(typeof req.body?.mountingHoles === "string"
+          ? { mountingHoles: req.body.mountingHoles as PcbMountingHoleType }
+          : {}),
+        ...(typeof req.body?.connectorPlacement === "string"
+          ? { connectorPlacement: req.body.connectorPlacement as PcbConnectorPlacement }
+          : {}),
+        ...(typeof req.body?.groundPlane === "boolean"
+          ? { groundPlane: req.body.groundPlane }
+          : {}),
+        ...(req.body?.layers === 2 || req.body?.layers === 4
+          ? { layers: req.body.layers as 2 | 4 }
+          : {}),
+        ...(typeof req.body?.powerTraceWidthMm === "number"
+          ? { powerTraceWidthMm: req.body.powerTraceWidthMm }
+          : {}),
+        ...(typeof req.body?.cornerRadiusMm === "number"
+          ? { cornerRadiusMm: req.body.cornerRadiusMm }
+          : {}),
+        ...(typeof req.body?.silkscreenTitle === "string"
+          ? { silkscreenTitle: req.body.silkscreenTitle }
+          : {}),
+      };
+      const built = buildKicadPcbFromSchematic(project, plan, rawOptions);
+      let openResult = {
+        ok: true,
+        executed: false,
+        message: built.summary,
+      };
+      const openInApp = req.body?.openInApp !== false;
+      if (openInApp && isDesktopModeEnabled()) {
+        openResult = await openOrReloadKicadPcb(built.board.pcbPath, built.board.proPath);
+      }
+      res.json({
+        ok: openResult.ok,
+        executed: openResult.executed,
+        message: `${built.summary} ${openResult.message}`.trim(),
+        board: built.board,
+        svg: built.svgPreview,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not generate KiCad PCB board.",
+      });
+    }
   });
 
   app.post("/api/engineering/kicad/project", async (req, res) => {
@@ -3231,6 +3406,222 @@ async function createApp() {
                             wireCount: active.wires.length,
                             netLabels: active.labels.map((l) => l.name),
                             components: active.parts.map((p) => `${p.ref}: ${p.value}`),
+                          },
+                        };
+                      }
+
+                      if (call.name === "plan_pcb_from_schematic") {
+                        const active = getActiveKicadProject();
+                        if (!active) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              hasActiveProject: false,
+                              result:
+                                "No active KiCad schematic found yet. Build the schematic first with build_kicad_from_plan or create_kicad_project before planning the PCB.",
+                            },
+                          };
+                        }
+                        const plan = getActiveDesignPlan();
+                        const planning = getPcbPlanningQuestions(active, plan);
+                        emitAction(
+                          "plan_pcb_from_schematic",
+                          `${active.projectName} (${planning.partCount} parts)`,
+                          true,
+                          false,
+                          `Prepared ${planning.questions.length} PCB layout questions (est. compact ${planning.estimatedCompactSizeMm.width}x${planning.estimatedCompactSizeMm.height} mm).`
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            projectName: active.projectName,
+                            partCount: planning.partCount,
+                            estimatedCompactSizeMm: planning.estimatedCompactSizeMm,
+                            questionsToAskUser: planning.questions,
+                            recommendedDefaults: planning.recommendedDefaults,
+                            instruction:
+                              "Briefly ask the user these practical PCB layout choices (board size compact vs custom mm, corner mounting holes, connector placement/side, and 2-layer bottom GND pour) BEFORE calling create_pcb_from_schematic.",
+                          },
+                        };
+                      }
+
+                      if (call.name === "create_pcb_from_schematic") {
+                        const active = getActiveKicadProject();
+                        if (!active) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              result:
+                                "No active KiCad schematic found yet. Build the schematic first before generating the PCB.",
+                            },
+                          };
+                        }
+                        const plan = getActiveDesignPlan();
+                        const rawSizeMode = args.sizeMode ? String(args.sizeMode).toLowerCase().trim() : undefined;
+                        const sizeMode: PcbSizeMode | undefined =
+                          rawSizeMode === "compact" || rawSizeMode === "standard" || rawSizeMode === "custom"
+                            ? rawSizeMode
+                            : undefined;
+                        const rawHoles = args.mountingHoles
+                          ? String(args.mountingHoles).toLowerCase().trim()
+                          : undefined;
+                        const mountingHoles: PcbMountingHoleType | undefined =
+                          rawHoles === "none" ||
+                          rawHoles === "m2" ||
+                          rawHoles === "m2.5" ||
+                          rawHoles === "m3" ||
+                          rawHoles === "m4"
+                            ? rawHoles
+                            : undefined;
+                        const rawConn = args.connectorPlacement
+                          ? String(args.connectorPlacement).toLowerCase().trim()
+                          : undefined;
+                        const connectorPlacement: PcbConnectorPlacement | undefined =
+                          rawConn === "opposite_edges" ||
+                          rawConn === "same_edge" ||
+                          rawConn === "bottom_side"
+                            ? rawConn
+                            : undefined;
+                        const widthMm =
+                          args.widthMm !== undefined && Number.isFinite(Number(args.widthMm))
+                            ? Number(args.widthMm)
+                            : undefined;
+                        const heightMm =
+                          args.heightMm !== undefined && Number.isFinite(Number(args.heightMm))
+                            ? Number(args.heightMm)
+                            : undefined;
+                        const layersNum = Number(args.layers);
+                        const layers: 2 | 4 | undefined =
+                          layersNum === 4 ? 4 : layersNum === 2 ? 2 : undefined;
+
+                        const built = buildKicadPcbFromSchematic(active, plan, {
+                          ...(sizeMode ? { sizeMode } : widthMm || heightMm ? { sizeMode: "custom" } : {}),
+                          ...(widthMm !== undefined ? { widthMm } : {}),
+                          ...(heightMm !== undefined ? { heightMm } : {}),
+                          ...(mountingHoles ? { mountingHoles } : {}),
+                          ...(connectorPlacement ? { connectorPlacement } : {}),
+                          ...(args.groundPlane !== undefined
+                            ? { groundPlane: Boolean(args.groundPlane) }
+                            : {}),
+                          ...(layers ? { layers } : {}),
+                          ...(args.powerTraceWidthMm !== undefined &&
+                          Number.isFinite(Number(args.powerTraceWidthMm))
+                            ? { powerTraceWidthMm: Number(args.powerTraceWidthMm) }
+                            : {}),
+                          ...(args.cornerRadiusMm !== undefined &&
+                          Number.isFinite(Number(args.cornerRadiusMm))
+                            ? { cornerRadiusMm: Number(args.cornerRadiusMm) }
+                            : {}),
+                          ...(args.silkscreenTitle
+                            ? { silkscreenTitle: String(args.silkscreenTitle) }
+                            : {}),
+                        });
+
+                        let openOk = true;
+                        let openExecuted = false;
+                        let openNote = built.summary;
+                        if (isDesktopModeEnabled()) {
+                          const launched = await openOrReloadKicadPcb(
+                            built.board.pcbPath,
+                            built.board.proPath
+                          );
+                          openOk = launched.ok;
+                          openExecuted = launched.executed;
+                          openNote = `${built.summary} ${launched.message}`.trim();
+                        }
+
+                        const pcbArtifact = {
+                          id: built.board.id,
+                          name: `${built.board.projectName} PCB`,
+                          filename: `${built.board.slug}.kicad_pcb`,
+                          svgFilename: `${built.board.slug}_pcb.svg`,
+                          bomFilename: `${built.board.slug}_bom.csv`,
+                          template: "custom" as KicadTemplateId,
+                          summary: built.summary,
+                          content: "",
+                          bomCsv: "",
+                          parts: built.board.footprints.map((f) => ({
+                            ref: f.ref,
+                            value: f.value,
+                            footprint: f.footprintName,
+                          })),
+                          svgPreview: built.svgPreview,
+                          savedPath: built.board.pcbPath,
+                          timestamp: built.board.updatedAt,
+                        };
+
+                        sendJson(clientWs, {
+                          type: "engineeringArtifact",
+                          kind: "kicad",
+                          artifact: pcbArtifact,
+                        });
+                        emitAction(
+                          "create_pcb_from_schematic",
+                          `${built.board.slug}.kicad_pcb (${built.board.widthMm}x${built.board.heightMm}mm)`,
+                          openOk,
+                          openExecuted,
+                          openNote
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: openOk,
+                            executed: openExecuted,
+                            projectName: built.board.projectName,
+                            pcbPath: built.board.pcbPath,
+                            widthMm: built.board.widthMm,
+                            heightMm: built.board.heightMm,
+                            layers: built.board.options.layers,
+                            mountingHoles: built.board.options.mountingHoles,
+                            connectorPlacement: built.board.options.connectorPlacement,
+                            groundPlane: built.board.options.groundPlane,
+                            footprintCount: built.board.footprints.length,
+                            trackCount: built.board.tracks.length,
+                            viaCount: built.board.vias.length,
+                            summary: built.summary,
+                            result: openNote,
+                          },
+                        };
+                      }
+
+                      if (call.name === "get_active_pcb_board") {
+                        const board = getActivePcbBoard();
+                        if (!board) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              hasActivePcb: false,
+                              result:
+                                "No active KiCad PCB board yet. Call plan_pcb_from_schematic first to gather layout preferences.",
+                            },
+                          };
+                        }
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            hasActivePcb: true,
+                            projectName: board.projectName,
+                            pcbPath: board.pcbPath,
+                            widthMm: board.widthMm,
+                            heightMm: board.heightMm,
+                            layers: board.options.layers,
+                            mountingHoles: board.options.mountingHoles,
+                            connectorPlacement: board.options.connectorPlacement,
+                            groundPlane: board.options.groundPlane,
+                            footprintCount: board.footprints.length,
+                            trackCount: board.tracks.length,
+                            viaCount: board.vias.length,
                           },
                         };
                       }

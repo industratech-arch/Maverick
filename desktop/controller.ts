@@ -2389,6 +2389,323 @@ export async function openOrReloadKicadProject(
   };
 }
 
+async function closeOpenKicadPcbOnly(
+  projectDir: string,
+  pcbPath: string
+): Promise<{ hadPcbWindow: boolean; bounds: CapturedWindowBounds | null }> {
+  if (process.platform !== "win32") {
+    return { hadPcbWindow: false, bounds: null };
+  }
+
+  const psScript = [
+    'Add-Type -TypeDefinition @"',
+    "using System;",
+    "using System.Text;",
+    "using System.Collections.Generic;",
+    "using System.Runtime.InteropServices;",
+    "public class MavPcbWin {",
+    "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);',
+    '  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);',
+    "  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }",
+    "  public static List<IntPtr> FindPcbWindows(HashSet<uint> pids) {",
+    "    var res = new List<IntPtr>();",
+    "    EnumWindows((hWnd, lParam) => {",
+    "      if (!IsWindowVisible(hWnd)) return true;",
+    "      uint pid = 0;",
+    "      GetWindowThreadProcessId(hWnd, out pid);",
+    "      if (!pids.Contains(pid)) return true;",
+    "      var sb = new StringBuilder(512);",
+    "      GetWindowText(hWnd, sb, sb.Capacity);",
+    "      string t = sb.ToString();",
+    '      if (t.IndexOf("PCB Editor", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".kicad_pcb", StringComparison.OrdinalIgnoreCase) >= 0) {',
+    "        res.Add(hWnd);",
+    "      }",
+    "      return true;",
+    "    }, IntPtr.Zero);",
+    "    return res;",
+    "  }",
+    "}",
+    '"@',
+    "Add-Type -AssemblyName UIAutomationClient",
+    "Add-Type -AssemblyName UIAutomationTypes",
+    "$procs = Get-Process -Name 'pcbnew','kicad' -ErrorAction SilentlyContinue",
+    "if (-not $procs) { Write-Output 'NONE'; exit 0 }",
+    "$pidSet = New-Object 'System.Collections.Generic.HashSet[uint32]'",
+    "foreach ($p in $procs) { [void]$pidSet.Add([uint32]$p.Id) }",
+    "$wins = [MavPcbWin]::FindPcbWindows($pidSet)",
+    "if ($wins.Count -eq 0) { Write-Output 'NO_PCB_WIN'; exit 0 }",
+    "$first = $wins[0]",
+    "$rect = New-Object MavPcbWin+RECT",
+    "[void][MavPcbWin]::GetWindowRect($first, [ref]$rect)",
+    "$maxed = [MavPcbWin]::IsZoomed($first)",
+    "Write-Output ('BOUNDS:' + $rect.Left + ',' + $rect.Top + ',' + ($rect.Right - $rect.Left) + ',' + ($rect.Bottom - $rect.Top) + ',' + $(if ($maxed) { '1' } else { '0' }))",
+    "foreach ($h in $wins) { [void][MavPcbWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }",
+    "for ($i = 0; $i -lt 8; $i++) {",
+    "  Start-Sleep -Milliseconds 110",
+    "  $still = [MavPcbWin]::FindPcbWindows($pidSet)",
+    "  if ($still.Count -eq 0) { Write-Output 'CLOSED_CLEAN'; exit 0 }",
+    "  try {",
+    "    $desk = [System.Windows.Automation.AutomationElement]::RootElement",
+    "    $btns = $desk.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))",
+    "    foreach ($b in $btns) {",
+    "      if ($b.Current.Name -match '^(Discard|Discard Changes|Don''t Save|No)$') {",
+    "        try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); break } catch {}",
+    "      }",
+    "    }",
+    "  } catch {}",
+    "}",
+    "Write-Output 'CLOSED_WAIT_TIMEOUT'",
+  ].join("\n");
+
+  let hadPcbWindow = false;
+  let bounds: CapturedWindowBounds | null = null;
+  try {
+    const out = await execFileStdout(
+      getPowerShellExe(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+      6000
+    );
+    logDesktop(`KiCad PCB refresh close output: ${out.trim().replace(/\r?\n/g, " | ") || "empty"}`);
+    const m = out.match(/BOUNDS:(-?\d+),(-?\d+),(\d+),(\d+),(0|1)/);
+    if (m) {
+      hadPcbWindow = true;
+      const w = Number(m[3]);
+      const h = Number(m[4]);
+      if (w >= 300 && h >= 200) {
+        bounds = {
+          x: Number(m[1]),
+          y: Number(m[2]),
+          width: w,
+          height: h,
+          maximized: m[5] === "1",
+        };
+      }
+    } else if (out.includes("CLOSED_")) {
+      hadPcbWindow = true;
+    }
+  } catch {
+    // Non-fatal.
+  }
+
+  const lckPath = path.join(projectDir, `~${path.basename(pcbPath)}.lck`);
+  const deadline = Date.now() + 1200;
+  while (Date.now() < deadline) {
+    const pcbAlive = await execFileStdout(
+      getTaskListExe(),
+      ["/FI", "IMAGENAME eq pcbnew.exe", "/NH"],
+      1500
+    )
+      .then((s) => s.toLowerCase().includes("pcbnew.exe"))
+      .catch(() => false);
+    if (!pcbAlive && !safeExistsSync(lckPath)) break;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  try {
+    await runExecFile(getTaskKillExe(), ["/IM", "pcbnew.exe", "/F", "/T"], 2500);
+  } catch {
+    // Already closed.
+  }
+  cleanStaleKicadLocks(projectDir);
+  await new Promise((r) => setTimeout(r, 140));
+  return { hadPcbWindow, bounds };
+}
+
+function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds) {
+  if (process.platform !== "win32" || !isDesktopModeEnabled()) return;
+  const x = Math.trunc(bounds.x);
+  const y = Math.trunc(bounds.y);
+  const w = Math.trunc(bounds.width);
+  const h = Math.trunc(bounds.height);
+  if (![x, y, w, h].every(Number.isFinite) || w < 300 || h < 200) return;
+  const showCmd = bounds.maximized ? 3 : 1;
+
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    "using System;",
+    "using System.Text;",
+    "using System.Runtime.InteropServices;",
+    "public class MavPcbSnap {",
+    "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+    '  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);',
+    "  public static IntPtr FindPcb() {",
+    "    IntPtr found = IntPtr.Zero;",
+    "    EnumWindows((hWnd, lParam) => {",
+    "      if (!IsWindowVisible(hWnd)) return true;",
+    "      var sb = new StringBuilder(512);",
+    "      GetWindowText(hWnd, sb, sb.Capacity);",
+    "      string t = sb.ToString();",
+    '      if (t.IndexOf("PCB Editor", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".kicad_pcb", StringComparison.OrdinalIgnoreCase) >= 0) {',
+    "        found = hWnd; return false;",
+    "      }",
+    "      return true;",
+    "    }, IntPtr.Zero);",
+    "    return found;",
+    "  }",
+    "}",
+    '"@',
+    "for ($i = 0; $i -lt 25; $i++) {",
+    "  Start-Sleep -Milliseconds 240",
+    "  $h = [MavPcbSnap]::FindPcb()",
+    "  if ($h -ne [IntPtr]::Zero) {",
+    "    [void][MavPcbSnap]::ShowWindow($h, 9)",
+    `    [void][MavPcbSnap]::MoveWindow($h, ${x}, ${y}, ${w}, ${h}, $true)`,
+    `    [void][MavPcbSnap]::ShowWindow($h, ${showCmd})`,
+    "    break",
+    "  }",
+    "}",
+  ].join("\n");
+
+  try {
+    execFile(
+      getPowerShellExe(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+      { timeout: 10_000, windowsHide: true },
+      () => {}
+    );
+  } catch {
+    // Non-fatal.
+  }
+}
+
+/**
+ * Opens or seamlessly refreshes the KiCad PCB Editor (`pcbnew.exe`) on the `.kicad_pcb`
+ * file without touching any open Schematic Editor (`eeschema.exe`) or Project Manager.
+ */
+export async function openOrReloadKicadPcb(
+  pcbPath: string,
+  proPath?: string
+): Promise<DesktopActionResult> {
+  const workspaceRoot = path.resolve(getWorkspaceRoot());
+  const resolvedPcb = path.resolve(pcbPath);
+  if (!resolvedPcb.startsWith(workspaceRoot + path.sep)) {
+    return {
+      ok: false,
+      executed: false,
+      message: "KiCad PCB file must be inside the active Maverick workspace folder.",
+    };
+  }
+  if (!safeExistsSync(resolvedPcb)) {
+    return {
+      ok: false,
+      executed: false,
+      message: `KiCad PCB file not found: ${path.basename(resolvedPcb)}.`,
+    };
+  }
+
+  const relPath = path.relative(workspaceRoot, resolvedPcb);
+  if (!isDesktopModeEnabled()) {
+    return {
+      ok: true,
+      executed: false,
+      target: path.basename(resolvedPcb),
+      savedPath: resolvedPcb,
+      message: `Saved ${relPath}. Open Maverick Desktop to launch it inside KiCad PCB Editor.`,
+    };
+  }
+
+  const projectDir = path.dirname(resolvedPcb);
+  let capturedBounds: CapturedWindowBounds | null = null;
+  let wasRefresh = false;
+
+  if (process.platform === "win32") {
+    const closed = await closeOpenKicadPcbOnly(projectDir, resolvedPcb);
+    wasRefresh = closed.hadPcbWindow;
+    capturedBounds = closed.bounds;
+
+    // Locate pcbnew.exe right beside kicad.exe or eeschema.exe
+    const scanned = await scanCoreApps();
+    const kicadInfo = scanned.kicad;
+    const candidateDirs = [
+      kicadInfo?.exePath ? path.dirname(kicadInfo.exePath) : null,
+      kicadInfo?.secondaryExePath ? path.dirname(kicadInfo.secondaryExePath) : null,
+    ].filter((d): d is string => Boolean(d));
+
+    let pcbExe: string | null = null;
+    for (const dir of candidateDirs) {
+      const candidate = path.join(dir, "pcbnew.exe");
+      if (safeExistsSync(candidate)) {
+        pcbExe = candidate;
+        break;
+      }
+    }
+    if (!pcbExe) {
+      pcbExe = scanWindowsExecutable(["kicad"], ["pcbnew.exe"], ["bin", ""]);
+    }
+
+    if (pcbExe && safeExistsSync(pcbExe)) {
+      await spawnDetachedExe(pcbExe, [resolvedPcb]);
+      if (capturedBounds) {
+        scheduleRestoreKicadPcbBounds(capturedBounds);
+      } else {
+        scheduleMoveForegroundToWorkMonitor();
+      }
+      return {
+        ok: true,
+        executed: true,
+        target: path.basename(resolvedPcb),
+        savedPath: resolvedPcb,
+        message: wasRefresh
+          ? `Refreshed ${path.basename(resolvedPcb)} live in KiCad PCB Editor.`
+          : `Opened ${path.basename(resolvedPcb)} in KiCad PCB Editor on the other screen.`,
+      };
+    }
+
+    // File-association fallback
+    await launchViaExplorerSafe(resolvedPcb);
+    if (capturedBounds) {
+      scheduleRestoreKicadPcbBounds(capturedBounds);
+    } else {
+      scheduleMoveForegroundToWorkMonitor();
+    }
+    return {
+      ok: true,
+      executed: true,
+      target: path.basename(resolvedPcb),
+      savedPath: resolvedPcb,
+      message: `Opened ${path.basename(resolvedPcb)} in KiCad PCB Editor.`,
+    };
+  }
+
+  const spec = CORE_APPS.find((s) => s.id === "kicad");
+  if (spec) {
+    const launched = await launchCoreAppInternal(spec, resolvedPcb, false);
+    if (!launched.ok && proPath && safeExistsSync(proPath)) {
+      const fb = await launchCoreAppInternal(spec, proPath, false);
+      return {
+        ok: fb.ok,
+        executed: fb.ok,
+        target: path.basename(proPath),
+        savedPath: resolvedPcb,
+        message: fb.message,
+      };
+    }
+    return {
+      ok: launched.ok,
+      executed: launched.ok,
+      target: path.basename(resolvedPcb),
+      savedPath: resolvedPcb,
+      message: launched.message,
+    };
+  }
+
+  return {
+    ok: false,
+    executed: false,
+    message: "KiCad desktop configuration not found.",
+  };
+}
+
 export async function saveAndOpenEngineeringFile(
   kind: "kicad" | "freecad" | "excel" | "schematic_svg",
   rawFilename: string,
