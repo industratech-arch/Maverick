@@ -92,7 +92,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.0";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.1";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -1039,7 +1039,7 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
   "DASHBOARD & GLOBE COLOR LEGEND: Red still = standby/off/muted. Deep royal blue rotating = listening. Vivid yellow = speaking. Emerald green with radar scan sweep & orbital rings = thinking/executing a task. ALWAYS call get_dashboard_state when asked what is currently on the dashboard or screen, and ALWAYS call preview_globe_state when asked to show or preview a globe color/mode (e.g. 'show me your thinking globe' -> preview_globe_state(state='thinking'); 'back to normal' -> preview_globe_state(state='live')).",
   "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "ELECTRONICS & KICAD 2-PHASE WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick updates the schematic ON THE FLY without closing & reopening KiCad on every edit (only set forceReopen=true if the user explicitly asks to close and reopen KiCad).",
+  "ELECTRONICS & KICAD 2-PHASE WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick saves the update to the same .kicad_sch file and automatically refreshes the open KiCad Schematic Editor window in place so changes appear immediately without spawning duplicate windows.",
   "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 3 short natural sentences, no markdown, bullets, emojis, or asterisks, and ask clear questions whenever a design decision needs the user's input.",
 ].join(" ");
 
@@ -2080,7 +2080,7 @@ async function createApp() {
         openResult = await openOrReloadKicadProject(
           updated.project.schPath,
           updated.project.proPath,
-          { forceReopen: Boolean(req.body?.forceReopen), openIfClosed: false }
+          { forceReopen: Boolean(req.body?.forceReopen) }
         );
       }
 
@@ -3353,7 +3353,6 @@ async function createApp() {
                             updated.project.proPath,
                             {
                               forceReopen: Boolean(args.forceReopen),
-                              openIfClosed: false,
                             }
                           );
                           openOk = launched.ok;

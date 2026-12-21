@@ -2060,69 +2060,229 @@ async function forceCloseKicad(
   }
 }
 
+interface CapturedWindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
 /**
- * Attempts a gentle in-place "File -> Revert" inside an ALREADY-OPEN KiCad Schematic Editor
- * window on Windows using UI Automation — ZERO closing or reopening of KiCad!
+ * KiCad 8/9 Eeschema does not have a "File -> Revert" or live file-watch reload.
+ * To reliably refresh an ALREADY-OPEN schematic without spawning duplicate windows
+ * or killing the KiCad Project Manager, this captures the Schematic Editor window's
+ * exact screen bounds, closes ONLY the Schematic Editor window cleanly (dismissing
+ * any Discard prompt if needed), clears stale .lck files, and returns the captured
+ * bounds so the refreshed Eeschema window snaps straight back into the exact same spot.
  */
-async function refreshOpenKicadInPlace(): Promise<boolean> {
-  if (process.platform !== "win32") return false;
+async function closeOpenKicadSchematicOnly(
+  projectDir: string,
+  schPath: string,
+  allowKillProjectManager = false
+): Promise<{ hadSchematicWindow: boolean; bounds: CapturedWindowBounds | null }> {
+  if (process.platform !== "win32") {
+    return { hadSchematicWindow: false, bounds: null };
+  }
+
   const psScript = [
+    'Add-Type -TypeDefinition @"',
+    "using System;",
+    "using System.Text;",
+    "using System.Collections.Generic;",
+    "using System.Runtime.InteropServices;",
+    "public class MavKicadWin {",
+    "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);',
+    '  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);',
+    "  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }",
+    "  public static List<IntPtr> FindKicadSchematicWindows(HashSet<uint> pids) {",
+    "    var res = new List<IntPtr>();",
+    "    EnumWindows((hWnd, lParam) => {",
+    "      if (!IsWindowVisible(hWnd)) return true;",
+    "      uint pid = 0;",
+    "      GetWindowThreadProcessId(hWnd, out pid);",
+    "      if (!pids.Contains(pid)) return true;",
+    "      var sb = new StringBuilder(512);",
+    "      GetWindowText(hWnd, sb, sb.Capacity);",
+    "      string t = sb.ToString();",
+    '      if (t.IndexOf("Schematic Editor", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".kicad_sch", StringComparison.OrdinalIgnoreCase) >= 0) {',
+    "        res.Add(hWnd);",
+    "      }",
+    "      return true;",
+    "    }, IntPtr.Zero);",
+    "    return res;",
+    "  }",
+    "}",
+    '"@',
     "Add-Type -AssemblyName UIAutomationClient",
     "Add-Type -AssemblyName UIAutomationTypes",
-    "$procs = Get-Process -Name 'eeschema','kicad' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }",
-    "if (-not $procs) { Write-Output 'NO_WINDOW'; exit 0 }",
-    "$target = $procs | Where-Object { $_.MainWindowTitle -match 'Schematic Editor|\\.kicad_sch' } | Select-Object -First 1",
-    "if (-not $target) { $target = $procs | Select-Object -First 1 }",
-    "$root = [System.Windows.Automation.AutomationElement]::FromHandle($target.MainWindowHandle)",
-    "if (-not $root) { Write-Output 'NO_ROOT'; exit 0 }",
-    "$fileCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'File')",
-    "$fileMenu = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $fileCond)",
-    "if (-not $fileMenu) { Write-Output 'NO_FILE_MENU'; exit 0 }",
-    "try {",
-    "  $ec = $fileMenu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)",
-    "  $ec.Expand()",
-    "  Start-Sleep -Milliseconds 180",
-    "  $allItems = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)))",
-    "  $revert = $null",
-    "  foreach ($it in $allItems) { if ($it.Current.Name -match '^Revert') { $revert = $it; break } }",
-    "  if (-not $revert) { try { $ec.Collapse() } catch {}; Write-Output 'NO_REVERT'; exit 0 }",
-    "  $inv = $revert.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)",
-    "  $inv.Invoke()",
-    "  Start-Sleep -Milliseconds 250",
-    "  $desk = [System.Windows.Automation.AutomationElement]::RootElement",
-    "  $btns = $desk.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))",
-    "  foreach ($b in $btns) {",
-    "    if ($b.Current.Name -match '^(Revert|Yes)$') {",
-    "      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); break } catch {}",
+    "$procs = Get-Process -Name 'eeschema','kicad' -ErrorAction SilentlyContinue",
+    "if (-not $procs) { Write-Output 'NONE'; exit 0 }",
+    "$pidSet = New-Object 'System.Collections.Generic.HashSet[uint32]'",
+    "foreach ($p in $procs) { [void]$pidSet.Add([uint32]$p.Id) }",
+    "$wins = [MavKicadWin]::FindKicadSchematicWindows($pidSet)",
+    "if ($wins.Count -eq 0) { Write-Output 'NO_SCH_WIN'; exit 0 }",
+    "$first = $wins[0]",
+    "$rect = New-Object MavKicadWin+RECT",
+    "[void][MavKicadWin]::GetWindowRect($first, [ref]$rect)",
+    "$maxed = [MavKicadWin]::IsZoomed($first)",
+    "Write-Output ('BOUNDS:' + $rect.Left + ',' + $rect.Top + ',' + ($rect.Right - $rect.Left) + ',' + ($rect.Bottom - $rect.Top) + ',' + $(if ($maxed) { '1' } else { '0' }))",
+    "foreach ($h in $wins) { [void][MavKicadWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }",
+    "for ($i = 0; $i -lt 8; $i++) {",
+    "  Start-Sleep -Milliseconds 110",
+    "  $still = [MavKicadWin]::FindKicadSchematicWindows($pidSet)",
+    "  if ($still.Count -eq 0) { Write-Output 'CLOSED_CLEAN'; exit 0 }",
+    "  try {",
+    "    $desk = [System.Windows.Automation.AutomationElement]::RootElement",
+    "    $btns = $desk.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))",
+    "    foreach ($b in $btns) {",
+    "      if ($b.Current.Name -match '^(Discard|Discard Changes|Don''t Save|No)$') {",
+    "        try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); break } catch {}",
+    "      }",
     "    }",
-    "  }",
-    "  Write-Output 'REVERTED'",
-    "} catch {",
-    "  Write-Output 'UIA_ERR'",
+    "  } catch {}",
     "}",
+    "Write-Output 'CLOSED_WAIT_TIMEOUT'",
   ].join("\n");
 
+  let hadSchematicWindow = false;
+  let bounds: CapturedWindowBounds | null = null;
   try {
     const out = await execFileStdout(
       getPowerShellExe(),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
-      5500
+      6000
     );
-    const ok = out.includes("REVERTED");
-    logDesktop(`KiCad in-place UIA revert result: ${out.trim() || "empty"}`);
-    return ok;
+    logDesktop(`KiCad schematic refresh close output: ${out.trim().replace(/\r?\n/g, " | ") || "empty"}`);
+    const m = out.match(/BOUNDS:(-?\d+),(-?\d+),(\d+),(\d+),(0|1)/);
+    if (m) {
+      hadSchematicWindow = true;
+      const w = Number(m[3]);
+      const h = Number(m[4]);
+      if (w >= 300 && h >= 200) {
+        bounds = {
+          x: Number(m[1]),
+          y: Number(m[2]),
+          width: w,
+          height: h,
+          maximized: m[5] === "1",
+        };
+      }
+    } else if (out.includes("CLOSED_")) {
+      hadSchematicWindow = true;
+    }
   } catch {
-    return false;
+    // Fall through to lock/process cleanup check.
+  }
+
+  // Wait briefly for standalone eeschema.exe and any .lck file to clear.
+  const lckName = `~${path.basename(schPath)}.lck`;
+  const lckPath = path.join(projectDir, lckName);
+  const deadline = Date.now() + 1200;
+  while (Date.now() < deadline) {
+    const eeschemaAlive = await execFileStdout(
+      getTaskListExe(),
+      ["/FI", "IMAGENAME eq eeschema.exe", "/NH"],
+      1500
+    )
+      .then((s) => s.toLowerCase().includes("eeschema.exe"))
+      .catch(() => false);
+    if (!eeschemaAlive && !safeExistsSync(lckPath)) break;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  // If standalone eeschema.exe is still hanging around, terminate ONLY eeschema.exe (never kicad.exe unless requested).
+  try {
+    await runExecFile(getTaskKillExe(), ["/IM", "eeschema.exe", "/F", "/T"], 2500);
+  } catch {
+    // Already closed.
+  }
+  if (allowKillProjectManager) {
+    try {
+      await runExecFile(getTaskKillExe(), ["/IM", "kicad.exe", "/F", "/T"], 2500);
+    } catch {
+      // Not running.
+    }
+  }
+  cleanStaleKicadLocks(projectDir);
+  await new Promise((r) => setTimeout(r, 140));
+  return { hadSchematicWindow, bounds };
+}
+
+function scheduleRestoreKicadBounds(bounds: CapturedWindowBounds) {
+  if (process.platform !== "win32" || !isDesktopModeEnabled()) return;
+  const x = Math.trunc(bounds.x);
+  const y = Math.trunc(bounds.y);
+  const w = Math.trunc(bounds.width);
+  const h = Math.trunc(bounds.height);
+  if (![x, y, w, h].every(Number.isFinite) || w < 300 || h < 200) return;
+  const showCmd = bounds.maximized ? 3 : 1;
+
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    "using System;",
+    "using System.Text;",
+    "using System.Runtime.InteropServices;",
+    "public class MavKicadSnap {",
+    "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+    '  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);',
+    "  public static IntPtr FindSch() {",
+    "    IntPtr found = IntPtr.Zero;",
+    "    EnumWindows((hWnd, lParam) => {",
+    "      if (!IsWindowVisible(hWnd)) return true;",
+    "      var sb = new StringBuilder(512);",
+    "      GetWindowText(hWnd, sb, sb.Capacity);",
+    "      string t = sb.ToString();",
+    '      if (t.IndexOf("Schematic Editor", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".kicad_sch", StringComparison.OrdinalIgnoreCase) >= 0) {',
+    "        found = hWnd; return false;",
+    "      }",
+    "      return true;",
+    "    }, IntPtr.Zero);",
+    "    return found;",
+    "  }",
+    "}",
+    '"@',
+    "for ($i = 0; $i -lt 25; $i++) {",
+    "  Start-Sleep -Milliseconds 240",
+    "  $h = [MavKicadSnap]::FindSch()",
+    "  if ($h -ne [IntPtr]::Zero) {",
+    "    [void][MavKicadSnap]::ShowWindow($h, 9)",
+    `    [void][MavKicadSnap]::MoveWindow($h, ${x}, ${y}, ${w}, ${h}, $true)`,
+    `    [void][MavKicadSnap]::ShowWindow($h, ${showCmd})`,
+    "    break",
+    "  }",
+    "}",
+  ].join("\n");
+
+  try {
+    execFile(
+      getPowerShellExe(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+      { timeout: 10_000, windowsHide: true },
+      () => {}
+    );
+  } catch {
+    // Non-fatal.
   }
 }
 
 /**
- * Non-disruptive KiCad project handler:
+ * Seamless KiCad Schematic Editor loader & live refresher:
  * - If KiCad is NOT open yet: launches ONE clean Eeschema window on the work monitor.
- * - If KiCad IS ALREADY open: NEVER kills/reopens it on edits! Attempts gentle in-place
- *   File -> Revert inside the open window, or leaves KiCad open cleanly while the live
- *   supervision view shows every edit immediately on the fly.
- * - Only closes & reopens KiCad if the user explicitly requests `forceReopen: true`.
+ * - If KiCad Schematic Editor IS ALREADY open: captures its exact window bounds,
+ *   cleanly refreshes ONLY the Schematic Editor window (leaving KiCad Project Manager
+ *   untouched), clears lock files, and reopens the updated .kicad_sch in the exact
+ *   same screen position so changes ALWAYS appear immediately with zero duplicate windows.
  */
 export async function openOrReloadKicadProject(
   schPath: string,
@@ -2168,27 +2328,22 @@ export async function openOrReloadKicadProject(
 
   const projectDir = path.dirname(resolvedSch);
   const runningStatus = await verifyProcessRunning(spec, 300);
+  let capturedBounds: CapturedWindowBounds | null = null;
+  let wasRefresh = false;
 
   if (runningStatus.running) {
-    if (!options?.forceReopen) {
-      // NEVER kill & reopen KiCad during live modifications!
-      const reverted = await refreshOpenKicadInPlace();
-      return {
-        ok: true,
-        executed: true,
-        target: path.basename(resolvedSch),
-        savedPath: resolvedSch,
-        message: reverted
-          ? `Updated ${path.basename(resolvedSch)} live inside your open KiCad window without closing KiCad.`
-          : `Updated ${path.basename(resolvedSch)} in place (KiCad stayed open — live monitor updated immediately, or press File -> Revert in KiCad to refresh).`,
-      };
+    wasRefresh = true;
+    if (process.platform === "win32") {
+      const closed = await closeOpenKicadSchematicOnly(
+        projectDir,
+        resolvedSch,
+        Boolean(options?.forceReopen)
+      );
+      capturedBounds = closed.bounds;
+    } else {
+      await forceCloseKicad(spec, projectDir);
+      await new Promise((r) => setTimeout(r, 300));
     }
-
-    logDesktop(
-      `Explicit KiCad reopen requested (PID ${runningStatus.pid ?? "?"}) — closing cleanly before reopening ${path.basename(resolvedSch)}.`
-    );
-    await forceCloseKicad(spec, projectDir);
-    await new Promise((r) => setTimeout(r, 350));
   } else {
     if (options?.openIfClosed === false) {
       return {
@@ -2196,14 +2351,18 @@ export async function openOrReloadKicadProject(
         executed: true,
         target: path.basename(resolvedSch),
         savedPath: resolvedSch,
-        message: `Updated ${path.basename(resolvedSch)} on disk (live supervision monitor updated on the fly).`,
+        message: `Updated ${path.basename(resolvedSch)} on disk.`,
       };
     }
     cleanStaleKicadLocks(projectDir);
   }
 
-  // Prefer eeschema.exe directly on the .kicad_sch so the A4 schematic frame appears immediately on the work monitor.
+  // Launch eeschema.exe directly on the updated .kicad_sch so the fresh schematic displays immediately.
   const launched = await launchCoreAppInternal(spec, resolvedSch, true);
+  if (launched.ok && capturedBounds) {
+    scheduleRestoreKicadBounds(capturedBounds);
+  }
+
   if (!launched.ok && proPath && safeExistsSync(proPath)) {
     const fallback = await launchCoreAppInternal(spec, proPath, false);
     return {
@@ -2212,7 +2371,7 @@ export async function openOrReloadKicadProject(
       target: path.basename(proPath),
       savedPath: resolvedSch,
       message: fallback.ok
-        ? `Opened ${path.basename(proPath)} in KiCad on the other screen.`
+        ? `${wasRefresh ? "Refreshed" : "Opened"} ${path.basename(proPath)} in KiCad on the other screen.`
         : fallback.message,
     };
   }
@@ -2223,7 +2382,9 @@ export async function openOrReloadKicadProject(
     target: path.basename(resolvedSch),
     savedPath: resolvedSch,
     message: launched.ok
-      ? `Opened ${path.basename(resolvedSch)} in KiCad on the other screen.`
+      ? wasRefresh
+        ? `Refreshed ${path.basename(resolvedSch)} live in your KiCad Schematic Editor window.`
+        : `Opened ${path.basename(resolvedSch)} in KiCad on the other screen.`
       : launched.message,
   };
 }

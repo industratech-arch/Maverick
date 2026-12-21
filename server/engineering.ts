@@ -249,6 +249,12 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 5.08, 1.27, 180, 2.54, "Pin_1", "1"),
       kicadPin("passive", 5.08, -1.27, 180, 2.54, "Pin_2", "2"),
     ].join("\n");
+  } else if (libId === "Connector:Screw_Terminal_01x02_Left") {
+    graphics = `        (rectangle (start -2.54 3.81) (end 2.54 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = [
+      kicadPin("passive", -5.08, 1.27, 0, 2.54, "Pin_1", "1"),
+      kicadPin("passive", -5.08, -1.27, 0, 2.54, "Pin_2", "2"),
+    ].join("\n");
   } else if (libId === "Connector:Screw_Terminal_01x03") {
     graphics = `        (rectangle (start -2.54 5.08) (end 2.54 -5.08) (stroke (width 0.254) (type default)) (fill (type background)))`;
     pins = [
@@ -288,10 +294,26 @@ function buildLibSymbolDef(libId: string): string {
     }
   }
 
+  const isPower = libId.startsWith("power:");
+  const isPassive =
+    libId.startsWith("Device:") || isPower;
+  const isTwoPinConn =
+    libId === "Connector:Conn_01x02_Pin" ||
+    libId === "Connector:Screw_Terminal_01x02" ||
+    libId === "Connector:Screw_Terminal_01x02_Left";
+
+  const symbolHeaderFlags = isPower
+    ? `(power) (pin_numbers hide) (pin_names (offset 0) hide) (in_bom yes) (on_board yes)`
+    : isPassive
+    ? `(pin_numbers hide) (pin_names (offset 0) hide) (in_bom yes) (on_board yes)`
+    : isTwoPinConn
+    ? `(pin_names (offset 0.508) hide) (in_bom yes) (on_board yes)`
+    : `(pin_names (offset 1.016)) (in_bom yes) (on_board yes)`;
+
   return [
-    `    (symbol "${escapeSexpr(libId)}" (pin_names (offset 1.016)) (in_bom yes) (on_board yes)`,
-    `      (property "Reference" "${refPrefix}" (at 0 5.08 0) (effects (font (size 1.27 1.27))))`,
-    `      (property "Value" "${escapeSexpr(shortName)}" (at 0 -5.08 0) (effects (font (size 1.27 1.27))))`,
+    `    (symbol "${escapeSexpr(libId)}" ${symbolHeaderFlags}`,
+    `      (property "Reference" "${refPrefix}" (at 0 5.08 0) (effects (font (size 1.1 1.1))${isPower ? " hide" : ""}))`,
+    `      (property "Value" "${escapeSexpr(shortName)}" (at 0 -5.08 0) (effects (font (size 1.1 1.1))))`,
     `      (symbol "${escapeSexpr(shortName || "SYM")}_0_1"`,
     graphics,
     `      )`,
@@ -357,6 +379,139 @@ function normalizeKicadPaper(raw?: string): string {
   return allowed.has(cleaned) ? cleaned : "A4";
 }
 
+interface SymbolLabelLayout {
+  refX: number;
+  refY: number;
+  valX: number;
+  valY: number;
+  justify: "" | " (justify left)" | " (justify right)";
+  hideRef?: boolean;
+}
+
+/**
+ * Computes tight, upright (0° horizontal), non-overlapping Reference & Value
+ * coordinates centered relative to each symbol's real KiCad geometry and orientation.
+ */
+function computeSymbolLabelLayout(
+  libId: string,
+  x: number,
+  y: number,
+  rotation: number
+): SymbolLabelLayout {
+  const r = (v: number) => Math.round(v * 100) / 100;
+  const rot = ((rotation % 360) + 360) % 360;
+
+  if (libId.startsWith("power:")) {
+    return {
+      refX: r(x),
+      refY: r(y + 6.0),
+      valX: r(x),
+      valY: r(y + 4.1),
+      justify: "",
+      hideRef: true,
+    };
+  }
+
+  // Switching/Linear ICs, Modules, Relays — stack centered tightly ABOVE the top border
+  if (
+    libId === "Regulator_Switching:LM2596" ||
+    libId === "Regulator_Switching:XL1509" ||
+    libId === "Regulator_Switching:Buck_IC"
+  ) {
+    return {
+      refX: r(x),
+      refY: r(y - 9.65),
+      valX: r(x),
+      valY: r(y - 7.75),
+      justify: "",
+    };
+  }
+  if (libId === "Regulator_Linear:L7805") {
+    return {
+      refX: r(x),
+      refY: r(y - 7.1),
+      valX: r(x),
+      valY: r(y - 5.2),
+      justify: "",
+    };
+  }
+  if (libId === "RF_Module:ESP32-WROOM-32") {
+    return {
+      refX: r(x),
+      refY: r(y - 12.2),
+      valX: r(x),
+      valY: r(y - 10.3),
+      justify: "",
+    };
+  }
+  if (libId === "Relay:Relay_SPDT") {
+    return {
+      refX: r(x + 2.54),
+      refY: r(y - 8.4),
+      valX: r(x + 2.54),
+      valY: r(y - 6.5),
+      justify: "",
+    };
+  }
+
+  // Connectors (J1, J2, terminal blocks) — centered tightly ABOVE the top edge (pins exit left/right)
+  if (libId.startsWith("Connector:")) {
+    const halfH = libId.includes("01x03") ? 5.08 : 3.81;
+    return {
+      refX: r(x),
+      refY: r(y - halfH - 3.3),
+      valX: r(x),
+      valY: r(y - halfH - 1.4),
+      justify: "",
+    };
+  }
+
+  // Horizontal 2-pin passives (rot 90 / 270, e.g. F1 fuse, L1 inductor) — Reference centered tightly ABOVE, Value centered tightly BELOW
+  if (rot === 90 || rot === 270) {
+    const halfH = libId === "Device:C" || libId === "Device:C_Polarized" ? 2.05 : 1.3;
+    return {
+      refX: r(x),
+      refY: r(y - halfH - 1.45),
+      valX: r(x),
+      valY: r(y + halfH + 1.35),
+      justify: "",
+    };
+  }
+
+  // Transistors — centered vertically right beside body circle
+  if (libId.startsWith("Transistor_")) {
+    return {
+      refX: r(x + 3.9),
+      refY: r(y - 0.95),
+      valX: r(x + 3.9),
+      valY: r(y + 0.95),
+      justify: " (justify left)",
+    };
+  }
+
+  // Vertical 2-pin passives (rot 0 / 180) — vertically centered on component middle, tucked tightly beside body right edge (clear of vertical top/bottom wires!)
+  let bodyRight = 1.1;
+  if (libId === "Device:L") bodyRight = 0.75;
+  else if (libId === "Device:C" || libId === "Device:C_Polarized") bodyRight = 2.05;
+  else if (libId === "Device:LED") bodyRight = 3.35;
+  else if (
+    libId === "Device:D" ||
+    libId === "Device:D_Schottky" ||
+    libId === "Device:D_TVS"
+  ) {
+    bodyRight = 1.65;
+  }
+
+  const labelX = r(x + bodyRight + 0.85);
+  return {
+    refX: labelX,
+    refY: r(y - 0.95),
+    valX: labelX,
+    valY: r(y + 0.95),
+    justify: " (justify left)",
+  };
+}
+
 function buildSymbolInstance(
   libId: string,
   ref: string,
@@ -364,15 +519,24 @@ function buildSymbolInstance(
   footprint: string,
   x: number,
   y: number,
-  rotation = 0
+  rotation = 0,
+  mpn?: string
 ): string {
+  const layout = computeSymbolLabelLayout(libId, x, y, rotation);
+  const refEffects = `(effects (font (size 1.1 1.1))${layout.justify}${layout.hideRef ? " hide" : ""})`;
+  const valEffects = `(effects (font (size 1.1 1.1))${layout.justify})`;
+  const mpnLines = mpn
+    ? [`    (property "MPN" "${escapeSexpr(mpn)}" (at ${x} ${y} 0) (effects (font (size 1.1 1.1)) hide))`]
+    : [];
+
   return [
     `  (symbol (lib_id "${escapeSexpr(libId)}") (at ${x} ${y} ${rotation}) (unit 1)`,
     `    (exclude_from_sim no) (in_bom yes) (on_board yes)`,
     `    (uuid "${crypto.randomUUID()}")`,
-    `    (property "Reference" "${escapeSexpr(ref)}" (at ${x + 4.5} ${y - 2.5} 0) (effects (font (size 1.27 1.27)) (justify left)))`,
-    `    (property "Value" "${escapeSexpr(value)}" (at ${x + 4.5} ${y} 0) (effects (font (size 1.27 1.27)) (justify left)))`,
-    `    (property "Footprint" "${escapeSexpr(footprint)}" (at ${x} ${y} 0) (effects (font (size 1.27 1.27)) hide))`,
+    `    (property "Reference" "${escapeSexpr(ref)}" (at ${layout.refX} ${layout.refY} 0) ${refEffects})`,
+    `    (property "Value" "${escapeSexpr(value)}" (at ${layout.valX} ${layout.valY} 0) ${valEffects})`,
+    `    (property "Footprint" "${escapeSexpr(footprint)}" (at ${x} ${y} 0) (effects (font (size 1.1 1.1)) hide))`,
+    ...mpnLines,
     `  )`,
   ].join("\n");
 }
@@ -874,6 +1038,7 @@ export async function generateKicadSchematic(
 export interface KicadPlacedPart {
   ref: string;
   value: string;
+  mpn?: string;
   footprint: string;
   lib: string;
   x: number;
@@ -1083,7 +1248,8 @@ function renderKicadProjectSchematic(state: KicadProjectState): string {
         part.footprint,
         part.x,
         part.y,
-        part.rotation ?? 0
+        part.rotation ?? 0,
+        part.mpn
       )
     );
   }
@@ -1133,6 +1299,10 @@ function getLocalPinCoords(libId: string, pinRaw?: string): { px: number; py: nu
   if (libId === "Connector:Conn_01x02_Pin" || libId === "Connector:Screw_Terminal_01x02") {
     if (p === "2" || p === "GND" || p === "PIN_2") return { px: 5.08, py: -1.27 };
     return { px: 5.08, py: 1.27 };
+  }
+  if (libId === "Connector:Screw_Terminal_01x02_Left") {
+    if (p === "2" || p === "GND" || p === "PIN_2") return { px: -5.08, py: -1.27 };
+    return { px: -5.08, py: 1.27 };
   }
   if (
     libId === "Device:LED" ||
@@ -1617,16 +1787,26 @@ export function updateKicadProject(params: {
       const existingIdx = active.parts.findIndex(
         (p) => p.ref.toUpperCase() === defaults.ref.toUpperCase()
       );
-      const idx = existingIdx >= 0 ? existingIdx : active.parts.length;
-      const col = idx % 5;
-      const row = Math.floor(idx / 5);
+      const extraIndex =
+        existingIdx >= 0
+          ? existingIdx
+          : active.parts.filter((p) => p.y >= 134).length;
+      const col = extraIndex % 5;
+      const row = Math.floor(extraIndex / 5);
+      const hasExistingCircuit = active.parts.some((p) => p.y < 130);
+      const defaultX = hasExistingCircuit
+        ? roundMm(45.72 + col * 30.48)
+        : roundMm(55.88 + (active.parts.length % 5) * 38.1);
+      const defaultY = hasExistingCircuit
+        ? roundMm(142.24 + row * 17.78)
+        : roundMm(50.8 + Math.floor(active.parts.length / 5) * 30.48);
       const placed: KicadPlacedPart = {
         ref: defaults.ref,
         value: String(input.value).trim().slice(0, 48),
         footprint: defaults.footprint,
         lib: defaults.lib,
-        x: Number.isFinite(input.x) ? Number(input.x) : 55.88 + col * 38.1,
-        y: Number.isFinite(input.y) ? Number(input.y) : 50.8 + row * 30.48,
+        x: Number.isFinite(input.x) ? Number(input.x) : defaultX,
+        y: Number.isFinite(input.y) ? Number(input.y) : defaultY,
         rotation: Number.isFinite(input.rotation) ? Number(input.rotation) : 0,
         notes: input.notes?.trim() ? input.notes.trim().slice(0, 80) : undefined,
       };
@@ -1758,44 +1938,72 @@ export function buildKicadFromDesignPlan(
   const placeComponents = stage !== "frame";
   const placeNets = stage === "nets" || stage === "full";
 
-  // Clean A4 Landscape KiCad 2.54mm schematic coordinates (entire circuit sits inside x=35..262, y=42..145, completely clear of bottom-right title block!)
+  // Clean A4 Landscape KiCad 2.54mm schematic coordinates with generous column spacing
+  // so every 0° horizontal label sits tightly next to its component with ZERO overlap on bodies or wires.
   const yTopBus = 66.04; // Top power rail (VIN -> SW -> VOUT)
-  const yGndBus = 116.84; // Common ground bus
-  const yShuntMid = 91.44; // Vertical shunt component center
+  const yGndBus = 121.92; // Common ground bus
+  const yShuntMid = 93.98; // Vertical shunt component center
 
   const rolePlacement: Record<PlanPartRole, { x: number; y: number; rot: number }> = {
-    input_conn: { x: 40.64, y: 67.31, rot: 0 }, // Pin1 at (45.72, 66.04), Pin2 at (45.72, 68.58)
-    fuse: { x: 63.5, y: yTopBus, rot: 90 }, // Pin1 left (59.69, 66.04), Pin2 right (67.31, 66.04)
-    reverse_diode: { x: 76.2, y: yTopBus, rot: 90 },
-    tvs: { x: 81.28, y: yShuntMid, rot: 180 }, // K top (81.28, 87.63), A bot (81.28, 95.25)
-    input_cap_bulk: { x: 96.52, y: yShuntMid, rot: 0 },
-    input_cap_ceramic: { x: 111.76, y: yShuntMid, rot: 0 },
+    input_conn: { x: 30.48, y: 67.31, rot: 0 }, // Pin1 (35.56, 66.04), Pin2 (35.56, 68.58)
+    fuse: { x: 53.34, y: yTopBus, rot: 90 }, // Pin1 left (49.53, 66.04), Pin2 right (57.15, 66.04)
+    reverse_diode: { x: 63.5, y: yTopBus, rot: 90 },
+    tvs: { x: 68.58, y: yShuntMid, rot: 180 }, // K top (68.58, 90.17), A bot (68.58, 97.79)
+    input_cap_bulk: { x: 86.36, y: yShuntMid, rot: 0 },
+    input_cap_ceramic: { x: 104.14, y: yShuntMid, rot: 0 },
     buck_ic: { x: 137.16, y: 69.85, rot: 0 }, // Pin1 VIN (127.0, 66.04), Pin2 SW (147.32, 66.04), Pin3 GND (137.16, 78.74), Pin4 FB (147.32, 72.39), Pin5 EN (127.0, 72.39)
-    diode_catch: { x: 162.56, y: yShuntMid, rot: 180 }, // K top, A bot
-    inductor: { x: 177.8, y: yTopBus, rot: 90 }, // Pin1 left (173.99, 66.04), Pin2 right (181.61, 66.04)
-    feedback_r_top: { x: 195.58, y: 78.74, rot: 0 },
-    feedback_r_bot: { x: 195.58, y: 101.6, rot: 0 },
-    output_cap_bulk: { x: 210.82, y: yShuntMid, rot: 0 },
+    diode_catch: { x: 157.48, y: yShuntMid, rot: 180 }, // K top, A bot
+    inductor: { x: 175.26, y: yTopBus, rot: 90 }, // Pin1 left (171.45, 66.04), Pin2 right (179.07, 66.04)
+    feedback_r_top: { x: 193.04, y: 83.82, rot: 0 },
+    feedback_r_bot: { x: 193.04, y: 106.68, rot: 0 },
+    output_cap_bulk: { x: 208.28, y: yShuntMid, rot: 0 },
     output_cap_ceramic: { x: 226.06, y: yShuntMid, rot: 0 },
-    led_resistor: { x: 241.3, y: 78.74, rot: 0 },
-    status_led: { x: 241.3, y: 101.6, rot: 0 },
-    output_conn: { x: 261.62, y: 67.31, rot: 180 }, // Pin2 left-top (256.54, 66.04), Pin1 left-bot (256.54, 68.58)
-    generic: { x: 120, y: 135, rot: 0 },
+    led_resistor: { x: 243.84, y: 83.82, rot: 0 },
+    status_led: { x: 243.84, y: 106.68, rot: 0 },
+    output_conn: { x: 271.78, y: 67.31, rot: 0 }, // Left-facing: Pin1 +VOUT (266.70, 66.04), Pin2 GND (266.70, 68.58)
+    generic: { x: 120, y: 142.24, rot: 0 },
+  };
+
+  const formatCompactSchematicValue = (
+    p: EngineeringDesignPlan["parts"][number]
+  ): string => {
+    const clean = (s: string) => s.replace(/_/g, " ").replace(/\s+/g, " ").trim();
+    if (p.role === "input_conn") {
+      return `VIN ${plan.specs.inputVoltageMinV ?? 8}-${plan.specs.inputVoltageMaxV ?? 30}V`;
+    }
+    if (p.role === "output_conn") {
+      return `${plan.specs.outputVoltageV ?? 5}V ${plan.specs.outputCurrentA ?? 1}A`;
+    }
+    if (p.role === "fuse") {
+      const m = `${p.partNumber} ${p.value}`.match(/(\d+(?:\.\d+)?A)/i);
+      return m ? `${m[1]} PPTC` : clean(p.value).slice(0, 10);
+    }
+    if (p.role === "status_led") return "LED GRN";
+    if (p.role === "buck_ic") return clean(p.partNumber || p.value).slice(0, 14);
+    if (p.role === "tvs" || p.role === "diode_catch") {
+      return clean(p.value || p.partNumber).split(" ")[0].slice(0, 12);
+    }
+    return clean(p.value || p.partNumber).slice(0, 12);
   };
 
   let genericIdx = 0;
   if (placeComponents) {
     for (const p of plan.parts) {
       const pos = rolePlacement[p.role] || {
-        x: 55.88 + (genericIdx++ % 6) * 33.02,
-        y: 134.62,
+        x: 45.72 + (genericIdx++ % 6) * 30.48,
+        y: 142.24,
         rot: 0,
       };
+      const kicadLib =
+        p.role === "output_conn" && p.kicadSymbol === "Connector:Screw_Terminal_01x02"
+          ? "Connector:Screw_Terminal_01x02_Left"
+          : p.kicadSymbol;
       parts.push({
         ref: p.ref,
-        value: p.partNumber || p.value,
+        value: formatCompactSchematicValue(p),
+        mpn: p.partNumber || p.value,
         footprint: p.footprint,
-        lib: p.kicadSymbol,
+        lib: kicadLib,
         x: pos.x,
         y: pos.y,
         rotation: pos.rot,
@@ -1843,13 +2051,13 @@ export function buildKicadFromDesignPlan(
         const f1L = getSymbolPinSheetPosition(f1, "1");
         const f1R = getSymbolPinSheetPosition(f1, "2");
         wires.push({ x1: j1In.x, y1: yTopBus, x2: f1L.x, y2: yTopBus });
-        labels.push({ name: "+VIN_RAW", x: roundMm((j1In.x + f1L.x) / 2 - 4), y: yTopBus });
+        labels.push({ name: "+VIN_RAW", x: roundMm(j1In.x + 2.54), y: yTopBus });
         railStartX = f1R.x;
       }
 
       // Main input rail to U1.VIN
       wires.push({ x1: railStartX, y1: yTopBus, x2: u1Vin.x, y2: yTopBus });
-      labels.push({ name: f1 ? "+VIN_PROT" : "+VIN", x: roundMm(railStartX + 5.08), y: yTopBus });
+      labels.push({ name: f1 ? "+VIN_PROT" : "+VIN", x: roundMm(73.66), y: yTopBus });
 
       // Shunt input parts (D1 TVS, C1, C2) between yTopBus and yGndBus
       for (const shunt of [d1, c1, c2]) {
@@ -1876,7 +2084,7 @@ export function buildKicadFromDesignPlan(
         const l1L = getSymbolPinSheetPosition(l1, "1");
         const l1R = getSymbolPinSheetPosition(l1, "2");
         wires.push({ x1: u1Sw.x, y1: yTopBus, x2: l1L.x, y2: yTopBus });
-        labels.push({ name: "SW", x: roundMm(u1Sw.x + 5.08), y: yTopBus });
+        labels.push({ name: "SW", x: roundMm(u1Sw.x + 2.54), y: yTopBus });
 
         if (d2) {
           const d2Top = getSymbolPinSheetPosition(d2, "1");
@@ -1888,11 +2096,15 @@ export function buildKicadFromDesignPlan(
         }
 
         // 3. Output Rail (+5V_OUT): L1.2 -> C3, C4, LED, J2
-        const outEndX = j2 ? getSymbolPinSheetPosition(j2, "2").x : 254;
+        const j2OutPin =
+          j2 && j2.lib === "Connector:Screw_Terminal_01x02_Left" ? "1" : "2";
+        const j2GndPin =
+          j2 && j2.lib === "Connector:Screw_Terminal_01x02_Left" ? "2" : "1";
+        const outEndX = j2 ? getSymbolPinSheetPosition(j2, j2OutPin).x : 264.16;
         wires.push({ x1: l1R.x, y1: yTopBus, x2: outEndX, y2: yTopBus });
         labels.push({
           name: `+${plan.specs.outputVoltageV ?? 5}V_OUT`,
-          x: roundMm(l1R.x + 12.7),
+          x: roundMm(195.58),
           y: yTopBus,
         });
 
@@ -1911,14 +2123,14 @@ export function buildKicadFromDesignPlan(
           junctions.push({ x: rt2.x, y: midFbY });
           wires.push({ x1: u1Fb.x, y1: u1Fb.y, x2: rt2.x, y2: u1Fb.y });
           wires.push({ x1: rt2.x, y1: u1Fb.y, x2: rt2.x, y2: midFbY });
-          labels.push({ name: "FB", x: roundMm(u1Fb.x + 12.7), y: u1Fb.y });
+          labels.push({ name: "FB", x: roundMm(u1Fb.x + 2.54), y: u1Fb.y });
         } else {
           // Direct fixed-voltage feedback sense from output bus back to U1.FB
-          const senseX = 195.58;
+          const senseX = 193.04;
           wires.push({ x1: u1Fb.x, y1: u1Fb.y, x2: senseX, y2: u1Fb.y });
           wires.push({ x1: senseX, y1: u1Fb.y, x2: senseX, y2: yTopBus });
           junctions.push({ x: senseX, y: yTopBus });
-          labels.push({ name: "FB", x: roundMm(u1Fb.x + 12.7), y: u1Fb.y });
+          labels.push({ name: "FB", x: roundMm(u1Fb.x + 2.54), y: u1Fb.y });
         }
 
         // Output capacitors C3, C4
@@ -1947,7 +2159,7 @@ export function buildKicadFromDesignPlan(
 
         // Output connector GND pin to GND bus
         if (j2) {
-          const j2Gnd = getSymbolPinSheetPosition(j2, "1");
+          const j2Gnd = getSymbolPinSheetPosition(j2, j2GndPin);
           wires.push({ x1: j2Gnd.x, y1: j2Gnd.y, x2: j2Gnd.x - 5.08, y2: j2Gnd.y });
           wires.push({ x1: j2Gnd.x - 5.08, y1: j2Gnd.y, x2: j2Gnd.x - 5.08, y2: yGndBus });
         }
@@ -1955,9 +2167,11 @@ export function buildKicadFromDesignPlan(
 
       // 4. Common Ground Bus + KiCad GND Power Symbol
       const gndLeft = roundMm(j1Gnd.x + 5.08);
-      const gndRight = j2 ? roundMm(getSymbolPinSheetPosition(j2, "1").x - 5.08) : 246.38;
+      const j2GndPin =
+        j2 && j2.lib === "Connector:Screw_Terminal_01x02_Left" ? "2" : "1";
+      const gndRight = j2 ? roundMm(getSymbolPinSheetPosition(j2, j2GndPin).x - 5.08) : 254.0;
       wires.push({ x1: gndLeft, y1: yGndBus, x2: gndRight, y2: yGndBus });
-      labels.push({ name: "GND", x: 147.32, y: yGndBus });
+      labels.push({ name: "GND", x: 144.78, y: yGndBus });
       parts.push({
         ref: "#PWR01",
         value: "GND",
