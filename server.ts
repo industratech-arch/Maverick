@@ -59,6 +59,7 @@ import {
 import {
   addKicadPcbPolygons,
   analyzeKicadPcbPlanes,
+  autoFixKicadPcbDrcErrors,
   buildKicadPcbFromSchematic,
   buildKicadPcbSvg,
   drawKicadPcbOutline,
@@ -114,7 +115,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.7";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.8";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -644,8 +645,14 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         bottomSplitLeftNet: { type: Type.STRING, description: "Optional left net for split Bottom (B.Cu) copper polygon." },
         bottomSplitRightNet: { type: Type.STRING, description: "Optional right net for split Bottom (B.Cu) copper polygon." },
         bottomSplitRatio: { type: Type.NUMBER, description: "Optional split ratio 0.25..0.75 for split Bottom polygon." },
-        powerTraceWidthMm: { type: Type.NUMBER, description: "Optional new global power trace width in mm." },
-        signalTraceWidthMm: { type: Type.NUMBER, description: "Optional new global signal trace width in mm." },
+        powerTraceWidthMm: { type: Type.NUMBER, description: "Optional new global power trace width in mm (default 1.0mm for 1A tracks; vias scale automatically with >= 0.7mm minimum)." },
+        signalTraceWidthMm: { type: Type.NUMBER, description: "Optional new global signal trace width in mm (default 0.32mm)." },
+        clearanceMm: { type: Type.NUMBER, description: "Optional copper clearance in mm (default 0.25mm; increase to 0.28..0.32mm to fix tight clearance faults)." },
+        priorityNetsFirst: {
+          type: Type.ARRAY,
+          description: "Optional list of net names to route FIRST before other nets (ideal for iterating track fixes after Stage 4!).",
+          items: { type: Type.STRING },
+        },
         componentSpacingMm: { type: Type.NUMBER, description: "Optional minimum spacing between auto-placed component courtyards in mm (default 1.8)." },
         netName: { type: Type.STRING, description: "Optional single net name (e.g. 'SW', '+5V_OUT', 'FB') to apply netLayer or netTraceWidthMm to." },
         netLayer: { type: Type.STRING, description: "Preferred routing layer for netName: 'F.Cu', 'B.Cu', or 'auto'." },
@@ -657,13 +664,13 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "run_pcb_drc",
     description:
-      "Runs a full Design Rule Check (Maverick's geometric DRC + KiCad's official `kicad-cli pcb drc` on desktop when routed) on the active `.kicad_pcb` board and reports exact errors, unrouted nets, courtyard overlaps, and clearances.",
+      "Runs a full Design Rule Check (Maverick's geometric + via-sizing DRC + KiCad's official `kicad-cli pcb drc` on desktop) on the active `.kicad_pcb` board! When autoFix is true (default), automatically parses any track/via/clearance/unconnected faults, iteratively re-routes ONLY the offending tracks & vias WITHOUT changing the user's component placement or board outline, re-fills smooth copper zones, re-runs DRC, refreshes KiCad live, and returns the before/after report for user review!",
     parameters: {
       type: Type.OBJECT,
       properties: {
         autoFix: {
           type: Type.BOOLEAN,
-          description: "If true, automatically adjust clearance/routing to rectify any detected DRC errors and refresh KiCad PCB Editor (default true).",
+          description: "If true, iteratively re-route offending tracks/vias to rectify any detected DRC errors (without enlarging the board!) and refresh KiCad PCB Editor for review (default true).",
         },
       },
     },
@@ -1291,7 +1298,7 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
   "DASHBOARD & GLOBE COLOR LEGEND: Red still = standby/off/muted. Deep royal blue rotating = listening. Vivid yellow = speaking. Emerald green with radar scan sweep & orbital rings = thinking/executing a task. ALWAYS call get_dashboard_state when asked what is currently on the dashboard or screen, and ALWAYS call preview_globe_state when asked to show or preview a globe color/mode (e.g. 'show me your thinking globe' -> preview_globe_state(state='thinking'); 'back to normal' -> preview_globe_state(state='live')).",
   "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "ELECTRONICS & KICAD WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up schematic change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick saves the update to the same .kicad_sch file and automatically refreshes the open KiCad Schematic Editor window in place without spawning duplicate windows. (C) PHASE 3 — STRICT 4-STAGE STEP-BY-STEP PCB WORKFLOW (NEVER SKIP OR COMBINE STAGES!): (1) STAGE 1 — PLACEMENT ONLY: When asked to create the PCB from the schematic, call plan_pcb_from_schematic if needed, then call create_pcb_from_schematic. This places ONLY the components on the open black KiCad canvas with NO outline, NO polygons, and NO tracks! STOP and let the user arrange and optimize component spacing in KiCad. (2) STAGE 2 — BOARD OUTLINE ONLY: ONLY when the user finishes arranging components and asks to draw the board outline, call draw_pcb_outline! ALWAYS use crisp 90-degree SQUARE production corners (cornerRadiusMm: 0) and a tight 2.0mm border (boardMarginMm: 2.0) — NEVER rounded corners or oversized 8mm borders unless the user explicitly asks! This saves their KiCad drags, preserves every component position at 0.0mm drift, and draws ONLY the crisp square Edge.Cuts outline (+ optional mounting holes) with NO polygons and NO tracks! STOP and let the user inspect the outline! If the user manually edits the Edge.Cuts outline in KiCad, Maverick automatically saves and preserves their exact outline in Stages 3 and 4! (3) STAGE 3 — NAMED COPPER POLYGONS ONLY: ONLY after the user approves the outline and wants to add polygons, FIRST call analyze_pcb_planes so Maverick checks the placed components/pads/nets and gives smart power-engineering advice (e.g. Dual GND, Bottom GND Only, or Split Top +VIN/+5V over solid Bottom GND when +5V is localized — never blindly recommending a full-board +5V top pour over 30V input components!). Confirm the user's choice, then call add_pcb_polygons to pour ONLY properly net-named smooth copper polygons (STILL NO TRACKS!) and refresh KiCad! STOP and let the user inspect the copper pours! (4) STAGE 4 — TRACK ROUTING & DRC: ONLY after the user approves the polygons and asks to route the tracks, call route_pcb_tracks! Through-hole pads and SMD GND vias connect straight into the named GND copper polygon with ZERO redundant GND tracks snaking through the GND polygon; all remaining nets are routed cleanly in 2-layer 45-degree chamfered tracks with zero 90-degree bends, smooth re-filled polygons, and DRC verification! (5) STRICT CORRECTION RULE: If the user points out ANY mistake or requests ANY correction on the current step (e.g. square corners, tighter border, shrink size, move component, change polygon net), STAY ON THAT STAGE and call modify_pcb_board with explicit non-empty parameters (e.g. cornerRadiusMm: 0, boardMarginMm: 2.0, deltaWidthMm: -6) — NEVER skip to the next stage and NEVER claim a fix was applied if the tool returned ok:false or no parameters were passed!",
+  "ELECTRONICS & KICAD WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up schematic change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick saves the update to the same .kicad_sch file and automatically refreshes the open KiCad Schematic Editor window in place without spawning duplicate windows. (C) PHASE 3 — STRICT 4-STAGE STEP-BY-STEP PCB WORKFLOW (NEVER SKIP OR COMBINE STAGES!): (1) STAGE 1 — PLACEMENT ONLY: When asked to create the PCB from the schematic, call plan_pcb_from_schematic if needed, then call create_pcb_from_schematic. This places ONLY the components on the open black KiCad canvas with NO outline, NO polygons, and NO tracks! STOP and let the user arrange and optimize component spacing in KiCad. (2) STAGE 2 — BOARD OUTLINE ONLY: ONLY when the user finishes arranging components and asks to draw the board outline, call draw_pcb_outline! ALWAYS use crisp 90-degree SQUARE production corners (cornerRadiusMm: 0) and a tight 2.0mm border (boardMarginMm: 2.0) determined STRICTLY by the components (NEVER enlarged for silkscreen text — silkscreen fits in free gaps between parts!). This saves their KiCad drags, preserves every component position at 0.0mm drift, and draws ONLY the crisp square Edge.Cuts outline (+ optional mounting holes) with NO polygons and NO tracks! STOP and let the user inspect the outline! If the user manually edits Edge.Cuts in KiCad, Maverick automatically preserves their exact outline in Stages 3 and 4! (3) STAGE 3 — NAMED COPPER POLYGONS ONLY: ONLY after the user approves the outline and wants to add polygons, FIRST call analyze_pcb_planes so Maverick checks the actual placed component positions & voltages and recommends Dual GND, Bottom GND Only, or a Split Top plane automatically matched to whichever voltage rail sits on the left vs right side! Confirm the user's choice, then call add_pcb_polygons to pour ONLY properly net-named smooth copper polygons (STILL NO TRACKS!) and refresh KiCad! STOP and let the user inspect the copper pours! (4) STAGE 4 — TRACK ROUTING, CURRENT-MATCHED VIAS & ITERATIVE DRC: ONLY after the user approves the polygons and asks to route the tracks, call route_pcb_tracks! All vias enforce a 0.7mm production minimum AND scale with track current (big 1.0mm 1A power tracks get big 1.2-1.3mm/0.6mm-drill power vias; small control tracks get compact 0.7mm/0.35mm-drill vias), with ZERO redundant B.Cu GND tracks snaking through the GND polygon! After routing, if ANY DRC fault is detected or the user asks to check/fix track faults, call run_pcb_drc(autoFix: true) to iteratively re-route offending tracks/vias WITHOUT altering the user's outline or component placement, then present the before/after DRC results for user review! (5) STRICT CORRECTION RULE: If the user points out ANY mistake or requests ANY correction on the current step (e.g. square corners, tighter border, swap split polygon voltages, reroute a net on B.Cu/F.Cu, fix DRC errors), STAY ON THAT STAGE and call modify_pcb_board or run_pcb_drc with explicit parameters — NEVER skip stages and NEVER claim a fix was applied if nothing changed!",
   "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 3 short natural sentences, no markdown, bullets, emojis, or asterisks, and ask clear questions whenever a design decision needs the user's input.",
 ].join(" ");
 
@@ -2595,15 +2602,37 @@ async function createApp() {
       return;
     }
     const board = getActivePcbBoard();
-    if (!board) {
+    const project = getActiveKicadProject();
+    if (!board || !project) {
       res.status(400).json({ ok: false, error: "No active KiCad PCB board found." });
       return;
     }
-    const kicadDrc = await runKicadCliDrc(board.pcbPath);
+    if (isDesktopModeEnabled()) {
+      await saveOpenKicadPcbToDisk(board.pcbPath);
+    }
+    let currentBoard = board;
+    let kicadDrc = await runKicadCliDrc(currentBoard.pcbPath);
+    let fixSummary = "";
+    if (
+      req.body?.autoFix === true &&
+      currentBoard.stage === "routed" &&
+      (!currentBoard.drc.passed || (kicadDrc.available && !kicadDrc.ok))
+    ) {
+      const plan = getActiveDesignPlan();
+      const fixed = autoFixKicadPcbDrcErrors(project, plan, kicadDrc.violations);
+      currentBoard = fixed.board;
+      fixSummary = fixed.summary;
+      if (isDesktopModeEnabled()) {
+        await fillKicadZonesNative(currentBoard.pcbPath);
+        kicadDrc = await runKicadCliDrc(currentBoard.pcbPath);
+        await openOrReloadKicadPcb(currentBoard.pcbPath, currentBoard.proPath);
+      }
+    }
     res.json({
-      ok: board.drc.passed && (!kicadDrc.available || kicadDrc.ok),
-      internalDrc: board.drc,
+      ok: currentBoard.drc.passed && (!kicadDrc.available || kicadDrc.ok),
+      internalDrc: currentBoard.drc,
       kicadDrc,
+      fixSummary,
     });
   });
 
@@ -4215,10 +4244,9 @@ async function createApp() {
                           polyReq.topSplitPlanes = {
                             leftNet: args.topSplitLeftNet.trim(),
                             rightNet: args.topSplitRightNet.trim(),
-                            splitRatio:
-                              args.topSplitRatio !== undefined && Number.isFinite(Number(args.topSplitRatio))
-                                ? Number(args.topSplitRatio)
-                                : 0.48,
+                            ...(args.topSplitRatio !== undefined && Number.isFinite(Number(args.topSplitRatio))
+                              ? { splitRatio: Number(args.topSplitRatio) }
+                              : {}),
                           };
                         } else {
                           polyReq.topSplitPlanes = null;
@@ -4233,10 +4261,9 @@ async function createApp() {
                           polyReq.bottomSplitPlanes = {
                             leftNet: args.bottomSplitLeftNet.trim(),
                             rightNet: args.bottomSplitRightNet.trim(),
-                            splitRatio:
-                              args.bottomSplitRatio !== undefined && Number.isFinite(Number(args.bottomSplitRatio))
-                                ? Number(args.bottomSplitRatio)
-                                : 0.5,
+                            ...(args.bottomSplitRatio !== undefined && Number.isFinite(Number(args.bottomSplitRatio))
+                              ? { splitRatio: Number(args.bottomSplitRatio) }
+                              : {}),
                           };
                         } else {
                           polyReq.bottomSplitPlanes = null;
@@ -4486,10 +4513,9 @@ async function createApp() {
                           modReq.topSplitPlanes = {
                             leftNet: args.topSplitLeftNet.trim(),
                             rightNet: args.topSplitRightNet.trim(),
-                            splitRatio:
-                              args.topSplitRatio !== undefined && Number.isFinite(Number(args.topSplitRatio))
-                                ? Number(args.topSplitRatio)
-                                : 0.48,
+                            ...(args.topSplitRatio !== undefined && Number.isFinite(Number(args.topSplitRatio))
+                              ? { splitRatio: Number(args.topSplitRatio) }
+                              : {}),
                           };
                         }
                         if (
@@ -4502,10 +4528,9 @@ async function createApp() {
                           modReq.bottomSplitPlanes = {
                             leftNet: args.bottomSplitLeftNet.trim(),
                             rightNet: args.bottomSplitRightNet.trim(),
-                            splitRatio:
-                              args.bottomSplitRatio !== undefined && Number.isFinite(Number(args.bottomSplitRatio))
-                                ? Number(args.bottomSplitRatio)
-                                : 0.5,
+                            ...(args.bottomSplitRatio !== undefined && Number.isFinite(Number(args.bottomSplitRatio))
+                              ? { splitRatio: Number(args.bottomSplitRatio) }
+                              : {}),
                           };
                         }
                         if (args.topGroundPlane !== undefined) modReq.topGroundPlane = Boolean(args.topGroundPlane);
@@ -4514,6 +4539,14 @@ async function createApp() {
                         }
                         if (args.signalTraceWidthMm !== undefined && Number.isFinite(Number(args.signalTraceWidthMm))) {
                           modReq.signalTraceWidthMm = Number(args.signalTraceWidthMm);
+                        }
+                        if (args.clearanceMm !== undefined && Number.isFinite(Number(args.clearanceMm))) {
+                          modReq.clearanceMm = Number(args.clearanceMm);
+                        }
+                        if (Array.isArray(args.priorityNetsFirst) && args.priorityNetsFirst.length > 0) {
+                          modReq.priorityNetsFirst = (args.priorityNetsFirst as unknown[])
+                            .map((n) => String(n || "").trim())
+                            .filter(Boolean);
                         }
                         if (args.componentSpacingMm !== undefined && Number.isFinite(Number(args.componentSpacingMm))) {
                           modReq.componentSpacingMm = Number(args.componentSpacingMm);
@@ -4637,40 +4670,84 @@ async function createApp() {
                             },
                           };
                         }
+                        if (isDesktopModeEnabled()) {
+                          await saveOpenKicadPcbToDisk(board.pcbPath);
+                        }
                         const autoFix = args.autoFix !== false;
                         let currentBoard = board;
                         let kicadDrc =
                           currentBoard.stage === "routed"
                             ? await runKicadCliDrc(currentBoard.pcbPath)
-                            : { available: false, ok: true, errorCount: 0, warningCount: 0, unroutedCount: 0, summary: "Board is not routed yet (placement/outline check only)." };
+                            : {
+                                available: false,
+                                ok: true,
+                                errorCount: 0,
+                                warningCount: 0,
+                                unconnectedCount: 0,
+                                violations: [] as string[],
+                                summary: "Board is not routed yet (placement/outline check only).",
+                              };
+
+                        let fixesApplied: string[] = [];
+                        let beforeErrors =
+                          currentBoard.drc.errorCount +
+                          currentBoard.drc.unroutedCount +
+                          (kicadDrc.available ? kicadDrc.errorCount + kicadDrc.unconnectedCount : 0);
+                        let fixSummary = "";
 
                         if (
                           autoFix &&
+                          currentBoard.stage === "routed" &&
                           (!currentBoard.drc.passed || (kicadDrc.available && !kicadDrc.ok))
                         ) {
                           const plan = getActiveDesignPlan();
-                          const fixed = modifyKicadPcb(active, plan, {
-                            deltaWidthMm: currentBoard.options.sizeMode === "custom" ? 0 : 6,
-                            deltaHeightMm: currentBoard.options.sizeMode === "custom" ? 0 : 4,
-                            componentSpacingMm: Math.max(
-                              2.2,
-                              (currentBoard.options.componentSpacingMm ?? 1.8) + 0.4
-                            ),
-                          });
+                          // ITERATIVE TRACK/VIA REPAIR — NEVER enlarges board or touches user Edge.Cuts/placement!
+                          const fixed = autoFixKicadPcbDrcErrors(
+                            active,
+                            plan,
+                            kicadDrc.violations || []
+                          );
                           currentBoard = fixed.board;
-                          if (currentBoard.stage === "routed") {
-                            kicadDrc = await runKicadCliDrc(currentBoard.pcbPath);
-                          }
+                          fixesApplied = fixed.fixesApplied;
+                          beforeErrors = Math.max(beforeErrors, fixed.beforeErrors);
+                          fixSummary = fixed.summary;
+
                           if (isDesktopModeEnabled()) {
+                            await fillKicadZonesNative(currentBoard.pcbPath);
+                            kicadDrc = await runKicadCliDrc(currentBoard.pcbPath);
                             await openOrReloadKicadPcb(currentBoard.pcbPath, currentBoard.proPath);
                           }
+
+                          sendJson(clientWs, {
+                            type: "engineeringArtifact",
+                            kind: "kicad",
+                            artifact: {
+                              id: currentBoard.id,
+                              name: `${currentBoard.projectName} PCB (DRC Fixed)`,
+                              filename: `${currentBoard.slug}.kicad_pcb`,
+                              svgFilename: `${currentBoard.slug}_pcb.svg`,
+                              bomFilename: `${currentBoard.slug}_bom.csv`,
+                              template: "custom" as KicadTemplateId,
+                              summary: fixed.summary,
+                              content: "",
+                              bomCsv: "",
+                              parts: currentBoard.footprints.map((f) => ({
+                                ref: f.ref,
+                                value: f.value,
+                                footprint: f.footprintName,
+                              })),
+                              svgPreview: fixed.svgPreview,
+                              savedPath: currentBoard.pcbPath,
+                              timestamp: currentBoard.updatedAt,
+                            },
+                          });
                         }
 
                         const passedAll =
                           currentBoard.drc.passed && (!kicadDrc.available || kicadDrc.ok);
                         const msg = passedAll
-                          ? `DRC PASSED (${currentBoard.stage}) with 0 errors and 0 unrouted nets.${kicadDrc.available ? ` ${kicadDrc.summary}` : ""}`
-                          : `DRC found ${currentBoard.drc.errorCount} internal error(s), ${currentBoard.drc.unroutedCount} unrouted.${kicadDrc.available ? ` ${kicadDrc.summary}` : ""}`;
+                          ? `${fixSummary ? `${fixSummary} ` : ""}DRC PASSED (${currentBoard.stage}) with 0 errors and 0 unrouted nets.${kicadDrc.available ? ` ${kicadDrc.summary}` : ""} Ready for your visual review in KiCad.`
+                          : `${fixSummary ? `${fixSummary} ` : ""}DRC still reports ${currentBoard.drc.errorCount} internal error(s), ${currentBoard.drc.unroutedCount} unrouted.${kicadDrc.available ? ` ${kicadDrc.summary}` : ""}`;
 
                         emitAction("run_pcb_drc", `${currentBoard.slug}.kicad_pcb`, passedAll, true, msg);
                         return {
@@ -4679,6 +4756,8 @@ async function createApp() {
                           response: {
                             ok: passedAll,
                             stage: currentBoard.stage,
+                            beforeErrors,
+                            fixesApplied,
                             internalDrc: currentBoard.drc,
                             kicadCliDrc: kicadDrc,
                             result: msg,
