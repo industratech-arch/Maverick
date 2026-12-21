@@ -21,8 +21,17 @@ export interface DesktopActionResult {
   ok: boolean;
   message: string;
   executed: boolean;
+  verifiedRunning?: boolean;
+  pid?: number | null;
   target?: string;
   savedPath?: string;
+}
+
+export interface RunningAppStatus {
+  id: CoreAppId;
+  name: string;
+  running: boolean;
+  pids: number[];
 }
 
 export type MediaCommand =
@@ -217,6 +226,10 @@ function getExplorerExe(): string {
 
 function getTaskKillExe(): string {
   return getWinBinary("System32\\taskkill.exe", "taskkill.exe");
+}
+
+function getTaskListExe(): string {
+  return getWinBinary("System32\\tasklist.exe", "tasklist.exe");
 }
 
 function getRundllExe(): string {
@@ -573,7 +586,11 @@ function readScanCacheFromDisk(): Record<CoreAppId, ScannedAppInfo> | null {
     if (!raw?.apps) return null;
     for (const id of ["chrome", "kicad", "freecad", "excel"] as CoreAppId[]) {
       const item = raw.apps[id];
-      if (item?.exePath && !safeExistsSync(item.exePath)) {
+      // Never lock in a stale "MISSING" cache entry — re-scan if any app wasn't found yet!
+      if (!item || !item.installed) {
+        return null;
+      }
+      if (item.exePath && !safeExistsSync(item.exePath)) {
         return null;
       }
     }
@@ -950,11 +967,108 @@ function launchViaCmdStartSafe(target: string, fileArg?: string): Promise<void> 
   });
 }
 
+/**
+ * Real OS process inspection — lets Maverick SEE which of the 4 core apps are
+ * actually running right now (with real PIDs), instead of guessing!
+ */
+export async function getRunningCoreApps(): Promise<Record<CoreAppId, RunningAppStatus>> {
+  const result = {} as Record<CoreAppId, RunningAppStatus>;
+  for (const spec of CORE_APPS) {
+    result[spec.id] = { id: spec.id, name: spec.name, running: false, pids: [] };
+  }
+
+  try {
+    if (process.platform === "win32") {
+      const out = await execFileStdout(
+        getTaskListExe(),
+        ["/FO", "CSV", "/NH"],
+        4500
+      );
+      for (const line of out.split(/\r?\n/)) {
+        const match = line.match(/^"([^"]+)","(\d+)"/);
+        if (!match) continue;
+        const img = match[1].toLowerCase();
+        const pid = Number(match[2]);
+        for (const spec of CORE_APPS) {
+          if (spec.winProcessNames.some((p) => p.toLowerCase() === img)) {
+            result[spec.id].running = true;
+            if (Number.isFinite(pid) && result[spec.id].pids.length < 5) {
+              result[spec.id].pids.push(pid);
+            }
+          }
+        }
+      }
+    } else if (process.platform === "darwin" || process.platform === "linux") {
+      const out = await execFileStdout("ps", ["-eo", "pid,comm"], 3000).catch(() => "");
+      for (const line of out.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        const m = trimmed.match(/^(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const comm = m[2].toLowerCase();
+        for (const spec of CORE_APPS) {
+          const hit =
+            process.platform === "darwin"
+              ? comm.includes(spec.id)
+              : spec.linuxBins.some((b) => comm.includes(b.toLowerCase()));
+          if (hit) {
+            result[spec.id].running = true;
+            if (Number.isFinite(pid) && result[spec.id].pids.length < 5) {
+              result[spec.id].pids.push(pid);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+
+  return result;
+}
+
+async function verifyProcessRunning(
+  spec: CoreAppSpec,
+  maxWaitMs = 3200
+): Promise<{ running: boolean; pid: number | null }> {
+  const start = Date.now();
+  while (true) {
+    const runningMap = await getRunningCoreApps();
+    const status = runningMap[spec.id];
+    if (status?.running) {
+      return { running: true, pid: status.pids[0] ?? null };
+    }
+    if (Date.now() - start >= maxWaitMs) {
+      return { running: false, pid: null };
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+}
+
+async function verifyProcessClosed(
+  spec: CoreAppSpec,
+  maxWaitMs = 2400
+): Promise<boolean> {
+  const start = Date.now();
+  while (true) {
+    const runningMap = await getRunningCoreApps();
+    if (!runningMap[spec.id]?.running) return true;
+    if (Date.now() - start >= maxWaitMs) return false;
+    await new Promise((r) => setTimeout(r, 350));
+  }
+}
+
 async function launchCoreAppInternal(
   spec: CoreAppSpec,
   fileArg?: string,
   preferSecondary = false
-): Promise<{ ok: boolean; message: string; version?: string | null }> {
+): Promise<{
+  ok: boolean;
+  verifiedRunning: boolean;
+  pid: number | null;
+  message: string;
+  version?: string | null;
+}> {
   const scanned = await scanCoreApps();
   let info = scanned[spec.id];
 
@@ -968,9 +1082,45 @@ async function launchCoreAppInternal(
     ? " on your other screen"
     : "";
 
+  const finishVerified = async (
+    method: string,
+    defaultMsg: string
+  ): Promise<{
+    ok: boolean;
+    verifiedRunning: boolean;
+    pid: number | null;
+    message: string;
+    version?: string | null;
+  }> => {
+    const check = await verifyProcessRunning(spec, 3200);
+    logDesktop(
+      `Launch [${method}] ${spec.name} verifiedRunning=${check.running} pid=${check.pid ?? "none"} arg=${fileArg || "(none)"}`
+    );
+    const ver = info?.version ? ` (v${info.version})` : "";
+    if (check.running) {
+      const pidNote = check.pid ? ` [PID ${check.pid}]` : "";
+      return {
+        ok: true,
+        verifiedRunning: true,
+        pid: check.pid,
+        version: info?.version,
+        message: fileArg
+          ? `CONFIRMED RUNNING: ${path.basename(fileArg)} opened in ${spec.name}${ver}${whereNote}${pidNote}.`
+          : `CONFIRMED RUNNING: ${spec.name}${ver} is open${whereNote}${pidNote}.`,
+      };
+    }
+    return {
+      ok: true,
+      verifiedRunning: false,
+      pid: null,
+      version: info?.version,
+      message: defaultMsg,
+    };
+  };
+
   try {
     if (process.platform === "win32") {
-      // 1. Direct binary spawn (best for KiCad eeschema.exe, FreeCAD.exe, chrome.exe, EXCEL.EXE)
+      // 1. Direct binary spawn (never mangles URLs with `&`, passes file directly to KiCad/FreeCAD/Excel/Chrome)
       const exe =
         preferSecondary && info?.secondaryExePath
           ? info.secondaryExePath
@@ -979,66 +1129,82 @@ async function launchCoreAppInternal(
       if (exe && safeExistsSync(exe)) {
         await spawnDetachedExe(exe, fileArg ? [fileArg] : []);
         scheduleMoveForegroundToWorkMonitor();
-        const ver = info?.version ? ` (v${info.version})` : "";
-        logDesktop(`Launched ${spec.name} via exe=${exe} arg=${fileArg || "(none)"}`);
-        return {
-          ok: true,
-          version: info?.version,
-          message: fileArg
-            ? `Opened ${path.basename(fileArg)} inside ${spec.name}${ver}${whereNote}.`
-            : `Opened ${spec.name}${ver}${whereNote}.`,
-        };
+        return await finishVerified(
+          `exe=${exe}`,
+          fileArg
+            ? `Launched ${path.basename(fileArg)} in ${spec.name}${whereNote}.`
+            : `Launched ${spec.name}${whereNote}.`
+        );
       }
 
-      // 2. Store / MSIX AppUserModelID launch
+      // 2. If it's a web URL and chrome.exe wasn't found, open via explorer.exe (preserves `&` query params cleanly!)
+      if (fileArg && /^https?:\/\//i.test(fileArg)) {
+        await launchViaExplorerSafe(fileArg);
+        scheduleMoveForegroundToWorkMonitor();
+        return await finishVerified(
+          "explorer-url",
+          `Opened ${fileArg} in your browser${whereNote}.`
+        );
+      }
+
+      // 3. Store / MSIX AppUserModelID launch
       if (info?.appId && !fileArg) {
         await launchViaExplorerSafe(`shell:AppsFolder\\${info.appId}`);
         scheduleMoveForegroundToWorkMonitor();
-        logDesktop(`Launched ${spec.name} via AppsFolder=${info.appId}`);
-        return {
-          ok: true,
-          message: `Opened ${spec.name}${whereNote}.`,
-        };
+        return await finishVerified(
+          `AppsFolder=${info.appId}`,
+          `Launched ${spec.name}${whereNote}.`
+        );
       }
 
-      // 3. Start Menu shortcut (.lnk)
+      // 4. Start Menu shortcut (.lnk)
       if (info?.shortcutPath && safeExistsSync(info.shortcutPath) && !fileArg) {
         await launchViaExplorerSafe(info.shortcutPath);
         scheduleMoveForegroundToWorkMonitor();
-        logDesktop(`Launched ${spec.name} via shortcut=${info.shortcutPath}`);
-        return {
-          ok: true,
-          message: `Opened ${spec.name}${whereNote}.`,
-        };
+        return await finishVerified(
+          `shortcut=${info.shortcutPath}`,
+          `Launched ${spec.name}${whereNote}.`
+        );
       }
 
-      // 4. Windows `start "" <allowlisted alias>` fallback (always works for chrome / excel)
+      // 5. Allowlisted `cmd.exe /c start` fallback (always works for chrome / excel)
       if (spec.winStartCmd) {
         await launchViaCmdStartSafe(spec.winStartCmd, fileArg);
         scheduleMoveForegroundToWorkMonitor();
-        logDesktop(`Launched ${spec.name} via cmd start=${spec.winStartCmd} arg=${fileArg || "(none)"}`);
-        return {
-          ok: true,
-          message: fileArg
-            ? `Opened ${path.basename(fileArg)} with ${spec.name}${whereNote}.`
-            : `Opened ${spec.name}${whereNote}.`,
-        };
+        return await finishVerified(
+          `cmd-start=${spec.winStartCmd}`,
+          fileArg
+            ? `Opened ${path.basename(fileArg)} in ${spec.name}${whereNote}.`
+            : `Launched ${spec.name}${whereNote}.`
+        );
       }
 
-      // 5. File association fallback for .kicad_sch / .FCMacro / .csv
+      // 6. File association fallback for .kicad_sch / .FCMacro / .csv
       if (fileArg && safeExistsSync(fileArg)) {
         await launchViaExplorerSafe(fileArg);
         scheduleMoveForegroundToWorkMonitor();
-        logDesktop(`Fallback explorer association open for ${spec.name}: ${fileArg}`);
+        return await finishVerified(
+          "explorer-file-assoc",
+          `Opened ${path.basename(fileArg)} with ${spec.name}${whereNote}.`
+        );
+      }
+
+      // Before claiming NOT installed, check if Windows ALREADY has it running!
+      const already = await verifyProcessRunning(spec, 250);
+      if (already.running) {
         return {
           ok: true,
-          message: `Saved ${path.basename(fileArg)} and asked Windows to open it with ${spec.name}${whereNote}.`,
+          verifiedRunning: true,
+          pid: already.pid,
+          message: `CONFIRMED RUNNING: ${spec.name} is already open on this PC [PID ${already.pid ?? "active"}].`,
         };
       }
 
       logDesktop(`FAILED to locate ${spec.name} on this PC.`);
       return {
         ok: false,
+        verifiedRunning: false,
+        pid: null,
         message: `Could not locate ${spec.name} on this PC. Check %APPDATA%\\Maverick\\desktop.log for scan details.`,
       };
     }
@@ -1048,28 +1214,30 @@ async function launchCoreAppInternal(
         ? ["-a", spec.darwinApp, fileArg]
         : ["-a", spec.darwinApp];
       await runExecFile("open", args);
-      return {
-        ok: true,
-        message: fileArg
+      return await finishVerified(
+        "macos-open",
+        fileArg
           ? `Opened ${path.basename(fileArg)} inside ${spec.name}.`
-          : `Opened ${spec.name}.`,
-      };
+          : `Opened ${spec.name}.`
+      );
     }
 
     const bin = info?.exePath || spec.linuxBins[0];
     await spawnDetachedExe(bin, fileArg ? [fileArg] : []);
-    return {
-      ok: true,
-      message: fileArg
+    return await finishVerified(
+      `linux=${bin}`,
+      fileArg
         ? `Opened ${path.basename(fileArg)} inside ${spec.name}.`
-        : `Opened ${spec.name}.`,
-    };
+        : `Opened ${spec.name}.`
+    );
   } catch (err) {
     logDesktop(
       `Launch error for ${spec.name}: ${err instanceof Error ? err.message : String(err)}`
     );
     return {
       ok: false,
+      verifiedRunning: false,
+      pid: null,
       message: `Failed to launch ${spec.name}.`,
     };
   }
@@ -1083,6 +1251,7 @@ export async function openDesktopApp(
     return {
       ok: false,
       executed: false,
+      verifiedRunning: false,
       message:
         "Right now I control Google Chrome, KiCad, FreeCAD, and Microsoft Excel. Ask me to open or close any of those four.",
     };
@@ -1092,6 +1261,7 @@ export async function openDesktopApp(
     return {
       ok: false,
       executed: false,
+      verifiedRunning: false,
       target: spec.name,
       message: `Preview mode cannot control your desktop directly. Open Maverick Desktop to launch ${spec.name}.`,
     };
@@ -1101,6 +1271,8 @@ export async function openDesktopApp(
   return {
     ok: launched.ok,
     executed: launched.ok,
+    verifiedRunning: launched.verifiedRunning,
+    pid: launched.pid,
     target: spec.name,
     message: launched.message,
   };
@@ -1175,11 +1347,15 @@ export async function closeDesktopApp(
       await runExecFile("pkill", ["-f", spec.linuxBins[0]]);
     }
 
+    const closed = await verifyProcessClosed(spec, 2500);
     return {
       ok: true,
       executed: true,
+      verifiedRunning: !closed,
       target: spec.name,
-      message: `Closed ${spec.name}.`,
+      message: closed
+        ? `CONFIRMED CLOSED: ${spec.name} is no longer running.`
+        : `Sent close signal to ${spec.name}. Check it in case it is waiting to save changes.`,
     };
   } catch {
     return {

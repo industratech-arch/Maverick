@@ -10,6 +10,7 @@ import {
   closeDesktopApp,
   getDefaultBrowser,
   getDesktopApps,
+  getRunningCoreApps,
   isDesktopModeEnabled,
   openDesktopApp,
   openSafeUrl,
@@ -268,7 +269,16 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "scan_apps",
     description:
-      "Scans this computer (Windows registry, Start Menu, and installed drives) to find the exact install folders and versions of Google Chrome, KiCad, FreeCAD, and Microsoft Excel.",
+      "Scans this computer (Windows registry, Start Menu, Uninstall keys, and installed drives) to find the exact install folders and versions of Google Chrome, KiCad, FreeCAD, and Microsoft Excel.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "check_running_apps",
+    description:
+      "Checks Windows live (via tasklist) to verify EXACTLY which of Google Chrome, KiCad, FreeCAD, and Microsoft Excel are currently open and running right now, with their PIDs. Call this whenever the user asks 'is it open?', 'did it open?', or 'what is running?'.",
     parameters: {
       type: Type.OBJECT,
       properties: {},
@@ -398,8 +408,8 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 
 const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant focused strictly on four real apps: Google Chrome, KiCad, FreeCAD, and Microsoft Excel.",
-  "You DO have working tools: open_desktop_app to LAUNCH Chrome/KiCad/FreeCAD/Excel, close_desktop_app to CLOSE them gracefully, open_website to open any exact URL (like https://www.youtube.com) directly in Google Chrome, search_google to open a Google Search results page directly in Google Chrome, web_search for quick spoken live answers, create_kicad_schematic to create real KiCad .kicad_sch files with embedded symbols + crisp SVG schematic diagram + Excel BOM CSV, create_freecad_macro to create exact-dimension FreeCAD .FCMacro files (cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, custom) and open them directly in FreeCAD, create_excel_spreadsheet to create and open .csv BOM/spreadsheet files in Microsoft Excel, scan_apps to verify exact installed versions/paths on this PC, get_weather for live weather, get_system_info for clock and PC telemetry, move_to_screen to move Maverick between connected screens, check_updates, set_hud_mode (only when the user explicitly asks to display a panel over the globe), media_control, and window_action.",
-  "CRITICAL RULES: (1) If the user says 'open FreeCAD', 'open KiCad', 'open Chrome', 'open Google', or 'open Excel/spreadsheet', call open_desktop_app — do NOT generate a file unless they ask to create/design a schematic, 3D part/macro, or spreadsheet/BOM. (2) If the user says 'search on Google for X' or 'Google X', call search_google so Google Chrome opens the search immediately on the other screen. (3) If the user says 'make a 30 by 30 cube' (or box/cylinder/plate/sphere/tube), call create_freecad_macro with template='cube' and exact length/width/height/diameter. (4) If the user says 'close Chrome/Google/Excel/FreeCAD/KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer'. (5) Report exact tool results honestly and concisely — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
+  "You DO have real working tools that verify execution against the OS: open_desktop_app (launches AND confirms running PID), close_desktop_app (gracefully closes AND confirms closed), check_running_apps (checks live Windows tasklist right now), open_website (opens any exact URL in Chrome), search_google (opens a real Google Search page in Google Chrome — ALWAYS works with zero quota limits), web_search (quick spoken live answer with automatic Chrome fallback), create_kicad_schematic (real .kicad_sch with embedded symbols + SVG diagram + Excel BOM CSV), create_freecad_macro (exact-dimension cube/box/cylinder/tube/plate/sphere/enclosure/bracket/spacer/custom with auto ViewFit), create_excel_spreadsheet (opens UTF-8 .csv in Excel), scan_apps, get_weather, get_system_info, move_to_screen, check_updates, set_hud_mode (only when asked), media_control, and window_action.",
+  "STRICT TRUTHFULNESS RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! Trust the exact tool response — if verifiedRunning is true, confirm it IS open on the other screen. (2) If the user asks for a DATASHEET for any component (e.g. 'LM7805 datasheet', '2N2222 datasheet', 'ESP32 pinout'), ALWAYS call search_google with '<component> datasheet pdf' so Google Chrome opens the real datasheet search right on the other screen — NEVER open an empty HUD window or say 'search is unavailable'. (3) If the user says 'open Chrome/Google/KiCad/FreeCAD/Excel', call open_desktop_app. If they ask 'is it open?' or 'did that work?', call check_running_apps. (4) If the user asks to 'make a 30 by 30 cube', call create_freecad_macro with template='cube' and exact dimensions. (5) If the user says 'close Chrome/Google/Excel/FreeCAD/KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer'. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
 ].join(" ");
 
 interface LiveSession {
@@ -468,7 +478,7 @@ async function createApp() {
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
-      appVersion: "1.2.1",
+      appVersion: "1.2.2",
       apps: getDesktopApps(),
     });
   });
@@ -479,8 +489,18 @@ async function createApp() {
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
-      appVersion: "1.2.1",
+      appVersion: "1.2.2",
       apps: scanned,
+    });
+  });
+
+  app.get("/api/desktop/running", async (_req, res) => {
+    const running = await getRunningCoreApps();
+    res.json({
+      desktopMode: isDesktopModeEnabled(),
+      platform: process.platform,
+      appVersion: "1.2.2",
+      running,
     });
   });
 
@@ -778,11 +798,25 @@ async function createApp() {
       };
 
       try {
-        const detectedBrowser = await getDefaultBrowser().catch(() => ({
-          name: "System Default Browser",
-          exe: "",
-        }));
-        const liveSystemInstruction = `${SYSTEM_INSTRUCTION} On this computer, the user's detected default browser is ${detectedBrowser.name}.`;
+        const [detectedBrowser, scannedApps, runningApps] = await Promise.all([
+          getDefaultBrowser().catch(() => ({ name: "Google Chrome", exe: "chrome.exe" })),
+          isDesktopModeEnabled() ? scanCoreApps().catch(() => null) : Promise.resolve(null),
+          isDesktopModeEnabled() ? getRunningCoreApps().catch(() => null) : Promise.resolve(null),
+        ]);
+        const statusSummary = scannedApps
+          ? ` Live PC scan: ${Object.values(scannedApps)
+              .map((a) => `${a.name}=${a.installed ? `FOUND${a.version ? ` v${a.version}` : ""}` : "not yet located"}`)
+              .join(", ")}.`
+          : "";
+        const runningSummary = runningApps
+          ? ` Currently running right now: ${
+              Object.values(runningApps)
+                .filter((r) => r.running)
+                .map((r) => r.name)
+                .join(", ") || "none"
+            }.`
+          : "";
+        const liveSystemInstruction = `${SYSTEM_INSTRUCTION} Default browser: ${detectedBrowser.name}.${statusSummary}${runningSummary}`;
 
         const connected = (await liveAi.live.connect({
           model: "gemini-4-live",
@@ -1257,7 +1291,13 @@ async function createApp() {
                         return {
                           id: call.id,
                           name: call.name,
-                          response: { ok: res.ok, executed: res.executed, result: res.message },
+                          response: {
+                            ok: res.ok,
+                            executed: res.executed,
+                            verifiedRunning: res.verifiedRunning ?? false,
+                            pid: res.pid ?? null,
+                            result: res.message,
+                          },
                         };
                       }
 
@@ -1268,7 +1308,31 @@ async function createApp() {
                         return {
                           id: call.id,
                           name: call.name,
-                          response: { ok: res.ok, executed: res.executed, result: res.message },
+                          response: {
+                            ok: res.ok,
+                            executed: res.executed,
+                            verifiedRunning: res.verifiedRunning ?? false,
+                            result: res.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "check_running_apps") {
+                        const running = await getRunningCoreApps();
+                        const openList = Object.values(running)
+                          .filter((r) => r.running)
+                          .map((r) => `${r.name} (PID ${r.pids[0] ?? "active"})`);
+                        const closedList = Object.values(running)
+                          .filter((r) => !r.running)
+                          .map((r) => r.name);
+                        const summary = openList.length
+                          ? `Currently OPEN: ${openList.join(", ")}. Not running: ${closedList.join(", ") || "none"}.`
+                          : "None of the four apps (Chrome, KiCad, FreeCAD, Excel) are currently running.";
+                        emitAction("check_running_apps", "Tasklist", true, true, summary);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: true, running, result: summary },
                         };
                       }
 

@@ -303,12 +303,18 @@ export default function App() {
     [showNotice]
   );
 
-  const handleHudModeCommand = useCallback((mode: string) => {
-    const normalized = mode.trim().toLowerCase() as HudMode;
-    if (VALID_HUD_MODES.has(normalized)) {
+  const handleHudModeCommand = useCallback(
+    (mode: string) => {
+      const normalized = mode.trim().toLowerCase() as HudMode;
+      if (!VALID_HUD_MODES.has(normalized)) return;
+      if (normalized === "intel" && searches.length === 0) {
+        showNotice("NO SEARCH DATA IN HUD · OPENED IN CHROME");
+        return;
+      }
       setHudMode(normalized);
-    }
-  }, []);
+    },
+    [searches.length, showNotice]
+  );
 
   const handleCheckUpdatesCommand = useCallback(() => {
     if (isElectron && bridge?.checkForUpdates) {
