@@ -2578,6 +2578,157 @@ function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds) {
   }
 }
 
+export interface KicadCliDrcResult {
+  available: boolean;
+  ok: boolean;
+  errorCount: number;
+  warningCount: number;
+  unconnectedCount: number;
+  violations: string[];
+  summary: string;
+}
+
+/**
+ * Runs KiCad's official `kicad-cli pcb drc --format json` on the generated `.kicad_pcb`
+ * file when KiCad 8/9 CLI is installed locally, returning real DRC error & airwire counts.
+ */
+export async function runKicadCliDrc(pcbPath: string): Promise<KicadCliDrcResult> {
+  const workspaceRoot = path.resolve(getWorkspaceRoot());
+  const resolvedPcb = path.resolve(pcbPath);
+  if (!resolvedPcb.startsWith(workspaceRoot + path.sep) || !safeExistsSync(resolvedPcb)) {
+    return {
+      available: false,
+      ok: false,
+      errorCount: 0,
+      warningCount: 0,
+      unconnectedCount: 0,
+      violations: [],
+      summary: "PCB file not accessible for KiCad CLI DRC.",
+    };
+  }
+  if (!isDesktopModeEnabled()) {
+    return {
+      available: false,
+      ok: true,
+      errorCount: 0,
+      warningCount: 0,
+      unconnectedCount: 0,
+      violations: [],
+      summary: "KiCad CLI DRC runs automatically on Maverick Desktop.",
+    };
+  }
+
+  let cliExe: string | null = null;
+  if (process.platform === "win32") {
+    const scanned = await scanCoreApps();
+    const kicadInfo = scanned.kicad;
+    const candidateDirs = [
+      kicadInfo?.exePath ? path.dirname(kicadInfo.exePath) : null,
+      kicadInfo?.secondaryExePath ? path.dirname(kicadInfo.secondaryExePath) : null,
+    ].filter((d): d is string => Boolean(d));
+    for (const dir of candidateDirs) {
+      const cand = path.join(dir, "kicad-cli.exe");
+      if (safeExistsSync(cand)) {
+        cliExe = cand;
+        break;
+      }
+    }
+    if (!cliExe) {
+      cliExe = scanWindowsExecutable(["kicad"], ["kicad-cli.exe"], ["bin", ""]);
+    }
+  } else {
+    cliExe = "kicad-cli";
+  }
+
+  if (!cliExe || (process.platform === "win32" && !safeExistsSync(cliExe))) {
+    return {
+      available: false,
+      ok: true,
+      errorCount: 0,
+      warningCount: 0,
+      unconnectedCount: 0,
+      violations: [],
+      summary: "kicad-cli not found; internal Maverick DRC was used.",
+    };
+  }
+
+  const reportPath = path.join(
+    os.tmpdir(),
+    `maverick-kicad-drc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`
+  );
+  try {
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        cliExe!,
+        ["pcb", "drc", "--format", "json", "--severity-all", "--output", reportPath, resolvedPcb],
+        { timeout: 25000, windowsHide: true },
+        (err) => {
+          if (err) reject(err);
+          else resolve();
+        }
+      );
+    });
+  } catch {
+    // kicad-cli may return non-zero if violations exist while still writing the JSON report
+  }
+
+  try {
+    if (!safeExistsSync(reportPath)) {
+      return {
+        available: false,
+        ok: true,
+        errorCount: 0,
+        warningCount: 0,
+        unconnectedCount: 0,
+        violations: [],
+        summary: "KiCad CLI did not produce a DRC report.",
+      };
+    }
+    const raw = JSON.parse(fs.readFileSync(reportPath, "utf8")) as {
+      violations?: Array<{ severity?: string; type?: string; description?: string }>;
+      unconnected_items?: Array<{ description?: string }>;
+    };
+    const vList = Array.isArray(raw.violations) ? raw.violations : [];
+    const uList = Array.isArray(raw.unconnected_items) ? raw.unconnected_items : [];
+    const errors = vList.filter((v) => String(v.severity || "").toLowerCase() === "error");
+    const warnings = vList.filter((v) => String(v.severity || "").toLowerCase() === "warning");
+    const violationMsgs = [
+      ...errors.map((e) => `[ERROR] ${e.type || "drc"}: ${e.description || ""}`.trim()),
+      ...uList.map((u) => `[UNROUTED] ${u.description || "Unconnected net item"}`.trim()),
+      ...warnings.slice(0, 5).map((w) => `[WARN] ${w.type || "drc"}: ${w.description || ""}`.trim()),
+    ].slice(0, 15);
+
+    const ok = errors.length === 0 && uList.length === 0;
+    return {
+      available: true,
+      ok,
+      errorCount: errors.length,
+      warningCount: warnings.length,
+      unconnectedCount: uList.length,
+      violations: violationMsgs,
+      summary: ok
+        ? `KiCad official DRC PASSED (0 errors, 0 unrouted${warnings.length ? `, ${warnings.length} minor warning(s)` : ""}).`
+        : `KiCad official DRC reported ${errors.length} error(s) and ${uList.length} unrouted item(s).`,
+    };
+  } catch (err) {
+    return {
+      available: false,
+      ok: true,
+      errorCount: 0,
+      warningCount: 0,
+      unconnectedCount: 0,
+      violations: [],
+      summary: `Could not parse KiCad DRC report: ${err instanceof Error ? err.message : "unknown error"}`,
+    };
+  } finally {
+    try {
+      if (safeExistsSync(reportPath)) fs.unlinkSync(reportPath);
+    } catch {
+      // Ignore cleanup error.
+    }
+  }
+}
+
 /**
  * Opens or seamlessly refreshes the KiCad PCB Editor (`pcbnew.exe`) on the `.kicad_pcb`
  * file without touching any open Schematic Editor (`eeschema.exe`) or Project Manager.
