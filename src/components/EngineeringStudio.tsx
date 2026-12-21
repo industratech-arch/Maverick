@@ -9,6 +9,7 @@ import {
   Loader2,
   Wand2,
 } from "lucide-react";
+import { authFetch } from "../lib/auth";
 import type { FreecadArtifact, KicadArtifact } from "../types";
 
 interface EngineeringStudioProps {
@@ -99,7 +100,7 @@ export function EngineeringStudio({
     setError(null);
     setKicadLoading(true);
     try {
-      const res = await fetch("/api/engineering/kicad", {
+      const res = await authFetch("/api/engineering/kicad", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -128,7 +129,7 @@ export function EngineeringStudio({
     setError(null);
     setFreecadLoading(true);
     try {
-      const res = await fetch("/api/engineering/freecad", {
+      const res = await authFetch("/api/engineering/freecad", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

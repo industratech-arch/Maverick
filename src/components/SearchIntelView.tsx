@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ExternalLink, Globe, Loader2, Search } from "lucide-react";
+import { authFetch } from "../lib/auth";
 import type { SearchEntry } from "../types";
 
 interface SearchIntelViewProps {
@@ -25,7 +26,7 @@ export function SearchIntelView({ entries, onNewSearch }: SearchIntelViewProps) 
     setError(null);
     setLoading(true);
     try {
-      const res = await fetch("/api/search", {
+      const res = await authFetch("/api/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: clean }),

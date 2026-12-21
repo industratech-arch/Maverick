@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, ExternalLink, FileText, Folder, Trash2, X } from "lucide-react";
+import { Download, ExternalLink, FileText, Folder, Lock, Trash2, X } from "lucide-react";
+import { AccessLockScreen } from "./components/AccessLockScreen";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { TranscriptDrawer } from "./components/TranscriptDrawer";
 import { VoiceField } from "./components/VoiceField";
 import { useLiveVoice } from "./hooks/useLiveVoice";
 import { useUsageTracker } from "./hooks/useUsageTracker";
+import {
+  authFetch,
+  clearAccessToken,
+  getAccessToken,
+  onAuthRequired,
+  setAccessToken,
+} from "./lib/auth";
 import type {
   DesktopStatus,
   FreecadArtifact,
@@ -226,6 +234,8 @@ export default function App() {
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [updateLabel, setUpdateLabel] = useState<string | null>(null);
+  const [authPhase, setAuthPhase] = useState<"loading" | "setup" | "locked" | "unlocked">("loading");
+  const [authMinLength, setAuthMinLength] = useState(6);
 
   const [now, setNow] = useState(() => new Date());
   const [city] = useState(() => {
@@ -279,9 +289,72 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const token = getAccessToken();
+      const res = await fetch("/api/auth/status", {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        setAuthPhase("locked");
+        return;
+      }
+      const data = (await res.json()) as {
+        configured?: boolean;
+        authenticated?: boolean;
+        minLength?: number;
+        appVersion?: string;
+      };
+      if (data.appVersion) {
+        setAppVersion((prev) => prev || data.appVersion || null);
+      }
+      if (typeof data.minLength === "number" && data.minLength > 0) {
+        setAuthMinLength(data.minLength);
+      }
+      if (!data.configured) {
+        clearAccessToken();
+        setAuthPhase("setup");
+      } else if (data.authenticated) {
+        setAuthPhase("unlocked");
+      } else {
+        clearAccessToken();
+        setAuthPhase("locked");
+      }
+    } catch {
+      setAuthPhase("locked");
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  useEffect(() => {
+    const offAuth = onAuthRequired(() => {
+      setAuthPhase((prev) => (prev === "setup" ? "setup" : "locked"));
+    });
+    const offForceLock = bridge?.onForceLock
+      ? bridge.onForceLock(() => {
+          const token = getAccessToken();
+          clearAccessToken();
+          if (token) {
+            void fetch("/api/auth/lock", {
+              method: "POST",
+              headers: { Authorization: `Bearer ${token}` },
+            }).catch(() => {});
+          }
+          setAuthPhase("locked");
+        })
+      : undefined;
+    return () => {
+      offAuth();
+      offForceLock?.();
+    };
+  }, [bridge]);
+
   const fetchWeather = useCallback(async (targetCity: string) => {
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/weather?city=${encodeURIComponent(targetCity.trim())}`
       );
       if (!res.ok) return;
@@ -293,15 +366,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (authPhase !== "unlocked") return;
     void fetchWeather(city);
     const id = window.setInterval(() => void fetchWeather(city), 15 * 60_000);
     return () => window.clearInterval(id);
-  }, [city, fetchWeather]);
+  }, [authPhase, city, fetchWeather]);
 
   useEffect(() => {
+    if (authPhase !== "unlocked") return;
     let active = true;
     const loadSystem = () => {
-      fetch("/api/system/status")
+      authFetch("/api/system/status")
         .then((res) => (res.ok ? res.json() : null))
         .then((data: SystemMetrics | null) => {
           if (active && data) setSystemMetrics(data);
@@ -314,11 +389,12 @@ export default function App() {
       active = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [authPhase]);
 
   useEffect(() => {
+    if (authPhase !== "unlocked") return;
     let active = true;
-    fetch("/api/desktop/status")
+    authFetch("/api/desktop/status")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: DesktopStatus | null) => {
         if (active && data) {
@@ -330,7 +406,7 @@ export default function App() {
       })
       .catch(() => {});
 
-    fetch("/api/google/tasks")
+    authFetch("/api/google/tasks")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { tasks?: GoogleTaskRecord[] } | null) => {
         if (active && Array.isArray(data?.tasks)) {
@@ -347,7 +423,7 @@ export default function App() {
       })
       .catch(() => {});
 
-    fetch("/api/workspace")
+    authFetch("/api/workspace")
       .then((res) => (res.ok ? res.json() : null))
       .then(
         (
@@ -460,7 +536,7 @@ export default function App() {
   const handleOpenGoogleTask = useCallback(
     async (task: GoogleTaskRecord, asPdf = false) => {
       try {
-        const res = await fetch("/api/google/tasks/open", {
+        const res = await authFetch("/api/google/tasks/open", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: task.id, asPdf }),
@@ -488,7 +564,7 @@ export default function App() {
 
   const handleClearGoogleTasks = useCallback(async () => {
     try {
-      const res = await fetch("/api/google/tasks", { method: "DELETE" });
+      const res = await authFetch("/api/google/tasks", { method: "DELETE" });
       if (res.ok) {
         handleGoogleTasksUpdate([]);
         showNotice("GOOGLE TASK HISTORY CLEARED");
@@ -587,7 +663,7 @@ export default function App() {
     async (subPath: string) => {
       setWorkspaceLoading(true);
       try {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/workspace/files?path=${encodeURIComponent(subPath)}`
         );
         const data = (await res.json()) as {
@@ -612,17 +688,17 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (hudMode === "files") {
+    if (authPhase === "unlocked" && hudMode === "files") {
       void fetchWorkspaceFiles(workspacePath);
     }
-  }, [hudMode, workspacePath, fetchWorkspaceFiles]);
+  }, [authPhase, hudMode, workspacePath, fetchWorkspaceFiles]);
 
   const handleSetWorkspaceFolder = useCallback(
     async (folderPath: string) => {
       const target = folderPath.trim();
       if (!target) return;
       try {
-        const res = await fetch("/api/workspace/folder", {
+        const res = await authFetch("/api/workspace/folder", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folderPath: target }),
@@ -651,7 +727,7 @@ export default function App() {
   const handleOpenWorkspaceExplorer = useCallback(
     async (subfolder = "") => {
       try {
-        const res = await fetch("/api/workspace/open", {
+        const res = await authFetch("/api/workspace/open", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ subfolder }),
@@ -675,7 +751,7 @@ export default function App() {
     if (!raw) return;
     const target = workspacePath ? `${workspacePath}/${raw}` : raw;
     try {
-      const res = await fetch("/api/workspace/mkdir", {
+      const res = await authFetch("/api/workspace/mkdir", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ folderName: target }),
@@ -696,7 +772,7 @@ export default function App() {
   const handleRequestDelete = useCallback(
     async (relativePath: string) => {
       try {
-        const res = await fetch("/api/workspace/delete/request", {
+        const res = await authFetch("/api/workspace/delete/request", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ relativePath }),
@@ -722,7 +798,7 @@ export default function App() {
     if (!pendingDelete) return;
     const token = pendingDelete.token;
     try {
-      const res = await fetch("/api/workspace/delete/confirm", {
+      const res = await authFetch("/api/workspace/delete/confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token }),
@@ -745,7 +821,7 @@ export default function App() {
     const token = pendingDelete?.token;
     setPendingDelete(null);
     try {
-      await fetch("/api/workspace/delete/cancel", {
+      await authFetch("/api/workspace/delete/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token }),
@@ -846,12 +922,24 @@ export default function App() {
     }
   }, [voice]);
 
+  const stopVoice = voice.stop;
+  useEffect(() => {
+    if (authPhase !== "unlocked") {
+      stopVoice();
+      setHudMode("standby");
+      setTranscriptOpen(false);
+      setPendingDelete(null);
+    }
+  }, [authPhase, stopVoice]);
+
   useEffect(() => {
     const onFullscreenChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (authPhase !== "unlocked") return;
+
       const target = e.target as HTMLElement | null;
       const isTyping =
         target &&
@@ -898,7 +986,7 @@ export default function App() {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [handleOrbActivate, voice]);
+  }, [authPhase, handleOrbActivate, voice]);
 
   const isSpeaking = voice.state === "speaking";
   const isThinking = voice.state === "thinking" || voice.state === "connecting";
@@ -1006,6 +1094,40 @@ export default function App() {
         weather.country ? `, ${weather.country}` : ""
       }`
     : `${DEFAULT_CITY}, SOUTH AFRICA`;
+
+  const handleUnlocked = (token: string) => {
+    setAccessToken(token);
+    setAuthPhase("unlocked");
+  };
+
+  const handleLockMaverick = () => {
+    const token = getAccessToken();
+    voice.stop();
+    setHudMode("standby");
+    setTranscriptOpen(false);
+    setPendingDelete(null);
+    clearAccessToken();
+    if (token) {
+      void fetch("/api/auth/lock", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    setAuthPhase("locked");
+  };
+
+  if (authPhase !== "unlocked") {
+    return (
+      <AccessLockScreen
+        mode={authPhase}
+        appVersion={appVersion}
+        minLength={authMinLength}
+        isElectron={isElectron}
+        onUnlocked={handleUnlocked}
+        onCloseApp={isElectron ? () => void bridge?.closeApp?.() : undefined}
+      />
+    );
+  }
 
   return (
     <div className="relative h-dvh w-full overflow-hidden bg-[#020508] text-[#E4F3FC] select-none">
@@ -1306,16 +1428,27 @@ export default function App() {
         </p>
       </div>
 
-      {/* Quiet close button ONLY */}
-      <button
-        type="button"
-        onClick={handleCloseButton}
-        aria-label={isElectron ? "Close Maverick" : "Stop voice session"}
-        title={isElectron ? "Close Maverick" : "Stop session"}
-        className="absolute top-5 right-5 z-40 w-8 h-8 inline-flex items-center justify-center text-[#5A8AA1] hover:text-[#F0B4AE] transition-colors cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#70D9F5]/60"
-      >
-        <X className="w-4 h-4" />
-      </button>
+      {/* Quiet lock & close controls */}
+      <div className="absolute top-5 right-5 z-40 flex items-center gap-1">
+        <button
+          type="button"
+          onClick={handleLockMaverick}
+          aria-label="Lock Maverick"
+          title="Lock Maverick"
+          className="w-8 h-8 inline-flex items-center justify-center text-[#5A8AA1] hover:text-[#FF857D] transition-colors cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#FF5B52]/60"
+        >
+          <Lock className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={handleCloseButton}
+          aria-label={isElectron ? "Close Maverick" : "Stop voice session"}
+          title={isElectron ? "Close Maverick" : "Stop session"}
+          className="w-8 h-8 inline-flex items-center justify-center text-[#5A8AA1] hover:text-[#F0B4AE] transition-colors cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#70D9F5]/60"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
 
       {/* HERO CENTER: Huge Calibrated Geodesic Talking Globe (color indicates state — zero speech echo, zero instructions) */}
       <main className="relative z-10 h-full w-full flex items-center justify-center pt-12 pb-4 px-4">

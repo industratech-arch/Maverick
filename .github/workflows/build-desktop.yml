@@ -47,6 +47,17 @@ jobs:
         shell: bash
         run: npm install --no-audit --no-fund
 
+      - name: Bake access lock hash (if secret set)
+        shell: bash
+        env:
+          MAVERICK_ACCESS_CODE: ${{ secrets.MAVERICK_ACCESS_CODE }}
+        run: |
+          if [ -n "$MAVERICK_ACCESS_CODE" ]; then
+            node -e 'const fs=require("fs"),c=require("crypto");const s=c.randomBytes(16);const h=c.scryptSync(process.env.MAVERICK_ACCESS_CODE.trim(),s,64,{N:16384,r:8,p:1});fs.writeFileSync("desktop/access-lock.hash.json",JSON.stringify({version:1,saltHex:s.toString("hex"),hashHex:h.toString("hex"),createdAt:Date.now()},null,2));console.log("Baked salted scrypt access-lock hash.");'
+          else
+            echo "No MAVERICK_ACCESS_CODE secret set; app will prompt for first-run code setup on launch."
+          fi
+
       - name: Package installer & publish release
         working-directory: desktop
         shell: bash
@@ -89,6 +100,17 @@ jobs:
         working-directory: desktop
         shell: bash
         run: npm install --no-audit --no-fund
+
+      - name: Bake access lock hash (if secret set)
+        shell: bash
+        env:
+          MAVERICK_ACCESS_CODE: ${{ secrets.MAVERICK_ACCESS_CODE }}
+        run: |
+          if [ -n "$MAVERICK_ACCESS_CODE" ]; then
+            node -e 'const fs=require("fs"),c=require("crypto");const s=c.randomBytes(16);const h=c.scryptSync(process.env.MAVERICK_ACCESS_CODE.trim(),s,64,{N:16384,r:8,p:1});fs.writeFileSync("desktop/access-lock.hash.json",JSON.stringify({version:1,saltHex:s.toString("hex"),hashHex:h.toString("hex"),createdAt:Date.now()},null,2));console.log("Baked salted scrypt access-lock hash.");'
+          else
+            echo "No MAVERICK_ACCESS_CODE secret set; app will prompt for first-run code setup on launch."
+          fi
 
       - name: Package installer & publish release
         working-directory: desktop

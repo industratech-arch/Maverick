@@ -61,6 +61,16 @@ import {
   writeWorkspaceTextFile,
 } from "./server/workspace.ts";
 
+import {
+  changeClaimedPasscode,
+  extractBearerToken,
+  getAccessLockStatus,
+  revokeSessionToken,
+  setupInitialPasscode,
+  unlockWithPasscode,
+  verifySessionToken,
+} from "./server/accessGate.ts";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
@@ -68,7 +78,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.9";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.3.1";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -749,7 +759,8 @@ interface LiveSession {
 }
 
 interface ClientMessage {
-  type: "init" | "audio" | "text" | "end";
+  type: "auth" | "init" | "audio" | "text" | "end";
+  token?: string;
   voiceName?: string;
   data?: string;
   text?: string;
@@ -1122,17 +1133,99 @@ async function createApp() {
   const app = express();
   app.use(express.json({ limit: "1mb" }));
 
-  app.get("/api/voices", (_req, res) => {
-    res.json({ voices: CURATED_VOICES });
+  app.get("/api/auth/status", (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    res.json({
+      ...getAccessLockStatus(token),
+      appVersion: APP_VERSION,
+    });
   });
 
-  app.get("/api/desktop/status", (_req, res) => {
+  app.post("/api/auth/setup", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === "string" ? req.body.passcode : "";
+    const result = setupInitialPasscode(passcode);
+    res.status(result.status).json(result);
+  });
+
+  app.post("/api/auth/unlock", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === "string" ? req.body.passcode : "";
+    const clientKey = req.socket.remoteAddress || req.ip || "local";
+    const result = unlockWithPasscode(passcode, clientKey, isDesktopModeEnabled());
+    if (result.retryAfterSeconds) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+    }
+    res.status(result.status).json(result);
+  });
+
+  app.post("/api/auth/lock", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const token = extractBearerToken(req.headers.authorization);
+    revokeSessionToken(token);
+    res.json({ ok: true, message: "Maverick locked." });
+  });
+
+  app.post("/api/auth/change", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const token = extractBearerToken(req.headers.authorization);
+    if (!verifySessionToken(token)) {
+      res.status(401).json({ ok: false, authRequired: true, message: "Unlock Maverick first." });
+      return;
+    }
+    const currentPasscode =
+      typeof req.body?.currentPasscode === "string" ? req.body.currentPasscode : "";
+    const nextPasscode =
+      typeof req.body?.nextPasscode === "string" ? req.body.nextPasscode : "";
+    const result = changeClaimedPasscode(currentPasscode, nextPasscode, token);
+    res.status(result.status).json(result);
+  });
+
+  // Public health endpoint for desktop startup check; omits app details while locked.
+  app.get("/api/desktop/status", (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    const unlocked = verifySessionToken(token);
     res.json({
       desktopMode: isDesktopModeEnabled(),
       platform: process.platform,
       appVersion: APP_VERSION,
-      apps: getDesktopApps(),
+      locked: !unlocked,
+      apps: unlocked ? getDesktopApps() : [],
     });
+  });
+
+  // Require a valid in-memory Bearer session token for all remaining /api routes.
+  app.use("/api", (req, res, next) => {
+    if (req.path.startsWith("/auth/") || req.path === "/desktop/status") {
+      next();
+      return;
+    }
+    const token = extractBearerToken(req.headers.authorization);
+    if (!verifySessionToken(token)) {
+      res.status(401).json({
+        ok: false,
+        authRequired: true,
+        error: "Access locked. Enter your passcode to continue.",
+      });
+      return;
+    }
+    next();
+  });
+
+  app.get("/api/voices", (_req, res) => {
+    res.json({ voices: CURATED_VOICES });
   });
 
   app.get("/api/desktop/scan", async (req, res) => {
@@ -1645,8 +1738,34 @@ async function createApp() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(ROOT_DIR, "dist");
-    app.use(express.static(distDir));
+    if (isDesktopModeEnabled()) {
+      // Desktop app reads files directly from disk; kill any legacy Workbox SW so updates never stay cached!
+      const swKiller = `self.addEventListener("install",()=>self.skipWaiting());self.addEventListener("activate",(e)=>{e.waitUntil((async()=>{try{const keys=await caches.keys();await Promise.all(keys.map((k)=>caches.delete(k)));}catch{}try{await self.registration.unregister();}catch{}try{const clients=await self.clients.matchAll({type:"window"});for(const c of clients){c.navigate(c.url);}}catch{}})());});`;
+      app.get(["/sw.js", "/registerSW.js"], (_req, res) => {
+        res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        res.send(
+          _req.path === "/sw.js"
+            ? swKiller
+            : `if("serviceWorker"in navigator){navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister()));}if("caches"in window){caches.keys().then(ks=>ks.forEach(k=>caches.delete(k)));}`
+        );
+      });
+    }
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res) => {
+          if (isDesktopModeEnabled()) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+            res.setHeader("Pragma", "no-cache");
+          }
+        },
+      })
+    );
     app.get("*", (_req, res) => {
+      if (isDesktopModeEnabled()) {
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        res.setHeader("Pragma", "no-cache");
+      }
       res.sendFile(path.join(distDir, "index.html"));
     });
   }
@@ -1674,6 +1793,7 @@ async function createApp() {
     let isClosing = false;
     let isConnecting = false;
     let isReady = false;
+    let isWsAuthenticated = false;
     let sessionGeneration = 0;
     let currentVoice = "Fenrir";
     let pendingMessages: ClientMessage[] = [];
@@ -2986,8 +3106,42 @@ async function createApp() {
         return;
       }
 
+      if (msg.type === "auth") {
+        if (verifySessionToken(msg.token)) {
+          isWsAuthenticated = true;
+          sendJson(clientWs, { type: "authenticated" });
+        } else {
+          sendJson(clientWs, {
+            type: "authRequired",
+            message: "Unlock Maverick with your access code first.",
+          });
+          clientWs.close(4401, "Unauthorized");
+        }
+        return;
+      }
+
       if (msg.type === "init") {
+        if (!isWsAuthenticated) {
+          if (verifySessionToken(msg.token)) {
+            isWsAuthenticated = true;
+          } else {
+            sendJson(clientWs, {
+              type: "authRequired",
+              message: "Unlock Maverick with your access code first.",
+            });
+            clientWs.close(4401, "Unauthorized");
+            return;
+          }
+        }
         void startLiveSession(msg.voiceName || currentVoice);
+        return;
+      }
+
+      if (!isWsAuthenticated) {
+        sendJson(clientWs, {
+          type: "authRequired",
+          message: "Access code required.",
+        });
         return;
       }
 

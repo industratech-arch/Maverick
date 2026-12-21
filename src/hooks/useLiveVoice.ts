@@ -18,6 +18,7 @@ import type {
   WeatherData,
   WorkspaceConfig,
 } from "../types";
+import { getAccessToken, notifyAuthRequired } from "../lib/auth";
 
 const WORKLET_CODE = `
 class PcmCaptureProcessor extends AudioWorkletProcessor {
@@ -66,6 +67,8 @@ interface ServerEvent {
     | "workspaceUpdate"
     | "pendingDeleteUpdate"
     | "engineeringArtifact"
+    | "authenticated"
+    | "authRequired"
     | "closed"
     | "error";
   data?: string;
@@ -530,6 +533,7 @@ export function useLiveVoice({
         ws.send(
           JSON.stringify({
             type: "init",
+            token: getAccessToken() || "",
             voiceName: overrideVoice || voiceRef.current,
           })
         );
@@ -540,6 +544,20 @@ export function useLiveVoice({
         try {
           msg = JSON.parse(event.data as string) as ServerEvent;
         } catch {
+          return;
+        }
+
+        if (msg.type === "authRequired") {
+          setError(null);
+          teardownMedia();
+          stopPlayback();
+          setIsConnected(false);
+          setState("idle");
+          notifyAuthRequired();
+          return;
+        }
+
+        if (msg.type === "authenticated") {
           return;
         }
 

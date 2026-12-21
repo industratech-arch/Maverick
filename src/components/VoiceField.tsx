@@ -413,11 +413,11 @@ export function VoiceField({
 
       const sphereR =
         minDim *
-        0.232 *
+        0.256 *
         (isStandby
           ? 1
           : 1 +
-            smoothedLow * 0.036 +
+            smoothedLow * 0.032 +
             (prefersReducedMotion ? 0 : Math.sin(phase * 0.85) * 0.005));
 
       // 1. Soft circular atmospheric core glow strictly contained inside maxOuterR.
@@ -867,9 +867,10 @@ export function VoiceField({
       ? "Unmute microphone"
       : "Mute microphone";
 
+  // Scale cleanly across preview windows, 1080p, 1440p, and 4K monitors with no hardcoded 700px cap!
   const sizeClass = isFullscreen
-    ? "h-full max-h-[min(780px,calc(100dvh-100px),92vw)] aspect-square"
-    : "h-full max-h-[min(700px,calc(100dvh-108px),90vw)] aspect-square";
+    ? "h-[min(calc(100dvh-72px),94vw)] md:h-[min(calc(100dvh-68px),calc(100vw-460px))] md:max-w-[calc(100vw-460px)] aspect-square"
+    : "h-[min(calc(100dvh-84px),92vw)] md:h-[min(calc(100dvh-76px),calc(100vw-470px))] md:max-w-[calc(100vw-470px)] aspect-square";
 
   const isStandby =
     state === "idle" || state === "error" || (state === "listening" && muted);

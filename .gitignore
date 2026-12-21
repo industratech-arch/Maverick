@@ -9,4 +9,6 @@ coverage/
 desktop/node_modules/
 desktop/bundled-server/
 desktop/release/
+desktop/access-lock.hash.json
+
 

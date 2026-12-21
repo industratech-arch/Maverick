@@ -23,4 +23,10 @@ contextBridge.exposeInMainWorld("maverickDesktop", {
     ipcRenderer.on("maverick:update-status", listener);
     return () => ipcRenderer.removeListener("maverick:update-status", listener);
   },
+  onForceLock: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const listener = () => callback();
+    ipcRenderer.on("maverick:force-lock", listener);
+    return () => ipcRenderer.removeListener("maverick:force-lock", listener);
+  },
 });

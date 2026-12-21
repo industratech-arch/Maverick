@@ -35,6 +35,7 @@ declare global {
     onUpdateStatus: (
       callback: (payload: DesktopUpdateStatus) => void
     ) => () => void;
+    onForceLock?: (callback: () => void) => () => void;
   }
 
   interface Window {

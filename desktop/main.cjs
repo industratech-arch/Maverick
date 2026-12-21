@@ -512,6 +512,7 @@ function startLocalServer(geminiApiKey) {
     MAVERICK_DISPLAY_TARGET_FILE: getDisplayTargetPath(),
     MAVERICK_APP_VERSION: app.getVersion(),
     MAVERICK_APP_PATHS_FILE: path.join(app.getPath("userData"), "app-paths.json"),
+    MAVERICK_ACCESS_LOCK_FILE: path.join(app.getPath("userData"), "access-lock.json"),
     ...(geminiApiKey ? { GEMINI_API_KEY: geminiApiKey } : {}),
   };
 
@@ -594,7 +595,27 @@ function createWindow() {
     }
   );
 
-  mainWindow.loadURL(APP_URL);
+  const loadFresh = async () => {
+    try {
+      await session.defaultSession.clearStorageData({
+        origin: APP_URL,
+        storages: ["serviceworkers", "cachestorage"],
+      });
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+    try {
+      await session.defaultSession.clearCache();
+    } catch {
+      // Ignore cache cleanup errors.
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadURL(APP_URL, {
+        extraHeaders: "pragma: no-cache\nCache-Control: no-cache\n",
+      });
+    }
+  };
+  void loadFresh();
 
   mainWindow.on("closed", () => {
     mainWindow = null;
@@ -640,6 +661,16 @@ function refreshTrayMenu() {
         },
       },
       { label: "Open Config (.env)", click: openConfigFile },
+      {
+        label: "Lock Maverick",
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send("maverick:force-lock");
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        },
+      },
       {
         label: "Check for Updates",
         click: () => {
