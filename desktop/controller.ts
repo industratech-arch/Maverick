@@ -1419,6 +1419,87 @@ export async function openSafeUrl(rawUrl: string): Promise<DesktopActionResult> 
   };
 }
 
+function localPathToFileUrl(filePath: string): string {
+  const resolved = path.resolve(filePath).replace(/\\/g, "/");
+  const prefixed = /^[A-Za-z]:\//.test(resolved) ? `/${resolved}` : resolved;
+  return `file://${encodeURI(prefixed).replace(/#/g, "%23").replace(/\?/g, "%3F")}`;
+}
+
+export async function openLocalPdf(
+  localPath: string,
+  viewer: "chrome" | "default" = "chrome"
+): Promise<DesktopActionResult> {
+  const resolved = path.resolve(localPath);
+  if (!fs.existsSync(resolved)) {
+    return {
+      ok: false,
+      executed: false,
+      target: resolved,
+      message: `PDF file not found at ${resolved}.`,
+    };
+  }
+
+  if (!isDesktopModeEnabled()) {
+    return {
+      ok: false,
+      executed: false,
+      target: resolved,
+      message: `Preview mode saved PDF locally (${path.basename(resolved)}). Open Maverick Desktop to view it automatically.`,
+    };
+  }
+
+  const fileUrl = localPathToFileUrl(resolved);
+  const label = path.basename(resolved);
+
+  if (viewer === "chrome") {
+    const chromeSpec = CORE_APPS.find((s) => s.id === "chrome")!;
+    const launched = await launchCoreAppInternal(chromeSpec, fileUrl);
+    if (launched.ok) {
+      return {
+        ok: true,
+        executed: true,
+        target: resolved,
+        verifiedRunning: launched.verifiedRunning,
+        pid: launched.pid,
+        message: `Opened ${label} PDF directly in Google Chrome.`,
+      };
+    }
+  }
+
+  if (process.platform === "win32") {
+    await launchViaExplorerSafe(resolved);
+    scheduleMoveForegroundToWorkMonitor();
+    return {
+      ok: true,
+      executed: true,
+      target: resolved,
+      message: `Opened ${label} in your default PDF viewer.`,
+    };
+  }
+
+  try {
+    const opener = process.platform === "darwin" ? "open" : "xdg-open";
+    const child = spawn(opener, [resolved], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+    return {
+      ok: true,
+      executed: true,
+      target: resolved,
+      message: `Opened ${label} in your default PDF viewer.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      executed: false,
+      target: resolved,
+      message: `Could not open ${label} automatically.`,
+    };
+  }
+}
+
 export async function runMediaControl(
   command: string
 ): Promise<DesktopActionResult> {

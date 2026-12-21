@@ -37,7 +37,7 @@ const VALID_HUD_MODES = new Set<HudMode>([
   "tokens",
 ]);
 
-const CITY_STORAGE_KEY = "maverick_weather_city_v3";
+const CITY_STORAGE_KEY = "maverick_weather_city_v4";
 const GOOGLE_TASKS_STORAGE_KEY = "maverick_google_tasks_v1";
 const DEFAULT_CITY = "Durban";
 const DEFAULT_TIMEZONE = "Africa/Johannesburg";
@@ -898,7 +898,11 @@ export default function App() {
           </div>
           <div className="flex items-center justify-between gap-2">
             <dt className={dimText}>PDF DOCS</dt>
-            <dd className="text-[#D8EEFA]">READY</dd>
+            <dd className="text-[#D8EEFA]">DIRECT</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>YOUTUBE</dt>
+            <dd className="text-[#D8EEFA]">PLAY</dd>
           </div>
           <div className="flex items-center justify-between gap-2">
             <dt className={dimText}>HISTORY</dt>
@@ -1056,7 +1060,11 @@ export default function App() {
                                   {task.label}
                                 </span>
                                 <span className="block font-mono text-[9px] text-[#5F8BA3] truncate">
-                                  {task.query || task.url}
+                                  {task.localPath && task.sourceHost
+                                    ? `${task.sourceHost} · SAVED PDF`
+                                    : task.sourceHost
+                                    ? `${task.sourceHost} · ${task.query || task.url}`
+                                    : task.query || task.url}
                                 </span>
                               </span>
                             </button>

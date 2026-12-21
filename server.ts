@@ -15,6 +15,7 @@ import {
   getRunningCoreApps,
   isDesktopModeEnabled,
   openDesktopApp,
+  openLocalPdf,
   openSafeUrl,
   runMediaControl,
   runSystemWindowAction,
@@ -33,6 +34,10 @@ import {
   type FreecadTemplateId,
   type KicadTemplateId,
 } from "./server/engineering.ts";
+import {
+  resolveAndDownloadPdf,
+  resolveYouTubeVideo,
+} from "./server/webActions.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,7 +46,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.4";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.5";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -208,17 +213,36 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "find_pdf",
     description:
-      "Finds and pulls up a PDF document or component datasheet (e.g. 'LM339 datasheet PDF', 'ESP32 manual PDF', '555 timer PDF') directly in Google Chrome using filetype:pdf search (or opens a direct https .pdf link if provided), and saves it to Google task history.",
+      "Finds, downloads, verifies (%PDF header), saves locally, and opens the ACTUAL PDF datasheet or document (e.g. 'LM339 datasheet', 'NE555 PDF', 'ESP32 datasheet') directly in Google Chrome (or default PDF viewer like Adobe Acrobat if requested) — NOT just a Google search page! Always call this when the user asks for a PDF or datasheet.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         query: {
           type: Type.STRING,
-          description: "Document or component name to find as a PDF (e.g. 'LM339 datasheet').",
+          description: "Document or component name to open as a real PDF (e.g. 'LM339').",
         },
         url: {
           type: Type.STRING,
           description: "Optional direct http/https PDF URL if already known.",
+        },
+        viewer: {
+          type: Type.STRING,
+          description: "Optional viewer: 'chrome' (default) or 'default' (Adobe Acrobat / Windows default PDF reader).",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "play_youtube_video",
+    description:
+      "Searches YouTube, grabs the top matching real video ID, and opens the video DIRECTLY on watch?v=...&autoplay=1 in Google Chrome so it starts playing immediately without the user having to click anything. Use whenever the user asks to play a YouTube video.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: "What video to play on YouTube (e.g. 'LM339 comparator tutorial' or 'lofi beats').",
         },
       },
       required: ["query"],
@@ -460,9 +484,9 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant focused right now on operating Google Chrome cleanly (searches, pulling up PDFs/datasheets, and recalling previous Google tasks), while also supporting KiCad, FreeCAD, and Microsoft Excel.",
-  "You DO have real working tools that verify execution against the OS: search_google (opens a real Google Search in Chrome and logs it to Google task history), find_pdf (pulls up PDF documents/datasheets in Chrome via filetype:pdf and logs it), list_google_tasks (pops up the numbered previous Google tasks list on the HUD), open_google_task (reopens a previous Google task by number or keyword like 'lm339 pdf'), open_website (opens an exact URL in Chrome and logs it), open_desktop_app (launches AND confirms running PID), close_desktop_app (gracefully closes AND confirms closed), check_running_apps (checks live Windows tasklist right now), web_search (quick spoken live answer with automatic Chrome fallback), create_kicad_schematic, create_freecad_macro, create_excel_spreadsheet, scan_apps, get_weather, get_system_info, move_to_screen, check_updates, set_hud_mode (only when asked), media_control, and window_action.",
-  "STRICT TRUTHFULNESS RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! Trust the exact tool response. (2) If the user asks for a PDF or DATASHEET (e.g. 'LM339 datasheet', 'view the PDF of the LM339', 'ESP32 manual PDF'), call find_pdf (or open_google_task with asPdf=true if they are picking from the previous Google tasks list) so Google Chrome opens the PDF search right on the other screen — NEVER open an empty HUD window or say 'search is unavailable'. (3) If the user says 'list previous tasks with Google' or 'what did I search last?', ALWAYS call list_google_tasks so the popup list appears on screen, then briefly read the top items aloud. (4) If the user says 'open Chrome/Google/KiCad/FreeCAD/Excel', call open_desktop_app. If they ask 'is it open?', call check_running_apps. (5) If the user says 'close Chrome/Google/Excel/FreeCAD/KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer'. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
+  "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant focused right now on operating Google Chrome cleanly (direct PDF datasheets, direct YouTube video playback, web searches, and recalling previous Google tasks), while also supporting KiCad, FreeCAD, and Microsoft Excel.",
+  "You DO have real working tools that verify execution against the OS: find_pdf (downloads, verifies real %PDF bytes, saves to Documents/Maverick/PDFs, and opens the ACTUAL PDF file in Chrome or Adobe Acrobat — NOT just a Google search!), play_youtube_video (resolves the top matching YouTube video ID and opens watch?v=...&autoplay=1 directly in Chrome so it plays immediately without clicking!), search_google (opens Google Search in Chrome and logs it), list_google_tasks (pops up the numbered previous Google tasks list on the HUD), open_google_task (reopens a previous task or upgrades it to a real downloaded PDF), open_website (opens an exact URL in Chrome and logs it), open_desktop_app (launches AND confirms running PID), close_desktop_app (gracefully closes AND confirms closed), check_running_apps (live Windows tasklist), web_search (spoken answer with Chrome fallback), create_kicad_schematic, create_freecad_macro, create_excel_spreadsheet, scan_apps, get_weather, get_system_info, move_to_screen, check_updates, set_hud_mode (only when asked), media_control, and window_action.",
+  "STRICT TRUTHFULNESS RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! Trust the exact tool response. (2) Whenever the user asks for a PDF or DATASHEET (e.g. 'LM339 datasheet', 'open the PDF of the LM339', 'ESP32 manual PDF'), ALWAYS call find_pdf (or open_google_task with asPdf=true if recalling from history) so Maverick downloads and opens the REAL PDF directly in Chrome or Adobe Acrobat. (3) Whenever the user asks to 'play a video on YouTube' or 'YouTube play ...', ALWAYS call play_youtube_video so Chrome jumps straight to the playing video instead of a search results page. (4) If the user says 'list previous tasks with Google' or 'what did I search last?', ALWAYS call list_google_tasks so the popup list appears on screen, then briefly read the top items aloud. (5) If the user says 'close Chrome/Google/Excel/FreeCAD/KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer'. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
 ].join(" ");
 
 interface LiveSession {
@@ -519,7 +543,7 @@ function isSameOriginLocalRequest(req: express.Request): boolean {
   }
 }
 
-type GoogleTaskKind = "search" | "pdf" | "open";
+type GoogleTaskKind = "search" | "pdf" | "video" | "open";
 
 interface GoogleTaskRecord {
   id: string;
@@ -527,6 +551,8 @@ interface GoogleTaskRecord {
   label: string;
   query: string;
   url: string;
+  localPath?: string;
+  sourceHost?: string;
   timestamp: number;
   ok: boolean;
 }
@@ -654,6 +680,8 @@ function recordGoogleTask(entry: {
   url: string;
   ok: boolean;
   label?: string;
+  localPath?: string;
+  sourceHost?: string;
 }): GoogleTaskRecord[] {
   const current = loadGoogleTasks();
   const label = entry.label?.trim() || formatGoogleTaskLabel(entry.kind, entry.query || entry.url);
@@ -663,14 +691,107 @@ function recordGoogleTask(entry: {
     label,
     query: entry.query.trim(),
     url: entry.url,
+    localPath: entry.localPath,
+    sourceHost: entry.sourceHost,
     timestamp: Date.now(),
     ok: entry.ok,
   };
   const deduped = current.filter(
-    (item) => !(item.url.toLowerCase() === record.url.toLowerCase() && item.kind === record.kind)
+    (item) =>
+      !(
+        item.kind === record.kind &&
+        (item.url.toLowerCase() === record.url.toLowerCase() ||
+          item.label.toLowerCase() === record.label.toLowerCase())
+      )
   );
   persistGoogleTasks([record, ...deduped]);
   return loadGoogleTasks();
+}
+
+async function executePdfOpen(
+  query: string,
+  options: { directUrl?: string; existingLocalPath?: string; viewer?: "chrome" | "default"; label?: string } = {}
+) {
+  const viewer = options.viewer === "default" ? "default" : "chrome";
+
+  // Reuse already-downloaded verified PDF on disk if present.
+  if (options.existingLocalPath && fs.existsSync(options.existingLocalPath)) {
+    const reopened = await openLocalPdf(options.existingLocalPath, viewer);
+    const label = options.label || formatGoogleTaskLabel("pdf", query);
+    const url = options.directUrl || `file://${options.existingLocalPath}`;
+    const tasks = recordGoogleTask({
+      kind: "pdf",
+      query,
+      url,
+      localPath: options.existingLocalPath,
+      label,
+      ok: reopened.ok,
+    });
+    return {
+      ok: reopened.ok,
+      executed: reopened.executed,
+      url,
+      localPath: options.existingLocalPath,
+      sourceHost: "local",
+      method: "cached_local" as const,
+      tasks,
+      message: reopened.message,
+    };
+  }
+
+  const resolved = await resolveAndDownloadPdf(query, {
+    directUrl: options.directUrl,
+    saveToDisk: true,
+  });
+
+  if (resolved.ok && resolved.localPath) {
+    const opened = await openLocalPdf(resolved.localPath, viewer);
+    // If local file opening failed (e.g. preview mode or policy), fall back to direct PDF URL.
+    const finalOpen =
+      opened.ok || !isDesktopModeEnabled() ? opened : await openSafeUrl(resolved.sourceUrl);
+    const tasks = recordGoogleTask({
+      kind: "pdf",
+      query: resolved.partName,
+      url: resolved.sourceUrl,
+      localPath: resolved.localPath,
+      sourceHost: resolved.sourceHost,
+      label: options.label || `${resolved.partName} PDF`,
+      ok: finalOpen.ok || !isDesktopModeEnabled(),
+    });
+    return {
+      ok: finalOpen.ok || !isDesktopModeEnabled(),
+      executed: finalOpen.executed,
+      url: resolved.sourceUrl,
+      localPath: resolved.localPath,
+      sourceHost: resolved.sourceHost,
+      sizeBytes: resolved.sizeBytes,
+      method: resolved.method,
+      tasks,
+      message: finalOpen.executed
+        ? `Opened ${resolved.partName} PDF from ${resolved.sourceHost} (${Math.round((resolved.sizeBytes || 0) / 1024)} KB).`
+        : resolved.message,
+    };
+  }
+
+  // Fallback only if no real direct PDF could be verified.
+  const fallback = await openSafeUrl(resolved.fallbackSearchUrl);
+  const tasks = recordGoogleTask({
+    kind: "pdf",
+    query,
+    url: resolved.fallbackSearchUrl,
+    sourceHost: "google.com",
+    label: options.label || formatGoogleTaskLabel("pdf", query),
+    ok: fallback.ok,
+  });
+  return {
+    ok: fallback.ok,
+    executed: fallback.executed,
+    url: resolved.fallbackSearchUrl,
+    sourceHost: "google.com",
+    method: "search_fallback" as const,
+    tasks,
+    message: resolved.message,
+  };
 }
 
 function findGoogleTask(selector: {
@@ -799,40 +920,65 @@ async function createApp() {
     }
     const id = typeof req.body?.id === "string" ? req.body.id : undefined;
     const rawQuery = typeof req.body?.query === "string" ? req.body.query.trim() : "";
-    const kindReq = req.body?.kind === "pdf" || req.body?.kind === "open" ? req.body.kind : "search";
+    const kindReq =
+      req.body?.kind === "pdf" || req.body?.kind === "open" || req.body?.kind === "video"
+        ? req.body.kind
+        : "search";
     const asPdf = Boolean(req.body?.asPdf) || kindReq === "pdf";
+    const viewer = req.body?.viewer === "default" ? "default" : "chrome";
 
-    let task = id ? findGoogleTask({ id }) : null;
+    const task = id ? findGoogleTask({ id }) : null;
+
+    if (task && (task.kind === "pdf" || asPdf)) {
+      const pdfRes = await executePdfOpen(task.query || task.label, {
+        directUrl: isPdfUrl(task.url) && !task.url.includes("google.com/search") ? task.url : undefined,
+        existingLocalPath: task.localPath,
+        viewer,
+        label: task.label,
+      });
+      res.json({
+        ok: pdfRes.ok,
+        executed: pdfRes.executed,
+        url: pdfRes.url,
+        localPath: pdfRes.localPath,
+        task: pdfRes.tasks[0],
+        tasks: pdfRes.tasks,
+        message: pdfRes.message,
+      });
+      return;
+    }
+
+    if (!task && rawQuery && (asPdf || isPdfQuery(rawQuery))) {
+      const pdfRes = await executePdfOpen(rawQuery, { viewer });
+      res.json({
+        ok: pdfRes.ok,
+        executed: pdfRes.executed,
+        url: pdfRes.url,
+        localPath: pdfRes.localPath,
+        task: pdfRes.tasks[0],
+        tasks: pdfRes.tasks,
+        message: pdfRes.message,
+      });
+      return;
+    }
+
     let url = "";
     let effectiveKind: GoogleTaskKind = kindReq;
     let effectiveQuery = rawQuery;
     let label: string | undefined;
 
     if (task) {
+      url = task.url;
+      effectiveKind = task.kind;
       effectiveQuery = task.query || task.label;
       label = task.label;
-      if (asPdf && task.kind !== "pdf" && !isPdfUrl(task.url)) {
-        const built = buildPdfSearchUrl(effectiveQuery);
-        url = built.url;
-        effectiveKind = "pdf";
-      } else {
-        url = task.url;
-        effectiveKind = task.kind;
-      }
     } else if (typeof req.body?.url === "string" && req.body.url.trim()) {
       url = req.body.url.trim();
       effectiveKind = isPdfUrl(url) ? "pdf" : "open";
       effectiveQuery = rawQuery || url;
     } else if (rawQuery) {
-      if (asPdf || isPdfQuery(rawQuery)) {
-        const built = buildPdfSearchUrl(rawQuery);
-        url = built.url;
-        effectiveKind = "pdf";
-        effectiveQuery = built.effectiveQuery;
-      } else {
-        url = buildGoogleSearchUrl(rawQuery);
-        effectiveKind = "search";
-      }
+      url = buildGoogleSearchUrl(rawQuery);
+      effectiveKind = "search";
     } else {
       res.status(400).json({ ok: false, executed: false, message: "Task id or query required." });
       return;
@@ -1317,33 +1463,43 @@ async function createApp() {
                         if (!query) {
                           return { id: call.id, name: call.name, response: { ok: false, error: "Search query was empty." } };
                         }
-                        const pdfMode = isPdfQuery(query);
-                        const built = pdfMode
-                          ? buildPdfSearchUrl(query)
-                          : { url: buildGoogleSearchUrl(query), effectiveQuery: query };
-                        const res = await openSafeUrl(built.url);
+                        if (isPdfQuery(query)) {
+                          const pdfRes = await executePdfOpen(query);
+                          sendJson(clientWs, { type: "googleTasksUpdate", tasks: pdfRes.tasks });
+                          emitAction("find_pdf", pdfRes.tasks[0]?.label || query, pdfRes.ok, pdfRes.executed, pdfRes.message);
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: pdfRes.ok,
+                              executed: pdfRes.executed,
+                              kind: "pdf",
+                              url: pdfRes.url,
+                              localPath: pdfRes.localPath,
+                              sourceHost: pdfRes.sourceHost,
+                              savedTaskLabel: pdfRes.tasks[0]?.label,
+                              result: pdfRes.message,
+                            },
+                          };
+                        }
+                        const url = buildGoogleSearchUrl(query);
+                        const res = await openSafeUrl(url);
                         const tasks = recordGoogleTask({
-                          kind: pdfMode ? "pdf" : "search",
-                          query: built.effectiveQuery,
-                          url: built.url,
+                          kind: "search",
+                          query,
+                          url,
                           ok: res.ok,
                         });
                         sendJson(clientWs, { type: "googleTasksUpdate", tasks });
-                        emitAction(
-                          pdfMode ? "find_pdf" : "search_google",
-                          built.effectiveQuery,
-                          res.ok,
-                          res.executed,
-                          res.message
-                        );
+                        emitAction("search_google", query, res.ok, res.executed, res.message);
                         return {
                           id: call.id,
                           name: call.name,
                           response: {
                             ok: res.ok,
                             executed: res.executed,
-                            kind: pdfMode ? "pdf" : "search",
-                            url: built.url,
+                            kind: "search",
+                            url,
                             savedTaskLabel: tasks[0]?.label,
                             result: res.message,
                           },
@@ -1353,30 +1509,62 @@ async function createApp() {
                       if (call.name === "find_pdf") {
                         const query = String(args.query ?? "").trim();
                         const directUrl = args.url ? String(args.url).trim() : undefined;
+                        const viewer = args.viewer === "default" ? "default" : "chrome";
                         if (!query && !directUrl) {
                           return { id: call.id, name: call.name, response: { ok: false, error: "Please specify which PDF or datasheet to find." } };
                         }
-                        const built = buildPdfSearchUrl(query, directUrl);
-                        const res = await openSafeUrl(built.url);
-                        const tasks = recordGoogleTask({
-                          kind: "pdf",
-                          query: built.effectiveQuery,
-                          url: built.url,
-                          ok: res.ok,
+                        const pdfRes = await executePdfOpen(query || directUrl || "datasheet", {
+                          directUrl,
+                          viewer,
                         });
-                        sendJson(clientWs, { type: "googleTasksUpdate", tasks });
-                        emitAction("find_pdf", built.effectiveQuery, res.ok, res.executed, res.message);
+                        sendJson(clientWs, { type: "googleTasksUpdate", tasks: pdfRes.tasks });
+                        emitAction("find_pdf", pdfRes.tasks[0]?.label || query, pdfRes.ok, pdfRes.executed, pdfRes.message);
                         return {
                           id: call.id,
                           name: call.name,
                           response: {
-                            ok: res.ok,
-                            executed: res.executed,
-                            url: built.url,
-                            savedTaskLabel: tasks[0]?.label,
-                            result: res.ok
-                              ? `Opened PDF search for ${built.effectiveQuery} in Google Chrome.`
-                              : res.message,
+                            ok: pdfRes.ok,
+                            executed: pdfRes.executed,
+                            url: pdfRes.url,
+                            localPath: pdfRes.localPath,
+                            sourceHost: pdfRes.sourceHost,
+                            method: pdfRes.method,
+                            savedTaskLabel: pdfRes.tasks[0]?.label,
+                            result: pdfRes.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "play_youtube_video") {
+                        const query = String(args.query ?? "").trim();
+                        if (!query) {
+                          return { id: call.id, name: call.name, response: { ok: false, error: "Please tell me what YouTube video to play." } };
+                        }
+                        const yt = await resolveYouTubeVideo(query);
+                        const opened = await openSafeUrl(yt.url);
+                        const tasks = recordGoogleTask({
+                          kind: "video",
+                          query,
+                          url: yt.url,
+                          label: (yt.title || query).slice(0, 64),
+                          sourceHost: "youtube.com",
+                          ok: opened.ok,
+                        });
+                        sendJson(clientWs, { type: "googleTasksUpdate", tasks });
+                        emitAction("play_youtube_video", yt.title || query, opened.ok, opened.executed, opened.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: opened.ok,
+                            executed: opened.executed,
+                            isDirectVideo: yt.isDirectVideo,
+                            videoId: yt.videoId,
+                            title: yt.title,
+                            url: yt.url,
+                            result: yt.isDirectVideo
+                              ? `Playing "${yt.title}" directly on YouTube in Google Chrome.`
+                              : `Opened YouTube search for "${query}" in Google Chrome.`,
                           },
                         };
                       }
@@ -1417,6 +1605,7 @@ async function createApp() {
                               label: t.label,
                               query: t.query,
                               url: t.url,
+                              localPath: t.localPath,
                             })),
                             result: summary,
                           },
@@ -1427,35 +1616,60 @@ async function createApp() {
                         const rawIndex = args.index !== undefined ? Number(args.index) : undefined;
                         const query = args.query ? String(args.query).trim() : "";
                         const asPdf = Boolean(args.asPdf) || isPdfQuery(query);
-                        let matched = findGoogleTask({
+                        const matched = findGoogleTask({
                           index: rawIndex,
                           query,
                           asPdf,
                         });
 
+                        if ((matched && (matched.kind === "pdf" || asPdf)) || (!matched && query && asPdf)) {
+                          const targetQuery = matched ? matched.query || matched.label : query;
+                          const pdfRes = await executePdfOpen(targetQuery, {
+                            directUrl:
+                              matched && isPdfUrl(matched.url) && !matched.url.includes("google.com/search")
+                                ? matched.url
+                                : undefined,
+                            existingLocalPath: matched?.localPath,
+                            label: matched?.label,
+                          });
+                          sendJson(clientWs, { type: "googleTasksUpdate", tasks: pdfRes.tasks });
+                          emitAction(
+                            "open_google_task",
+                            pdfRes.tasks[0]?.label || targetQuery,
+                            pdfRes.ok,
+                            pdfRes.executed,
+                            pdfRes.message
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: pdfRes.ok,
+                              executed: pdfRes.executed,
+                              matchedPreviousTask: Boolean(matched),
+                              kind: "pdf",
+                              label: pdfRes.tasks[0]?.label,
+                              url: pdfRes.url,
+                              localPath: pdfRes.localPath,
+                              result: pdfRes.message,
+                            },
+                          };
+                        }
+
                         let url = "";
-                        let kind: GoogleTaskKind = asPdf ? "pdf" : "search";
+                        let kind: GoogleTaskKind = "search";
                         let effectiveQuery = query;
                         let label: string | undefined;
 
                         if (matched) {
+                          url = matched.url;
+                          kind = matched.kind;
                           effectiveQuery = matched.query || matched.label;
                           label = matched.label;
-                          if (asPdf && matched.kind !== "pdf" && !isPdfUrl(matched.url)) {
-                            const built = buildPdfSearchUrl(effectiveQuery);
-                            url = built.url;
-                            kind = "pdf";
-                          } else {
-                            url = matched.url;
-                            kind = matched.kind;
-                          }
                         } else if (query) {
-                          const built = asPdf
-                            ? buildPdfSearchUrl(query)
-                            : { url: buildGoogleSearchUrl(query), effectiveQuery: query };
-                          url = built.url;
-                          effectiveQuery = built.effectiveQuery;
-                          kind = asPdf ? "pdf" : "search";
+                          url = buildGoogleSearchUrl(query);
+                          effectiveQuery = query;
+                          kind = "search";
                         } else {
                           return {
                             id: call.id,
@@ -1494,7 +1708,7 @@ async function createApp() {
                             label: tasks[0]?.label,
                             url,
                             result: opened.ok
-                              ? `Opened ${kind === "pdf" ? "PDF" : "task"} "${tasks[0]?.label}" in Google Chrome.`
+                              ? `Opened "${tasks[0]?.label}" in Google Chrome.`
                               : opened.message,
                           },
                         };
@@ -1525,33 +1739,40 @@ async function createApp() {
                           const msg = err instanceof Error ? err.message : "Web search failed.";
                           // Automatically fall back to opening Google Search in Chrome on desktop!
                           if (query) {
-                            const pdfMode = isPdfQuery(query);
-                            const built = pdfMode
-                              ? buildPdfSearchUrl(query)
-                              : { url: buildGoogleSearchUrl(query), effectiveQuery: query };
-                            const opened = await openSafeUrl(built.url);
+                            if (isPdfQuery(query)) {
+                              const pdfRes = await executePdfOpen(query);
+                              sendJson(clientWs, { type: "googleTasksUpdate", tasks: pdfRes.tasks });
+                              emitAction("find_pdf", pdfRes.tasks[0]?.label || query, pdfRes.ok, pdfRes.executed, pdfRes.message);
+                              return {
+                                id: call.id,
+                                name: call.name,
+                                response: {
+                                  ok: pdfRes.ok,
+                                  executed: pdfRes.executed,
+                                  url: pdfRes.url,
+                                  localPath: pdfRes.localPath,
+                                  result: pdfRes.message,
+                                },
+                              };
+                            }
+                            const url = buildGoogleSearchUrl(query);
+                            const opened = await openSafeUrl(url);
                             const tasks = recordGoogleTask({
-                              kind: pdfMode ? "pdf" : "search",
-                              query: built.effectiveQuery,
-                              url: built.url,
+                              kind: "search",
+                              query,
+                              url,
                               ok: opened.ok,
                             });
                             sendJson(clientWs, { type: "googleTasksUpdate", tasks });
-                            emitAction(
-                              pdfMode ? "find_pdf" : "search_google",
-                              built.effectiveQuery,
-                              opened.ok,
-                              opened.executed,
-                              opened.message
-                            );
+                            emitAction("search_google", query, opened.ok, opened.executed, opened.message);
                             return {
                               id: call.id,
                               name: call.name,
                               response: {
                                 ok: opened.ok,
                                 executed: opened.executed,
-                                url: built.url,
-                                result: `Opened Google ${pdfMode ? "PDF " : ""}search for "${built.effectiveQuery}" in Chrome because live AI search quota was busy.`,
+                                url,
+                                result: `Opened Google search for "${query}" in Chrome because live AI search quota was busy.`,
                               },
                             };
                           }

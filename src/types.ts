@@ -122,7 +122,7 @@ export interface SearchEntry {
   timestamp: number;
 }
 
-export type GoogleTaskKind = "search" | "pdf" | "open";
+export type GoogleTaskKind = "search" | "pdf" | "video" | "open";
 
 export interface GoogleTaskRecord {
   id: string;
@@ -130,6 +130,8 @@ export interface GoogleTaskRecord {
   label: string;
   query: string;
   url: string;
+  localPath?: string;
+  sourceHost?: string;
   timestamp: number;
   ok: boolean;
 }
