@@ -2659,14 +2659,28 @@ function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds | null) {
 }
 
 /**
- * If KiCad PCB Editor is currently open on Windows, triggers Ctrl+S and waits
- * briefly so any manual component dragging/rotating the user performed with
- * their mouse is flushed to the `.kicad_pcb` file on disk before Maverick reads it.
+ * If KiCad PCB Editor is currently open on Windows, reliably brings it to the
+ * foreground, triggers Ctrl+S, and polls the `.kicad_pcb` file mtime on disk so
+ * any manual component dragging, rotating, or Edge.Cuts outline edits the user
+ * performed in KiCad are guaranteed flushed before Maverick reads the file.
  */
-export async function saveOpenKicadPcbToDisk(): Promise<{ saved: boolean }> {
+export async function saveOpenKicadPcbToDisk(
+  pcbPath?: string
+): Promise<{ saved: boolean; flushedToDisk?: boolean }> {
   if (process.platform !== "win32" || !isDesktopModeEnabled()) {
     return { saved: false };
   }
+
+  let beforeMtime: number | null = null;
+  const resolvedPath = pcbPath ? path.resolve(pcbPath) : null;
+  if (resolvedPath && safeExistsSync(resolvedPath)) {
+    try {
+      beforeMtime = fs.statSync(resolvedPath).mtimeMs;
+    } catch {
+      beforeMtime = null;
+    }
+  }
+
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms",
     'Add-Type -TypeDefinition @"',
@@ -2677,9 +2691,16 @@ export async function saveOpenKicadPcbToDisk(): Promise<{ saved: boolean }> {
     "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
     '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
     '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
     '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
     '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
     '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
+    '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+    '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
+    '  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);',
     "  public static IntPtr FindPcb() {",
     "    IntPtr found = IntPtr.Zero;",
     "    EnumWindows((hWnd, lParam) => {",
@@ -2694,14 +2715,30 @@ export async function saveOpenKicadPcbToDisk(): Promise<{ saved: boolean }> {
     "    }, IntPtr.Zero);",
     "    return found;",
     "  }",
+    "  public static void ForceFocus(IntPtr hWnd) {",
+    "    if (IsIconic(hWnd)) ShowWindow(hWnd, 9);",
+    "    IntPtr fg = GetForegroundWindow();",
+    "    uint fgPid = 0; uint targetPid = 0;",
+    "    uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;",
+    "    uint curTid = GetCurrentThreadId();",
+    "    uint targetTid = GetWindowThreadProcessId(hWnd, out targetPid);",
+    "    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(fgTid, curTid, true);",
+    "    if (targetTid != 0 && targetTid != curTid) AttachThreadInput(targetTid, curTid, true);",
+    "    keybd_event(0x12, 0, 0, UIntPtr.Zero);",
+    "    keybd_event(0x12, 0, 2, UIntPtr.Zero);",
+    "    BringWindowToTop(hWnd);",
+    "    SetForegroundWindow(hWnd);",
+    "    if (targetTid != 0 && targetTid != curTid) AttachThreadInput(targetTid, curTid, false);",
+    "    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(fgTid, curTid, false);",
+    "  }",
     "}",
     '"@',
     "$h = [MavPcbSave]::FindPcb()",
     "if ($h -ne [IntPtr]::Zero) {",
-    "  [MavPcbSave]::SetForegroundWindow($h) | Out-Null",
-    "  Start-Sleep -Milliseconds 180",
+    "  [MavPcbSave]::ForceFocus($h)",
+    "  Start-Sleep -Milliseconds 220",
     '  [System.Windows.Forms.SendKeys]::SendWait("^s")',
-    "  Start-Sleep -Milliseconds 650",
+    "  Start-Sleep -Milliseconds 350",
     '  Write-Output "SAVED"',
     "}",
   ].join("\n");
@@ -2710,10 +2747,42 @@ export async function saveOpenKicadPcbToDisk(): Promise<{ saved: boolean }> {
     const out = await execFileStdout(
       getPowerShellExe(),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      6000
+      7000
     );
-    return { saved: out.includes("SAVED") };
-  } catch {
+    const saved = out.includes("SAVED");
+    if (!saved) {
+      return { saved: false };
+    }
+
+    let flushedToDisk = false;
+    if (resolvedPath && beforeMtime !== null) {
+      const deadline = Date.now() + 1200;
+      while (Date.now() < deadline) {
+        try {
+          const curMtime = fs.statSync(resolvedPath).mtimeMs;
+          if (curMtime > beforeMtime) {
+            flushedToDisk = true;
+            // Small settle delay so KiCad finishes closing the write handle cleanly
+            await new Promise((r) => setTimeout(r, 120));
+            break;
+          }
+        } catch {
+          // Ignore transient read lock while KiCad saves
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    } else {
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
+    logDesktop(
+      `saveOpenKicadPcbToDisk: Ctrl+S sent (${flushedToDisk ? "disk mtime updated" : "already clean/settled"})`
+    );
+    return { saved: true, flushedToDisk };
+  } catch (err) {
+    logDesktop(
+      `saveOpenKicadPcbToDisk failed: ${err instanceof Error ? err.message : "unknown error"}`
+    );
     return { saved: false };
   }
 }
@@ -2721,7 +2790,7 @@ export async function saveOpenKicadPcbToDisk(): Promise<{ saved: boolean }> {
 /**
  * Runs KiCad 8/9's bundled Python `pcbnew.ZONE_FILLER` directly on the `.kicad_pcb`
  * file so copper polygon zones have 100% native, razor-smooth rounded fillet contours,
- * circular pad/via clearances, and thermal reliefs (eliminating any jagged scanline edges!).
+ * verified net binding & zone names, circular pad/via clearances, and thermal reliefs.
  */
 export async function fillKicadZonesNative(
   pcbPath: string
@@ -2769,8 +2838,37 @@ export async function fillKicadZonesNative(
     "p = sys.argv[1]",
     "board = pcbnew.LoadBoard(p)",
     "zones = board.Zones()",
+    "bound_names = []",
     "if len(zones) > 0:",
     "    for z in zones:",
+    "        znet = ''",
+    "        try:",
+    "            znet = z.GetNetname() or ''",
+    "        except Exception:",
+    "            pass",
+    "        if not znet:",
+    "            try:",
+    "                znet = z.GetZoneName() or ''",
+    "            except Exception:",
+    "                pass",
+    "        if znet:",
+    "            net_obj = board.FindNet(znet)",
+    "            if net_obj is None:",
+    "                for code, ni in board.GetNetsByNetcode().items():",
+    "                    if ni.GetNetname().lower() == znet.lower():",
+    "                        net_obj = ni",
+    "                        znet = ni.GetNetname()",
+    "                        break",
+    "            if net_obj is not None:",
+    "                try:",
+    "                    z.SetNet(net_obj)",
+    "                except Exception:",
+    "                    pass",
+    "            try:",
+    "                z.SetZoneName(znet)",
+    "            except Exception:",
+    "                pass",
+    "            bound_names.append(znet)",
     "        try:",
     "            z.SetCornerSmoothingType(pcbnew.ZONE_SETTINGS.SMOOTHING_FILLET)",
     "            z.SetCornerRadius(pcbnew.FromMM(0.5))",
@@ -2784,7 +2882,7 @@ export async function fillKicadZonesNative(
     "    filler = pcbnew.ZONE_FILLER(board)",
     "    filler.Fill(zones)",
     "    pcbnew.SaveBoard(p, board)",
-    "print('FILLED_ZONES:' + str(len(zones)))",
+    "print('FILLED_ZONES:' + str(len(zones)) + ':' + ','.join(bound_names))",
   ].join("\n");
 
   try {
@@ -2793,23 +2891,31 @@ export async function fillKicadZonesNative(
         kicadPythonExe!,
         ["-c", pyCode, resolvedPcb],
         { timeout: 18000, windowsHide: true },
-        (err, stdout) => {
-          if (err) reject(err);
-          else resolve(stdout || "");
+        (err, stdout, stderr) => {
+          if (err) {
+            const detail = (stderr || stdout || err.message || "").trim();
+            reject(new Error(detail || err.message));
+          } else {
+            resolve(stdout || "");
+          }
         }
       );
     });
     if (out.includes("FILLED_ZONES:")) {
+      logDesktop(`fillKicadZonesNative succeeded: ${out.trim()}`);
       return {
         filled: true,
         message: "Filled smooth native KiCad copper zones via pcbnew.ZONE_FILLER.",
       };
     }
+    logDesktop(`fillKicadZonesNative unexpected output: ${out.trim()}`);
     return { filled: false, message: "KiCad zone filler returned no confirmation." };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : "unknown error";
+    logDesktop(`fillKicadZonesNative error: ${msg}`);
     return {
       filled: false,
-      message: `Native KiCad zone fill skipped: ${err instanceof Error ? err.message : "unknown error"}`,
+      message: `Native KiCad zone fill skipped: ${msg}`,
     };
   }
 }

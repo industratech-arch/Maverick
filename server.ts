@@ -114,7 +114,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.6";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.7";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -485,7 +485,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "draw_pcb_outline",
     description:
-      "PHASE 3 STAGE 2 ONLY — BOARD OUTLINE ONLY (NO POLYGONS, NO TRACKS!) — Call this ONLY after the user finishes arranging components on the black canvas and asks to draw the board outline! Automatically saves any manual mouse drags/rotations in KiCad PCB Editor, reads EVERY component's exact on-disk coordinates without shifting a single part, wraps ONLY the snug rounded Edge.Cuts board outline (+ optional corner mounting holes) around their layout, and refreshes KiCad live. DOES NOT pour copper polygons and DOES NOT route tracks yet! After calling this tool, STOP and ask the user to verify the outline before moving to Stage 3 (analyze_pcb_planes).",
+      "PHASE 3 STAGE 2 ONLY — BOARD OUTLINE ONLY (NO POLYGONS, NO TRACKS!) — Call this ONLY after the user finishes arranging components on the black canvas and asks to draw the board outline! Automatically saves any manual mouse drags/rotations in KiCad PCB Editor, reads EVERY component's exact on-disk coordinates without shifting a single part, wraps ONLY a crisp 90-degree SQUARE production Edge.Cuts board outline with a tight 2.0mm border (+ optional corner mounting holes) around their layout, and refreshes KiCad live. ALWAYS use square corners (cornerRadiusMm=0) and tight margin (boardMarginMm=2.0) by default — NEVER rounded corners or huge 8mm borders unless explicitly asked! DOES NOT pour copper polygons and DOES NOT route tracks yet! After calling this tool, STOP and ask the user to verify the outline before moving to Stage 3 (analyze_pcb_planes).",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -495,7 +495,11 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         },
         cornerRadiusMm: {
           type: Type.NUMBER,
-          description: "Rounded board corner radius in mm (default 2.0).",
+          description: "Board corner radius in mm (DEFAULT 0 for crisp 90-degree square production corners! NEVER pass > 0 unless user explicitly asks for rounded corners!).",
+        },
+        boardMarginMm: {
+          type: Type.NUMBER,
+          description: "Tight border margin around placed components in mm (default 2.0mm; range 0.8..12.0mm).",
         },
         widthMm: {
           type: Type.NUMBER,
@@ -596,7 +600,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "modify_pcb_board",
     description:
-      "PHASE 3 LIVE MODIFICATION — Reads any manual edits from KiCad PCB Editor first so user drags are NEVER lost, then applies specific requested changes while staying in the current stage (move/rotate/flip specific components like D1/F1/C1/C2/U1/L1/D2/C3/C4/R1/D3/J1/J2; resize outline; change mounting holes; adjust top/bottom/split copper polygons; change net layer F.Cu/B.Cu or trace width; reset layout). Always pass explicit changed parameters — never call empty!",
+      "PHASE 3 LIVE CORRECTION — Reads any manual component or Edge.Cuts edits from KiCad PCB Editor first so user edits are NEVER lost, then ACTUALLY applies specific requested corrections while staying in the current stage (e.g. square corners via cornerRadiusMm: 0; tighten border via boardMarginMm: 1.5 or 2.0; shrink/grow widthMm/heightMm/deltaWidthMm/deltaHeightMm; move/rotate/flip components; change mounting holes; adjust named top/bottom/split copper polygons; change net layer or trace width). CRITICAL: NEVER call this tool empty and NEVER move to the next stage until the current step's correction is verified!",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -622,10 +626,12 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
             required: ["ref"],
           },
         },
+        cornerRadiusMm: { type: Type.NUMBER, description: "Board corner radius in mm — pass 0 for crisp 90-degree square production corners!" },
+        boardMarginMm: { type: Type.NUMBER, description: "Border margin around placed components in mm (range 0.8..12.0; e.g. 1.5 or 2.0 for a tight border!)." },
         widthMm: { type: Type.NUMBER, description: "Optional new absolute board width in mm." },
         heightMm: { type: Type.NUMBER, description: "Optional new absolute board height in mm." },
-        deltaWidthMm: { type: Type.NUMBER, description: "Optional relative width change in mm (e.g. +6 to widen board by 6mm)." },
-        deltaHeightMm: { type: Type.NUMBER, description: "Optional relative height change in mm (e.g. +5 to make board 5mm taller)." },
+        deltaWidthMm: { type: Type.NUMBER, description: "Optional relative width change in mm (e.g. -6 to shrink width by 6mm, +6 to widen)." },
+        deltaHeightMm: { type: Type.NUMBER, description: "Optional relative height change in mm (e.g. -5 to shrink height by 5mm, +5 to grow)." },
         mountingHoles: { type: Type.STRING, description: "Optional new corner mounting holes: 'none', 'm2', 'm2.5', 'm3', or 'm4'." },
         connectorPlacement: { type: Type.STRING, description: "Optional connector placement: 'opposite_edges', 'same_edge', or 'bottom_side'." },
         groundPlane: { type: Type.BOOLEAN, description: "Enable/disable Bottom (B.Cu) copper polygon." },
@@ -1285,7 +1291,7 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
   "DASHBOARD & GLOBE COLOR LEGEND: Red still = standby/off/muted. Deep royal blue rotating = listening. Vivid yellow = speaking. Emerald green with radar scan sweep & orbital rings = thinking/executing a task. ALWAYS call get_dashboard_state when asked what is currently on the dashboard or screen, and ALWAYS call preview_globe_state when asked to show or preview a globe color/mode (e.g. 'show me your thinking globe' -> preview_globe_state(state='thinking'); 'back to normal' -> preview_globe_state(state='live')).",
   "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "ELECTRONICS & KICAD WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up schematic change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick saves the update to the same .kicad_sch file and automatically refreshes the open KiCad Schematic Editor window in place without spawning duplicate windows. (C) PHASE 3 — STRICT 4-STAGE STEP-BY-STEP PCB WORKFLOW (NEVER SKIP OR COMBINE STAGES!): (1) STAGE 1 — PLACEMENT ONLY: When asked to create the PCB from the schematic, call plan_pcb_from_schematic if needed, then call create_pcb_from_schematic. This places ONLY the components on the open black KiCad canvas with NO outline, NO polygons, and NO tracks! STOP and let the user arrange and optimize component spacing in KiCad. (2) STAGE 2 — BOARD OUTLINE ONLY: ONLY when the user finishes arranging components and asks to draw the board outline, call draw_pcb_outline! This saves their KiCad drags, preserves every component position at 0.0mm drift, and draws ONLY the snug rounded Edge.Cuts outline (+ optional mounting holes) with NO polygons and NO tracks! STOP and let the user inspect the outline! (3) STAGE 3 — COPPER POLYGONS ONLY: ONLY after the user approves the outline and wants to add polygons, FIRST call analyze_pcb_planes so Maverick checks the placed components/pads/nets and advises on Top vs Bottom GND, VCC, dual GND, or split planes! Confirm the user's choice, then call add_pcb_polygons to pour ONLY the smooth copper polygons (STILL NO TRACKS!) and refresh KiCad! STOP and let the user inspect the copper pours! (4) STAGE 4 — TRACK ROUTING & DRC: ONLY after the user approves the polygons and asks to route the tracks, call route_pcb_tracks! Maverick routes all remaining airwires cleanly in 2-layer 45-degree chamfered tracks with zero 90-degree bends, re-fills the smooth copper polygons cleanly around tracks, runs DRC to confirm 0 errors and 0 airwires, and refreshes KiCad live! At any stage, use modify_pcb_board for targeted tweaks without jumping stages.",
+  "ELECTRONICS & KICAD WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection) — NEVER dump a messy schematic without confirming unclear choices! Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up schematic change (adding/removing components, wiring nets with addNets, or editing title block), ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). Maverick saves the update to the same .kicad_sch file and automatically refreshes the open KiCad Schematic Editor window in place without spawning duplicate windows. (C) PHASE 3 — STRICT 4-STAGE STEP-BY-STEP PCB WORKFLOW (NEVER SKIP OR COMBINE STAGES!): (1) STAGE 1 — PLACEMENT ONLY: When asked to create the PCB from the schematic, call plan_pcb_from_schematic if needed, then call create_pcb_from_schematic. This places ONLY the components on the open black KiCad canvas with NO outline, NO polygons, and NO tracks! STOP and let the user arrange and optimize component spacing in KiCad. (2) STAGE 2 — BOARD OUTLINE ONLY: ONLY when the user finishes arranging components and asks to draw the board outline, call draw_pcb_outline! ALWAYS use crisp 90-degree SQUARE production corners (cornerRadiusMm: 0) and a tight 2.0mm border (boardMarginMm: 2.0) — NEVER rounded corners or oversized 8mm borders unless the user explicitly asks! This saves their KiCad drags, preserves every component position at 0.0mm drift, and draws ONLY the crisp square Edge.Cuts outline (+ optional mounting holes) with NO polygons and NO tracks! STOP and let the user inspect the outline! If the user manually edits the Edge.Cuts outline in KiCad, Maverick automatically saves and preserves their exact outline in Stages 3 and 4! (3) STAGE 3 — NAMED COPPER POLYGONS ONLY: ONLY after the user approves the outline and wants to add polygons, FIRST call analyze_pcb_planes so Maverick checks the placed components/pads/nets and gives smart power-engineering advice (e.g. Dual GND, Bottom GND Only, or Split Top +VIN/+5V over solid Bottom GND when +5V is localized — never blindly recommending a full-board +5V top pour over 30V input components!). Confirm the user's choice, then call add_pcb_polygons to pour ONLY properly net-named smooth copper polygons (STILL NO TRACKS!) and refresh KiCad! STOP and let the user inspect the copper pours! (4) STAGE 4 — TRACK ROUTING & DRC: ONLY after the user approves the polygons and asks to route the tracks, call route_pcb_tracks! Through-hole pads and SMD GND vias connect straight into the named GND copper polygon with ZERO redundant GND tracks snaking through the GND polygon; all remaining nets are routed cleanly in 2-layer 45-degree chamfered tracks with zero 90-degree bends, smooth re-filled polygons, and DRC verification! (5) STRICT CORRECTION RULE: If the user points out ANY mistake or requests ANY correction on the current step (e.g. square corners, tighter border, shrink size, move component, change polygon net), STAY ON THAT STAGE and call modify_pcb_board with explicit non-empty parameters (e.g. cornerRadiusMm: 0, boardMarginMm: 2.0, deltaWidthMm: -6) — NEVER skip to the next stage and NEVER claim a fix was applied if the tool returned ok:false or no parameters were passed!",
   "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 3 short natural sentences, no markdown, bullets, emojis, or asterisks, and ask clear questions whenever a design decision needs the user's input.",
 ].join(" ");
 
@@ -2370,7 +2376,7 @@ async function createApp() {
         return;
       }
       if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk();
+        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
       }
       const plan = getActiveDesignPlan();
       const built = drawKicadPcbOutline(project, plan, req.body || {});
@@ -2400,7 +2406,7 @@ async function createApp() {
         return;
       }
       if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk();
+        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
       }
       const plan = getActiveDesignPlan();
       const analysis = analyzeKicadPcbPlanes(project, plan);
@@ -2424,7 +2430,7 @@ async function createApp() {
         return;
       }
       if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk();
+        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
       }
       const plan = getActiveDesignPlan();
       const built = addKicadPcbPolygons(project, plan, req.body || {});
@@ -2463,7 +2469,7 @@ async function createApp() {
         return;
       }
       if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk();
+        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
       }
       const plan = getActiveDesignPlan();
       const built = routeKicadPcbTracks(project, plan, req.body || {});
@@ -2505,7 +2511,7 @@ async function createApp() {
         return;
       }
       if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk();
+        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
       }
       const plan = getActiveDesignPlan();
       const built = finalizeAndRouteKicadPcb(project, plan, req.body || {});
@@ -2551,7 +2557,7 @@ async function createApp() {
         return;
       }
       if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk();
+        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
       }
       const plan = getActiveDesignPlan();
       const built = modifyKicadPcb(project, plan, (req.body || {}) as PcbModifyRequest);
@@ -4021,7 +4027,7 @@ async function createApp() {
                           };
                         }
                         if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk();
+                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
                         }
                         const plan = getActiveDesignPlan();
                         const rawHoles = args.mountingHoles
@@ -4037,7 +4043,7 @@ async function createApp() {
                             : undefined;
 
                         // HARD ARCHITECTURAL ENFORCEMENT: Stage 2 draws ONLY Edge.Cuts outline (+ mounting holes)!
-                        // ZERO copper polygons, ZERO tracks!
+                        // Default is ALWAYS crisp 90-degree square production corners (0mm radius) and tight 2.0mm border!
                         const built = drawKicadPcbOutline(active, plan, {
                           ...(mountingHoles ? { mountingHoles } : {}),
                           ...(args.widthMm !== undefined && Number.isFinite(Number(args.widthMm))
@@ -4049,6 +4055,10 @@ async function createApp() {
                           ...(args.cornerRadiusMm !== undefined &&
                           Number.isFinite(Number(args.cornerRadiusMm))
                             ? { cornerRadiusMm: Number(args.cornerRadiusMm) }
+                            : { cornerRadiusMm: 0 }),
+                          ...(args.boardMarginMm !== undefined &&
+                          Number.isFinite(Number(args.boardMarginMm))
+                            ? { boardMarginMm: Number(args.boardMarginMm) }
                             : {}),
                           ...(args.silkscreenTitle
                             ? { silkscreenTitle: String(args.silkscreenTitle) }
@@ -4093,7 +4103,7 @@ async function createApp() {
                         });
                         emitAction(
                           "draw_pcb_outline",
-                          `${built.board.slug}.kicad_pcb [STAGE 2: OUTLINE ONLY] (${built.board.widthMm}x${built.board.heightMm}mm)`,
+                          `${built.board.slug}.kicad_pcb [STAGE 2: SQUARE OUTLINE] (${built.board.widthMm}x${built.board.heightMm}mm)`,
                           openOk,
                           openExecuted,
                           openNote
@@ -4107,11 +4117,13 @@ async function createApp() {
                             stage: "outline",
                             widthMm: built.board.widthMm,
                             heightMm: built.board.heightMm,
+                            cornerRadiusMm: built.board.options.cornerRadiusMm ?? 0,
+                            boardMarginMm: built.board.options.boardMarginMm ?? 2.0,
                             mountingHoles: built.board.options.mountingHoles,
                             zones: 0,
                             tracks: 0,
                             STOP_AND_WAIT_FOR_USER:
-                              "STAGE 2 COMPLETE! ONLY the rounded Edge.Cuts board outline has been drawn around the user's exact component placement (NO copper polygons, NO tracks yet). STOP HERE! Ask the user to check the outline and confirm if any changes are needed before moving to Stage 3 (analyze_pcb_planes & copper polygons)!",
+                              "STAGE 2 COMPLETE! ONLY the crisp square 90-degree Edge.Cuts board outline with a tight border has been drawn around the user's exact component placement (NO copper polygons, NO tracks yet). STOP HERE! Ask the user to inspect the outline — if they ask for any adjustment, apply it via modify_pcb_board (or they can tweak Edge.Cuts directly in KiCad and you will preserve it!) before moving to Stage 3 (analyze_pcb_planes & copper polygons)!",
                             summary: built.summary,
                             result: openNote,
                           },
@@ -4131,7 +4143,7 @@ async function createApp() {
                           };
                         }
                         if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk();
+                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
                         }
                         const plan = getActiveDesignPlan();
                         const analysis = analyzeKicadPcbPlanes(active, plan);
@@ -4149,7 +4161,7 @@ async function createApp() {
                             ok: true,
                             analysis,
                             STOP_AND_WAIT_FOR_USER:
-                              "Present the concise engineering recommendation for Top (F.Cu) and Bottom (B.Cu) copper polygons (including GND bottom + VCC top, Dual GND, or Split Top plane options) and ask the user to confirm their selection before calling add_pcb_polygons! DO NOT pour polygons or route tracks until they choose!",
+                              "Present the concise engineering recommendation from analysis.recommendedBottomPlane, analysis.recommendedTopPlane, and analysis.alternativeOptions (e.g. Dual GND, Bottom GND Only, or Split Top over solid Bottom GND when +5V is localized to the output side!) and ask the user to confirm their choice before calling add_pcb_polygons! DO NOT pour polygons or route tracks until they choose!",
                           },
                         };
                       }
@@ -4167,7 +4179,7 @@ async function createApp() {
                           };
                         }
                         if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk();
+                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
                         }
                         const plan = getActiveDesignPlan();
                         const polyReq: Omit<PcbModifyRequest, "stage"> = {};
@@ -4311,7 +4323,7 @@ async function createApp() {
                           };
                         }
                         if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk();
+                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
                         }
                         const plan = getActiveDesignPlan();
 
@@ -4415,9 +4427,9 @@ async function createApp() {
                             },
                           };
                         }
-                        // Flush any manual mouse drags from open KiCad PCB Editor before reading disk positions!
+                        // Flush any manual mouse drags or Edge.Cuts edits from open KiCad PCB Editor before reading disk!
                         if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk();
+                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
                         }
                         const plan = getActiveDesignPlan();
                         const modReq: PcbModifyRequest = {};
@@ -4427,7 +4439,7 @@ async function createApp() {
                             modReq.stage = st;
                           }
                         }
-                        if (Array.isArray(args.moveComponents)) {
+                        if (Array.isArray(args.moveComponents) && args.moveComponents.length > 0) {
                           modReq.moveComponents = (args.moveComponents as Array<Record<string, unknown>>).map((m) => ({
                             ref: String(m.ref || ""),
                             ...(m.dxMm !== undefined && Number.isFinite(Number(m.dxMm)) ? { dxMm: Number(m.dxMm) } : {}),
@@ -4437,6 +4449,12 @@ async function createApp() {
                             ...(m.rotation !== undefined && Number.isFinite(Number(m.rotation)) ? { rotation: Number(m.rotation) } : {}),
                             ...(m.side === "F.Cu" || m.side === "B.Cu" ? { side: m.side } : {}),
                           }));
+                        }
+                        if (args.cornerRadiusMm !== undefined && Number.isFinite(Number(args.cornerRadiusMm))) {
+                          modReq.cornerRadiusMm = Number(args.cornerRadiusMm);
+                        }
+                        if (args.boardMarginMm !== undefined && Number.isFinite(Number(args.boardMarginMm))) {
+                          modReq.boardMarginMm = Number(args.boardMarginMm);
                         }
                         if (args.widthMm !== undefined && Number.isFinite(Number(args.widthMm))) modReq.widthMm = Number(args.widthMm);
                         if (args.heightMm !== undefined && Number.isFinite(Number(args.heightMm))) modReq.heightMm = Number(args.heightMm);
@@ -4511,6 +4529,19 @@ async function createApp() {
                         }
                         if (args.resetOverrides !== undefined) modReq.resetOverrides = Boolean(args.resetOverrides);
 
+                        // HARD NO-OP GUARD: Never silently reload an unchanged board and pretend a correction happened!
+                        if (Object.keys(modReq).length === 0) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              error:
+                                "NO MODIFICATION APPLIED! You called modify_pcb_board without passing any concrete change parameters. You MUST pass explicit parameters for the requested correction (e.g. cornerRadiusMm: 0 for square corners, boardMarginMm: 1.5 or 2.0 to tighten border, widthMm/heightMm/deltaWidthMm/deltaHeightMm to resize, moveComponents, mountingHoles, or topPlaneNet/bottomPlaneNet) and retry right now — NEVER tell the user a change was made when nothing changed!",
+                            },
+                          };
+                        }
+
                         const built = modifyKicadPcb(active, plan, modReq);
                         let kicadDrc = null;
                         let zoneFillInfo = null;
@@ -4567,8 +4598,11 @@ async function createApp() {
                             ok: openOk,
                             executed: openExecuted,
                             stage: built.board.stage,
+                            appliedChanges: Object.keys(modReq),
                             widthMm: built.board.widthMm,
                             heightMm: built.board.heightMm,
+                            cornerRadiusMm: built.board.options.cornerRadiusMm ?? 0,
+                            boardMarginMm: built.board.options.boardMarginMm ?? 2.0,
                             topCopperPlane: Boolean(built.board.options.topCopperPlane),
                             topPlaneNet: built.board.options.topPlaneNet ?? null,
                             bottomPlaneNet: built.board.options.bottomPlaneNet ?? null,
