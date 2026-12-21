@@ -15,6 +15,8 @@ import {
   getRunningCoreApps,
   isDesktopModeEnabled,
   openDesktopApp,
+  openFolderInExplorer,
+  openLocalExcelFile,
   openLocalPdf,
   openSafeUrl,
   runMediaControl,
@@ -38,6 +40,24 @@ import {
   resolveAndDownloadPdf,
   resolveYouTubeVideo,
 } from "./server/webActions.ts";
+import {
+  generateFormattedBomWorkbook,
+  parseCsvToBomItems,
+  SAMPLE_DC_CONVERTER_BOM,
+  type BomLineItem,
+} from "./server/bomExcel.ts";
+import {
+  cancelWorkspaceDelete,
+  confirmWorkspaceDelete,
+  createWorkspaceFolder,
+  getPendingDeletes,
+  getWorkspaceConfig,
+  listWorkspaceContents,
+  moveWorkspaceItem,
+  requestWorkspaceDelete,
+  setWorkspaceFolder,
+  writeWorkspaceTextFile,
+} from "./server/workspace.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,7 +66,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.5";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.2.7";
 const isProduction = process.env.NODE_ENV === "production";
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
@@ -158,7 +178,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "create_freecad_macro",
     description:
-      "Generates a real FreeCAD Python parametric macro (.FCMacro) with exact dimensions and auto camera ViewFit, and opens it directly inside FreeCAD on desktop. Supports cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, and custom. ONLY call when the user asks to create/draw/model a 3D part or macro — call open_desktop_app if they only say 'open FreeCAD'.",
+      "Generates a real FreeCAD Python parametric macro (.FCMacro) with exact dimensions from the user's description, saves it inside the active Maverick workspace folder (FreeCAD/), opens a new FreeCAD instance on the other screen, AND AUTOMATICALLY EXECUTES ('pushes play' on) the macro via a companion autorun script with isometric ViewFit so the 3D solid is immediately visible! Supports cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer, and custom.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -325,9 +345,60 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "create_bom_excel",
+    description:
+      "Creates a REAL, properly formatted Microsoft Excel (.xlsx) Bill of Materials workbook with crisp outlined columns, generous widths, frozen header row, editable blue inputs (USD→ZAR live exchange rate, board quantity, shipping USD), and live Excel formulas (multiplication, SUM subtotals, shipping addition, USD→ZAR conversion, cost per board), then opens it directly in Microsoft Excel on the other screen. Supports the built-in 15-component LM2596 DC-DC Buck Converter sample project OR custom component lists.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: "Project title (e.g. 'LM2596 DC-DC Buck Converter 12V to 5V 3A').",
+        },
+        filename: {
+          type: Type.STRING,
+          description: "Short filename without extension (e.g. 'dc_converter_bom').",
+        },
+        boardQuantity: {
+          type: Type.NUMBER,
+          description: "Number of boards to build (default 1).",
+        },
+        shippingUsd: {
+          type: Type.NUMBER,
+          description: "Shipping cost in USD (default 12).",
+        },
+        exchangeRateZar: {
+          type: Type.NUMBER,
+          description: "Optional manual USD→ZAR rate override; leave blank to fetch live rate automatically.",
+        },
+        useSampleDcConverter: {
+          type: Type.BOOLEAN,
+          description: "Set true to populate with the 15-component LM2596 DC-DC Buck Converter sample BOM.",
+        },
+        items: {
+          type: Type.ARRAY,
+          description: "Optional custom component rows (if not using the sample DC converter).",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              ref: { type: Type.STRING },
+              description: { type: Type.STRING },
+              mpn: { type: Type.STRING },
+              footprint: { type: Type.STRING },
+              qtyPerBoard: { type: Type.NUMBER },
+              unitPriceUsd: { type: Type.NUMBER },
+            },
+            required: ["ref", "description", "qtyPerBoard", "unitPriceUsd"],
+          },
+        },
+      },
+      required: ["title"],
+    },
+  },
+  {
     name: "create_excel_spreadsheet",
     description:
-      "Creates a real Excel-ready CSV spreadsheet (with UTF-8 BOM for clean Excel columns) such as a Bill of Materials (BOM), parts list, pricing sheet, or schedule, saves it in Documents/Maverick/Excel, and opens it directly inside Microsoft Excel on desktop.",
+      "Creates a properly formatted Microsoft Excel (.xlsx) Bill of Materials workbook from CSV rows (with outlined columns, USD→ZAR formulas, board quantity scaling, and shipping totals) and opens it directly inside Microsoft Excel on desktop.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -426,16 +497,151 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "get_workspace_folder",
+    description:
+      "Returns the active Maverick workspace folder (defaults to Dropbox\\Projects\\Maverick) and lists top-level subfolders/files. Pops up the files panel if requested.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        showPanel: {
+          type: Type.BOOLEAN,
+          description: "Set true to open the files panel on the HUD.",
+        },
+      },
+    },
+  },
+  {
+    name: "set_workspace_folder",
+    description:
+      "Changes where Maverick saves and organizes all files (Excel, FreeCAD, KiCad, PDFs). Accepts 'dropbox' (Dropbox\\Projects\\Maverick), 'documents', 'desktop', or a full folder path like 'D:\\Work\\Maverick'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        folderPath: {
+          type: Type.STRING,
+          description: "Target folder path or preset ('dropbox', 'documents', 'desktop').",
+        },
+      },
+      required: ["folderPath"],
+    },
+  },
+  {
+    name: "list_workspace_files",
+    description:
+      "Lists files and subfolders strictly INSIDE the active Maverick workspace folder (e.g. '', 'Excel', 'FreeCAD', 'KiCad', 'PDFs') and opens the files HUD panel.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        subfolder: {
+          type: Type.STRING,
+          description: "Optional relative subfolder inside Maverick workspace (e.g. 'Excel' or 'FreeCAD'). Leave blank for root.",
+        },
+      },
+    },
+  },
+  {
+    name: "create_workspace_folder",
+    description:
+      "Creates a new subfolder strictly inside the active Maverick workspace folder (e.g. 'Projects/DC_Converter').",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        folderName: {
+          type: Type.STRING,
+          description: "Relative folder name/path to create inside Maverick workspace.",
+        },
+      },
+      required: ["folderName"],
+    },
+  },
+  {
+    name: "move_workspace_file",
+    description:
+      "Moves or renames a file or folder strictly inside the active Maverick workspace folder.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        fromPath: {
+          type: Type.STRING,
+          description: "Current relative path inside Maverick workspace.",
+        },
+        toPath: {
+          type: Type.STRING,
+          description: "Destination relative path or subfolder inside Maverick workspace.",
+        },
+      },
+      required: ["fromPath", "toPath"],
+    },
+  },
+  {
+    name: "open_workspace_folder",
+    description:
+      "Opens the active Maverick workspace folder (or a subfolder inside it) in Windows Explorer on the other screen.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        subfolder: {
+          type: Type.STRING,
+          description: "Optional relative subfolder inside Maverick workspace.",
+        },
+      },
+    },
+  },
+  {
+    name: "request_delete_file",
+    description:
+      "Step 1 of safe deletion: stages a file or folder INSIDE the active Maverick workspace for deletion and asks the user for explicit permission BEFORE deleting anything. ALWAYS call this first whenever the user asks to delete a file or folder!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        relativePath: {
+          type: Type.STRING,
+          description: "Relative path inside the active Maverick workspace (e.g. 'Excel/old_bom.xlsx').",
+        },
+      },
+      required: ["relativePath"],
+    },
+  },
+  {
+    name: "confirm_delete_file",
+    description:
+      "Step 2 of safe deletion: ONLY call AFTER the user has explicitly confirmed 'yes, delete it' following request_delete_file. Moves the file/folder to the Windows Recycle Bin on desktop.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        token: {
+          type: Type.STRING,
+          description: "Exact confirmation token returned by request_delete_file.",
+        },
+      },
+      required: ["token"],
+    },
+  },
+  {
+    name: "cancel_delete_file",
+    description:
+      "Cancels a pending file deletion request so nothing is removed.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        token: {
+          type: Type.STRING,
+          description: "Optional confirmation token to cancel.",
+        },
+      },
+    },
+  },
+  {
     name: "set_hud_mode",
     description:
-      "Switches or dismisses the active Maverick HUD overlay panel strictly by voice. Use 'standby' to clear the screen back to the central orb, 'tasks' to show previous Google Chrome tasks, 'kicad' to show KiCad schematics, 'freecad' to show FreeCAD macros, 'weather' to show detailed conditions, 'intel' to show web search results, 'system' to show PC status, or 'tokens' to show token usage and spend.",
+      "Switches or dismisses the active Maverick HUD overlay panel strictly by voice. Use 'standby' to clear the screen back to the central orb, 'files' to browse the Maverick workspace folder, 'tasks' to show previous Google Chrome tasks, 'kicad' to show KiCad schematics, 'freecad' to show FreeCAD macros, 'weather' to show detailed conditions, 'intel' to show web search results, 'system' to show PC status, or 'tokens' to show token usage and spend.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         mode: {
           type: Type.STRING,
           description:
-            "One of: standby, tasks, kicad, freecad, weather, intel, system, tokens.",
+            "One of: standby, files, tasks, kicad, freecad, weather, intel, system, tokens.",
         },
       },
       required: ["mode"],
@@ -484,9 +690,9 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant focused right now on operating Google Chrome cleanly (direct PDF datasheets, direct YouTube video playback, web searches, and recalling previous Google tasks), while also supporting KiCad, FreeCAD, and Microsoft Excel.",
-  "You DO have real working tools that verify execution against the OS: find_pdf (downloads, verifies real %PDF bytes, saves to Documents/Maverick/PDFs, and opens the ACTUAL PDF file in Chrome or Adobe Acrobat — NOT just a Google search!), play_youtube_video (resolves the top matching YouTube video ID and opens watch?v=...&autoplay=1 directly in Chrome so it plays immediately without clicking!), search_google (opens Google Search in Chrome and logs it), list_google_tasks (pops up the numbered previous Google tasks list on the HUD), open_google_task (reopens a previous task or upgrades it to a real downloaded PDF), open_website (opens an exact URL in Chrome and logs it), open_desktop_app (launches AND confirms running PID), close_desktop_app (gracefully closes AND confirms closed), check_running_apps (live Windows tasklist), web_search (spoken answer with Chrome fallback), create_kicad_schematic, create_freecad_macro, create_excel_spreadsheet, scan_apps, get_weather, get_system_info, move_to_screen, check_updates, set_hud_mode (only when asked), media_control, and window_action.",
-  "STRICT TRUTHFULNESS RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! Trust the exact tool response. (2) Whenever the user asks for a PDF or DATASHEET (e.g. 'LM339 datasheet', 'open the PDF of the LM339', 'ESP32 manual PDF'), ALWAYS call find_pdf (or open_google_task with asPdf=true if recalling from history) so Maverick downloads and opens the REAL PDF directly in Chrome or Adobe Acrobat. (3) Whenever the user asks to 'play a video on YouTube' or 'YouTube play ...', ALWAYS call play_youtube_video so Chrome jumps straight to the playing video instead of a search results page. (4) If the user says 'list previous tasks with Google' or 'what did I search last?', ALWAYS call list_google_tasks so the popup list appears on screen, then briefly read the top items aloud. (5) If the user says 'close Chrome/Google/Excel/FreeCAD/KiCad', call close_desktop_app — NEVER call window_action('lock') unless they literally say 'lock the computer'. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
+  "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
+  "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
+  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD macros, call create_freecad_macro — Maverick saves the .FCMacro inside the workspace AND launches FreeCAD with an autorun bootstrap so FreeCAD executes ('pushes play' on) the macro automatically with isometric ViewFit on the other screen! (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 2 short natural sentences, no markdown, bullets, emojis, or asterisks.",
 ].join(" ");
 
 interface LiveSession {
@@ -913,6 +1119,109 @@ async function createApp() {
     res.json({ tasks: loadGoogleTasks() });
   });
 
+  app.get("/api/workspace", (_req, res) => {
+    const config = getWorkspaceConfig();
+    const listing = listWorkspaceContents("");
+    res.json({
+      config,
+      entries: listing.entries,
+      pendingDeletes: getPendingDeletes(),
+    });
+  });
+
+  app.post("/api/workspace/folder", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const folderPath = typeof req.body?.folderPath === "string" ? req.body.folderPath : "";
+    const result = setWorkspaceFolder(folderPath);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get("/api/workspace/files", (req, res) => {
+    const sub = typeof req.query.path === "string" ? req.query.path : "";
+    const listing = listWorkspaceContents(sub);
+    res.status(listing.ok ? 200 : 400).json(listing);
+  });
+
+  app.post("/api/workspace/mkdir", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const folderName = typeof req.body?.folderName === "string" ? req.body.folderName : "";
+    const result = createWorkspaceFolder(folderName);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post("/api/workspace/move", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const fromPath = typeof req.body?.fromPath === "string" ? req.body.fromPath : "";
+    const toPath = typeof req.body?.toPath === "string" ? req.body.toPath : "";
+    const result = moveWorkspaceItem(fromPath, toPath);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post("/api/workspace/write", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const relativePath = typeof req.body?.relativePath === "string" ? req.body.relativePath : "";
+    const content = typeof req.body?.content === "string" ? req.body.content : "";
+    const result = writeWorkspaceTextFile(relativePath, content);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post("/api/workspace/delete/request", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const relativePath = typeof req.body?.relativePath === "string" ? req.body.relativePath : "";
+    const result = requestWorkspaceDelete(relativePath);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post("/api/workspace/delete/confirm", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const token = typeof req.body?.token === "string" ? req.body.token : "";
+    const result = await confirmWorkspaceDelete(token);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post("/api/workspace/delete/cancel", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const token = typeof req.body?.token === "string" ? req.body.token : undefined;
+    res.json(cancelWorkspaceDelete(token));
+  });
+
+  app.post("/api/workspace/open", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ ok: false, message: "Forbidden origin." });
+      return;
+    }
+    const config = getWorkspaceConfig();
+    const sub = typeof req.body?.subfolder === "string" ? req.body.subfolder.trim() : "";
+    const target = sub ? path.resolve(config.rootPath, sub) : config.rootPath;
+    if (target !== config.rootPath && !target.startsWith(config.rootPath + path.sep)) {
+      res.status(400).json({ ok: false, message: "Access denied outside Maverick workspace." });
+      return;
+    }
+    const opened = await openFolderInExplorer(target);
+    res.json(opened);
+  });
+
   app.post("/api/google/tasks/open", async (req, res) => {
     if (!isSameOriginLocalRequest(req)) {
       res.status(403).json({ ok: false, executed: false, message: "Forbidden origin." });
@@ -1150,6 +1459,77 @@ async function createApp() {
     }
   });
 
+  app.post("/api/engineering/bom-excel", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    try {
+      const title =
+        typeof req.body?.title === "string" && req.body.title.trim()
+          ? req.body.title.trim()
+          : "LM2596 DC-DC Buck Converter (12V to 5V 3A)";
+      const filename =
+        typeof req.body?.filename === "string" && req.body.filename.trim()
+          ? req.body.filename.trim()
+          : "dc_converter_bom";
+      const boardQuantity = Number(req.body?.boardQuantity) || 1;
+      const shippingUsd =
+        req.body?.shippingUsd !== undefined ? Number(req.body.shippingUsd) : 12;
+      const exchangeRateZar =
+        req.body?.exchangeRateZar !== undefined ? Number(req.body.exchangeRateZar) : undefined;
+      const items = Array.isArray(req.body?.items)
+        ? (req.body.items as BomLineItem[])
+        : SAMPLE_DC_CONVERTER_BOM;
+      const openInApp = Boolean(req.body?.openInApp);
+
+      const bom = await generateFormattedBomWorkbook({
+        title,
+        filename,
+        boardQuantity,
+        shippingUsd,
+        exchangeRateZar,
+        items,
+      });
+
+      let openResult = null;
+      if (openInApp && isDesktopModeEnabled()) {
+        openResult = await openLocalExcelFile(bom.savedPath);
+      }
+
+      if (req.query.download === "true") {
+        res.setHeader(
+          "Content-Type",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        res.setHeader("Content-Disposition", `attachment; filename="${bom.filename}"`);
+        res.send(bom.buffer);
+        return;
+      }
+
+      res.json({
+        ok: true,
+        filename: bom.filename,
+        savedPath: bom.savedPath,
+        itemCount: bom.itemCount,
+        boardQuantity: bom.boardQuantity,
+        shippingUsd: bom.shippingUsd,
+        exchangeRateZar: bom.exchangeRateZar,
+        rateSource: bom.rateSource,
+        subtotalUsd: bom.subtotalUsd,
+        subtotalZar: bom.subtotalZar,
+        grandTotalUsd: bom.grandTotalUsd,
+        grandTotalZar: bom.grandTotalZar,
+        costPerBoardZar: bom.costPerBoardZar,
+        opened: openResult,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not generate Excel BOM workbook.",
+      });
+    }
+  });
+
   app.post("/api/hardware/trigger", async (req, res) => {
     if (!isSameOriginLocalRequest(req)) {
       res.status(403).json({ ok: false, executed: false, message: "Forbidden origin." });
@@ -1204,7 +1584,7 @@ async function createApp() {
     let isConnecting = false;
     let isReady = false;
     let sessionGeneration = 0;
-    let currentVoice = "Charon";
+    let currentVoice = "Fenrir";
     let pendingMessages: ClientMessage[] = [];
 
     const emitAction = (
@@ -1288,7 +1668,7 @@ async function createApp() {
       const voiceName =
         requestedVoice && ALLOWED_VOICE_IDS.has(requestedVoice)
           ? requestedVoice
-          : "Charon";
+          : "Fenrir";
 
       cleanupSession();
       const myGen = sessionGeneration;
@@ -1972,10 +2352,151 @@ async function createApp() {
                         };
                       }
 
+                      if (call.name === "get_workspace_folder") {
+                        const config = getWorkspaceConfig();
+                        const listing = listWorkspaceContents("");
+                        sendJson(clientWs, { type: "workspaceUpdate", workspace: config });
+                        if (args.showPanel) {
+                          sendJson(clientWs, { type: "command", name: "set_hud_mode", args: { mode: "files" } });
+                        }
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            rootPath: config.rootPath,
+                            source: config.source,
+                            entries: listing.entries.slice(0, 15).map((e) => e.relativePath),
+                            result: `Active Maverick workspace is ${config.rootPath} (${listing.entries.length} top-level items).`,
+                          },
+                        };
+                      }
+
+                      if (call.name === "set_workspace_folder") {
+                        const folderPath = String(args.folderPath ?? "").trim();
+                        const res = setWorkspaceFolder(folderPath);
+                        if (res.ok && res.config) {
+                          sendJson(clientWs, { type: "workspaceUpdate", workspace: res.config });
+                        }
+                        emitAction("set_workspace_folder", res.config?.rootPath || folderPath, res.ok, res.ok, res.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: res.ok, rootPath: res.config?.rootPath, result: res.message },
+                        };
+                      }
+
+                      if (call.name === "list_workspace_files") {
+                        const sub = String(args.subfolder ?? "").trim();
+                        const listing = listWorkspaceContents(sub);
+                        sendJson(clientWs, { type: "workspaceUpdate", workspace: getWorkspaceConfig() });
+                        sendJson(clientWs, { type: "command", name: "set_hud_mode", args: { mode: "files" } });
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: listing.ok,
+                            root: listing.root,
+                            relativePath: listing.relativePath,
+                            entries: listing.entries.slice(0, 20).map((e) => ({
+                              path: e.relativePath,
+                              isDirectory: e.isDirectory,
+                              sizeBytes: e.sizeBytes,
+                            })),
+                            result: listing.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "create_workspace_folder") {
+                        const folderName = String(args.folderName ?? "").trim();
+                        const res = createWorkspaceFolder(folderName);
+                        emitAction("create_workspace_folder", folderName, res.ok, res.ok, res.message);
+                        return { id: call.id, name: call.name, response: { ok: res.ok, result: res.message } };
+                      }
+
+                      if (call.name === "move_workspace_file") {
+                        const fromPath = String(args.fromPath ?? "").trim();
+                        const toPath = String(args.toPath ?? "").trim();
+                        const res = moveWorkspaceItem(fromPath, toPath);
+                        emitAction("move_workspace_file", `${fromPath} -> ${toPath}`, res.ok, res.ok, res.message);
+                        return { id: call.id, name: call.name, response: { ok: res.ok, result: res.message } };
+                      }
+
+                      if (call.name === "open_workspace_folder") {
+                        const cfg = getWorkspaceConfig();
+                        const sub = String(args.subfolder ?? "").trim();
+                        const target = sub ? path.resolve(cfg.rootPath, sub) : cfg.rootPath;
+                        if (target !== cfg.rootPath && !target.startsWith(cfg.rootPath + path.sep)) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: { ok: false, result: "Access denied outside Maverick workspace." },
+                          };
+                        }
+                        const opened = await openFolderInExplorer(target);
+                        emitAction("open_workspace_folder", sub || cfg.rootPath, opened.ok, opened.executed, opened.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: opened.ok, executed: opened.executed, result: opened.message },
+                        };
+                      }
+
+                      if (call.name === "request_delete_file") {
+                        const rel = String(args.relativePath ?? "").trim();
+                        const reqRes = requestWorkspaceDelete(rel);
+                        if (reqRes.ok && reqRes.pending) {
+                          sendJson(clientWs, {
+                            type: "pendingDeleteUpdate",
+                            pendingDelete: reqRes.pending,
+                          });
+                        }
+                        emitAction("request_delete_file", rel, reqRes.ok, false, reqRes.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: reqRes.ok,
+                            requiresConfirmation: true,
+                            token: reqRes.pending?.token,
+                            relativePath: reqRes.pending?.relativePath,
+                            isDirectory: reqRes.pending?.isDirectory,
+                            result: reqRes.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "confirm_delete_file") {
+                        const token = String(args.token ?? "").trim();
+                        const delRes = await confirmWorkspaceDelete(token);
+                        sendJson(clientWs, { type: "pendingDeleteUpdate", pendingDelete: null });
+                        emitAction(
+                          "confirm_delete_file",
+                          delRes.deletedPath || token,
+                          delRes.ok,
+                          delRes.ok,
+                          delRes.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: delRes.ok, result: delRes.message },
+                        };
+                      }
+
+                      if (call.name === "cancel_delete_file") {
+                        const token = args.token ? String(args.token).trim() : undefined;
+                        const cancelled = cancelWorkspaceDelete(token);
+                        sendJson(clientWs, { type: "pendingDeleteUpdate", pendingDelete: null });
+                        return { id: call.id, name: call.name, response: cancelled };
+                      }
+
                       if (call.name === "set_hud_mode") {
                         const rawMode = String(args.mode ?? "standby").trim().toLowerCase();
                         const allowed = new Set([
                           "standby",
+                          "files",
                           "tasks",
                           "kicad",
                           "freecad",
@@ -2113,37 +2634,115 @@ async function createApp() {
                         };
                       }
 
-                      if (call.name === "create_excel_spreadsheet") {
-                        const filename = String(args.filename ?? "maverick_sheet").trim();
-                        const csvContent = String(args.csvContent ?? "").trim();
-                        if (!csvContent) {
-                          return {
-                            id: call.id,
-                            name: call.name,
-                            response: { ok: false, error: "CSV content was empty." },
-                          };
-                        }
-                        const saved = await saveAndOpenEngineeringFile(
-                          "excel",
+                      if (call.name === "create_bom_excel") {
+                        const title = String(
+                          args.title ?? "LM2596 DC-DC Buck Converter (12V to 5V 3A)"
+                        ).trim();
+                        const filename = String(
+                          args.filename ?? "dc_converter_bom"
+                        ).trim();
+                        const boardQuantity =
+                          args.boardQuantity !== undefined ? Number(args.boardQuantity) : 1;
+                        const shippingUsd =
+                          args.shippingUsd !== undefined ? Number(args.shippingUsd) : 12;
+                        const exchangeRateZar =
+                          args.exchangeRateZar !== undefined
+                            ? Number(args.exchangeRateZar)
+                            : undefined;
+                        const useSample =
+                          Boolean(args.useSampleDcConverter) || !Array.isArray(args.items) || args.items.length === 0;
+                        const items: BomLineItem[] = useSample
+                          ? SAMPLE_DC_CONVERTER_BOM
+                          : (args.items as BomLineItem[])
+                              .filter((it) => it && typeof it.description === "string")
+                              .map((it, idx) => ({
+                                ref: String(it.ref || `P${idx + 1}`),
+                                description: String(it.description),
+                                mpn: it.mpn ? String(it.mpn) : "",
+                                footprint: it.footprint ? String(it.footprint) : "",
+                                qtyPerBoard: Math.max(1, Math.round(Number(it.qtyPerBoard) || 1)),
+                                unitPriceUsd: Math.max(0, Number(it.unitPriceUsd) || 0),
+                              }));
+
+                        const bom = await generateFormattedBomWorkbook({
+                          title,
                           filename,
-                          csvContent,
-                          true
-                        );
+                          boardQuantity,
+                          shippingUsd,
+                          exchangeRateZar,
+                          items,
+                        });
+                        const opened = await openLocalExcelFile(bom.savedPath);
                         emitAction(
-                          "create_excel_spreadsheet",
-                          saved.target || filename,
-                          saved.ok,
-                          saved.executed,
-                          saved.message
+                          "create_bom_excel",
+                          bom.filename,
+                          opened.ok || !isDesktopModeEnabled(),
+                          opened.executed,
+                          opened.executed
+                            ? `Opened ${bom.filename} (${bom.itemCount} parts, R${bom.grandTotalZar.toFixed(2)} total) in Excel.`
+                            : `Created ${bom.filename} (${bom.itemCount} parts, R${bom.grandTotalZar.toFixed(2)} total at R${bom.exchangeRateZar}/USD).`
                         );
                         return {
                           id: call.id,
                           name: call.name,
                           response: {
-                            ok: saved.ok,
-                            executed: saved.executed,
-                            savedPath: saved.savedPath,
-                            result: saved.message,
+                            ok: opened.ok || !isDesktopModeEnabled(),
+                            executed: opened.executed,
+                            filename: bom.filename,
+                            savedPath: bom.savedPath,
+                            itemCount: bom.itemCount,
+                            boardQuantity: bom.boardQuantity,
+                            shippingUsd: bom.shippingUsd,
+                            exchangeRateZar: bom.exchangeRateZar,
+                            rateSource: bom.rateSource,
+                            subtotalUsd: bom.subtotalUsd,
+                            subtotalZar: bom.subtotalZar,
+                            grandTotalUsd: bom.grandTotalUsd,
+                            grandTotalZar: bom.grandTotalZar,
+                            costPerBoardZar: bom.costPerBoardZar,
+                            result: opened.executed
+                              ? `Opened formatted Excel BOM "${bom.filename}" with ${bom.itemCount} components, USD to ZAR rate R${bom.exchangeRateZar.toFixed(2)}, and grand total R${bom.grandTotalZar.toFixed(2)} (R${bom.costPerBoardZar.toFixed(2)} per board).`
+                              : `Generated formatted Excel BOM "${bom.filename}" (${bom.itemCount} components, grand total R${bom.grandTotalZar.toFixed(2)} at R${bom.exchangeRateZar.toFixed(2)}/USD). Open Maverick Desktop to launch it inside Excel.`,
+                          },
+                        };
+                      }
+
+                      if (call.name === "create_excel_spreadsheet") {
+                        const filename = String(args.filename ?? "maverick_bom").trim();
+                        const csvContent = String(args.csvContent ?? "").trim();
+                        if (!csvContent) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: { ok: false, error: "Spreadsheet content was empty." },
+                          };
+                        }
+                        const parsedItems = parseCsvToBomItems(csvContent);
+                        const bom = await generateFormattedBomWorkbook({
+                          title: filename.replace(/[_-]+/g, " "),
+                          filename,
+                          items: parsedItems.length > 0 ? parsedItems : SAMPLE_DC_CONVERTER_BOM,
+                        });
+                        const opened = await openLocalExcelFile(bom.savedPath);
+                        emitAction(
+                          "create_excel_spreadsheet",
+                          bom.filename,
+                          opened.ok || !isDesktopModeEnabled(),
+                          opened.executed,
+                          opened.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: opened.ok || !isDesktopModeEnabled(),
+                            executed: opened.executed,
+                            filename: bom.filename,
+                            savedPath: bom.savedPath,
+                            grandTotalZar: bom.grandTotalZar,
+                            result: opened.executed
+                              ? `Opened formatted Excel workbook ${bom.filename} (${bom.itemCount} parts, R${bom.grandTotalZar.toFixed(2)} total).`
+                              : opened.message,
                           },
                         };
                       }

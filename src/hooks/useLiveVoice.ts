@@ -10,11 +10,13 @@ import type {
   FreecadArtifact,
   GoogleTaskRecord,
   KicadArtifact,
+  PendingDeleteRequest,
   SearchEntry,
   TranscriptEntry,
   TurnUsage,
   VoiceState,
   WeatherData,
+  WorkspaceConfig,
 } from "../types";
 
 const WORKLET_CODE = `
@@ -60,6 +62,8 @@ interface ServerEvent {
     | "weatherUpdate"
     | "searchUpdate"
     | "googleTasksUpdate"
+    | "workspaceUpdate"
+    | "pendingDeleteUpdate"
     | "engineeringArtifact"
     | "closed"
     | "error";
@@ -74,6 +78,8 @@ interface ServerEvent {
   weather?: WeatherData;
   search?: SearchEntry;
   tasks?: GoogleTaskRecord[];
+  workspace?: WorkspaceConfig;
+  pendingDelete?: PendingDeleteRequest | null;
   kind?: "kicad" | "freecad";
   artifact?: KicadArtifact | FreecadArtifact;
 }
@@ -89,6 +95,8 @@ interface UseLiveVoiceOptions {
   onWeatherUpdate?: (weather: WeatherData) => void;
   onSearchUpdate?: (search: SearchEntry) => void;
   onGoogleTasksUpdate?: (tasks: GoogleTaskRecord[]) => void;
+  onWorkspaceUpdate?: (workspace: WorkspaceConfig) => void;
+  onPendingDeleteUpdate?: (pending: PendingDeleteRequest | null) => void;
   onEngineeringArtifact?: (
     kind: "kicad" | "freecad",
     artifact: KicadArtifact | FreecadArtifact
@@ -106,6 +114,8 @@ export function useLiveVoice({
   onWeatherUpdate,
   onSearchUpdate,
   onGoogleTasksUpdate,
+  onWorkspaceUpdate,
+  onPendingDeleteUpdate,
   onEngineeringArtifact,
 }: UseLiveVoiceOptions) {
   const [state, setState] = useState<VoiceState>("idle");
@@ -142,6 +152,8 @@ export function useLiveVoice({
   const onWeatherUpdateRef = useRef(onWeatherUpdate);
   const onSearchUpdateRef = useRef(onSearchUpdate);
   const onGoogleTasksUpdateRef = useRef(onGoogleTasksUpdate);
+  const onWorkspaceUpdateRef = useRef(onWorkspaceUpdate);
+  const onPendingDeleteUpdateRef = useRef(onPendingDeleteUpdate);
   const onEngineeringArtifactRef = useRef(onEngineeringArtifact);
   const onHudModeCommandRef = useRef(onHudModeCommand);
   const onCheckUpdatesCommandRef = useRef(onCheckUpdatesCommand);
@@ -159,6 +171,12 @@ export function useLiveVoice({
   useEffect(() => {
     onGoogleTasksUpdateRef.current = onGoogleTasksUpdate;
   }, [onGoogleTasksUpdate]);
+  useEffect(() => {
+    onWorkspaceUpdateRef.current = onWorkspaceUpdate;
+  }, [onWorkspaceUpdate]);
+  useEffect(() => {
+    onPendingDeleteUpdateRef.current = onPendingDeleteUpdate;
+  }, [onPendingDeleteUpdate]);
   useEffect(() => {
     onEngineeringArtifactRef.current = onEngineeringArtifact;
   }, [onEngineeringArtifact]);
@@ -572,6 +590,16 @@ export function useLiveVoice({
 
         if (msg.type === "googleTasksUpdate" && Array.isArray(msg.tasks)) {
           onGoogleTasksUpdateRef.current?.(msg.tasks);
+          return;
+        }
+
+        if (msg.type === "workspaceUpdate" && msg.workspace) {
+          onWorkspaceUpdateRef.current?.(msg.workspace);
+          return;
+        }
+
+        if (msg.type === "pendingDeleteUpdate") {
+          onPendingDeleteUpdateRef.current?.(msg.pendingDelete ?? null);
           return;
         }
 

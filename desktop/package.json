@@ -1,7 +1,7 @@
 {
   "name": "maverick-desktop",
   "private": true,
-  "version": "1.2.5",
+  "version": "1.2.7",
   "description": "Fullscreen desktop shell, auto-updater, and local app-control host for Maverick.",
   "repository": "github:industratech-arch/Maverick",
   "main": "main.cjs",

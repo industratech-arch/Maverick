@@ -136,6 +136,30 @@ export interface GoogleTaskRecord {
   ok: boolean;
 }
 
+export interface WorkspaceConfig {
+  rootPath: string;
+  source: "custom" | "dropbox" | "documents";
+  updatedAt: number;
+}
+
+export interface WorkspaceEntry {
+  name: string;
+  relativePath: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  modifiedAt: number;
+}
+
+export interface PendingDeleteRequest {
+  token: string;
+  relativePath: string;
+  name: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface SystemMetrics {
   hostname: string;
   platform: string;

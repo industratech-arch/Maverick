@@ -1,6 +1,6 @@
 import fs from "fs";
-import os from "os";
 import path from "path";
+import { getWorkspaceSubdir } from "./workspace.ts";
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -262,8 +262,7 @@ async function downloadAndVerifyPdf(
     let localPath: string | undefined;
     if (saveToDisk) {
       try {
-        const pdfDir = path.join(os.homedir(), "Documents", "Maverick", "PDFs");
-        fs.mkdirSync(pdfDir, { recursive: true });
+        const pdfDir = getWorkspaceSubdir("PDFs");
         const filename = `${sanitizeFilename(targetStem)}_datasheet.pdf`;
         localPath = path.join(pdfDir, filename);
         fs.writeFileSync(localPath, buf);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, ExternalLink, X } from "lucide-react";
+import { Download, ExternalLink, FileText, Folder, Trash2, X } from "lucide-react";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { TranscriptDrawer } from "./components/TranscriptDrawer";
 import { VoiceField } from "./components/VoiceField";
@@ -10,15 +10,19 @@ import type {
   FreecadArtifact,
   GoogleTaskRecord,
   KicadArtifact,
+  PendingDeleteRequest,
   SearchEntry,
   SystemMetrics,
   WeatherData,
+  WorkspaceConfig,
+  WorkspaceEntry,
 } from "./types";
 import type { DesktopDisplaysState } from "./global";
 
 type HudMode =
   | "standby"
   | "tasks"
+  | "files"
   | "kicad"
   | "freecad"
   | "weather"
@@ -29,6 +33,7 @@ type HudMode =
 const VALID_HUD_MODES = new Set<HudMode>([
   "standby",
   "tasks",
+  "files",
   "kicad",
   "freecad",
   "weather",
@@ -130,6 +135,13 @@ function formatShortTime(timestamp: number, timeZone: string): string {
   }
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function triggerDownload(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -186,7 +198,7 @@ export default function App() {
   const isElectron = Boolean(bridge?.isDesktopApp);
 
   const [hudMode, setHudMode] = useState<HudMode>("standby");
-  const [selectedVoice, setSelectedVoice] = useState("Charon");
+  const [selectedVoice, setSelectedVoice] = useState("Fenrir");
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
@@ -216,6 +228,13 @@ export default function App() {
   });
   const [kicadArtifacts, setKicadArtifacts] = useState<KicadArtifact[]>([]);
   const [freecadArtifacts, setFreecadArtifacts] = useState<FreecadArtifact[]>([]);
+  const [workspace, setWorkspace] = useState<WorkspaceConfig | null>(null);
+  const [workspacePath, setWorkspacePath] = useState("");
+  const [workspaceEntries, setWorkspaceEntries] = useState<WorkspaceEntry[]>([]);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<PendingDeleteRequest | null>(null);
+  const [customFolderInput, setCustomFolderInput] = useState("");
+  const [newFolderInput, setNewFolderInput] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [audioMeters, setAudioMeters] = useState({ mic: 0, out: 0 });
   const [displayState, setDisplayState] = useState<DesktopDisplaysState | null>(
@@ -304,6 +323,31 @@ export default function App() {
           }
         }
       })
+      .catch(() => {});
+
+    fetch("/api/workspace")
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            config?: WorkspaceConfig;
+            entries?: WorkspaceEntry[];
+            pendingDeletes?: PendingDeleteRequest[];
+          } | null
+        ) => {
+          if (!active || !data) return;
+          if (data.config) {
+            setWorkspace(data.config);
+            setCustomFolderInput(data.config.rootPath);
+          }
+          if (Array.isArray(data.entries)) {
+            setWorkspaceEntries(data.entries);
+          }
+          if (Array.isArray(data.pendingDeletes) && data.pendingDeletes.length > 0) {
+            setPendingDelete(data.pendingDeletes[0]);
+          }
+        }
+      )
       .catch(() => {});
 
     if (bridge?.getVersion) {
@@ -517,6 +561,200 @@ export default function App() {
     setTranscriptOpen(open);
   }, []);
 
+  const fetchWorkspaceFiles = useCallback(
+    async (subPath: string) => {
+      setWorkspaceLoading(true);
+      try {
+        const res = await fetch(
+          `/api/workspace/files?path=${encodeURIComponent(subPath)}`
+        );
+        const data = (await res.json()) as {
+          ok?: boolean;
+          relativePath?: string;
+          entries?: WorkspaceEntry[];
+          message?: string;
+        };
+        if (data.ok && Array.isArray(data.entries)) {
+          setWorkspacePath(data.relativePath ?? subPath);
+          setWorkspaceEntries(data.entries);
+        } else if (data.message) {
+          showNotice(data.message.toUpperCase());
+        }
+      } catch {
+        showNotice("COULD NOT READ MAVERICK WORKSPACE");
+      } finally {
+        setWorkspaceLoading(false);
+      }
+    },
+    [showNotice]
+  );
+
+  useEffect(() => {
+    if (hudMode === "files") {
+      void fetchWorkspaceFiles(workspacePath);
+    }
+  }, [hudMode, workspacePath, fetchWorkspaceFiles]);
+
+  const handleSetWorkspaceFolder = useCallback(
+    async (folderPath: string) => {
+      const target = folderPath.trim();
+      if (!target) return;
+      try {
+        const res = await fetch("/api/workspace/folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ folderPath: target }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          config?: WorkspaceConfig;
+          message?: string;
+        };
+        if (data.ok && data.config) {
+          setWorkspace(data.config);
+          setCustomFolderInput(data.config.rootPath);
+          setWorkspacePath("");
+          void fetchWorkspaceFiles("");
+          showNotice(`WORKSPACE · ${data.config.source.toUpperCase()}`);
+        } else {
+          showNotice((data.message || "COULD NOT CHANGE WORKSPACE").toUpperCase());
+        }
+      } catch {
+        showNotice("COULD NOT CHANGE WORKSPACE");
+      }
+    },
+    [fetchWorkspaceFiles, showNotice]
+  );
+
+  const handleOpenWorkspaceExplorer = useCallback(
+    async (subfolder = "") => {
+      try {
+        const res = await fetch("/api/workspace/open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subfolder }),
+        });
+        const data = (await res.json()) as { ok?: boolean; message?: string };
+        showNotice(
+          (
+            data.message ||
+            (data.ok ? "OPENED WORKSPACE FOLDER" : "COULD NOT OPEN FOLDER")
+          ).toUpperCase()
+        );
+      } catch {
+        showNotice("COULD NOT OPEN WORKSPACE FOLDER");
+      }
+    },
+    [showNotice]
+  );
+
+  const handleCreateWorkspaceFolder = useCallback(async () => {
+    const raw = newFolderInput.trim();
+    if (!raw) return;
+    const target = workspacePath ? `${workspacePath}/${raw}` : raw;
+    try {
+      const res = await fetch("/api/workspace/mkdir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folderName: target }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string };
+      if (data.ok) {
+        setNewFolderInput("");
+        void fetchWorkspaceFiles(workspacePath);
+      }
+      showNotice(
+        (data.message || (data.ok ? "FOLDER CREATED" : "CREATE FAILED")).toUpperCase()
+      );
+    } catch {
+      showNotice("COULD NOT CREATE FOLDER");
+    }
+  }, [fetchWorkspaceFiles, newFolderInput, showNotice, workspacePath]);
+
+  const handleRequestDelete = useCallback(
+    async (relativePath: string) => {
+      try {
+        const res = await fetch("/api/workspace/delete/request", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ relativePath }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          pending?: PendingDeleteRequest;
+          message?: string;
+        };
+        if (data.ok && data.pending) {
+          setPendingDelete(data.pending);
+        } else {
+          showNotice((data.message || "DELETE REQUEST BLOCKED").toUpperCase());
+        }
+      } catch {
+        showNotice("COULD NOT REQUEST DELETE");
+      }
+    },
+    [showNotice]
+  );
+
+  const handleConfirmDelete = useCallback(async () => {
+    if (!pendingDelete) return;
+    const token = pendingDelete.token;
+    try {
+      const res = await fetch("/api/workspace/delete/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string };
+      setPendingDelete(null);
+      if (data.ok) {
+        void fetchWorkspaceFiles(workspacePath);
+      }
+      showNotice(
+        (data.message || (data.ok ? "DELETED" : "DELETE FAILED")).toUpperCase()
+      );
+    } catch {
+      setPendingDelete(null);
+      showNotice("COULD NOT CONFIRM DELETE");
+    }
+  }, [fetchWorkspaceFiles, pendingDelete, showNotice, workspacePath]);
+
+  const handleCancelDelete = useCallback(async () => {
+    const token = pendingDelete?.token;
+    setPendingDelete(null);
+    try {
+      await fetch("/api/workspace/delete/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      showNotice("DELETION CANCELLED");
+    } catch {
+      // Quietly clear local modal.
+    }
+  }, [pendingDelete, showNotice]);
+
+  const handleWorkspaceUpdate = useCallback(
+    (next: WorkspaceConfig) => {
+      setWorkspace(next);
+      setCustomFolderInput(next.rootPath);
+      setWorkspacePath("");
+      void fetchWorkspaceFiles("");
+      showNotice(`WORKSPACE · ${next.source.toUpperCase()}`);
+    },
+    [fetchWorkspaceFiles, showNotice]
+  );
+
+  const handlePendingDeleteUpdate = useCallback(
+    (next: PendingDeleteRequest | null) => {
+      setPendingDelete(next);
+      if (!next && hudMode === "files") {
+        void fetchWorkspaceFiles(workspacePath);
+      }
+    },
+    [fetchWorkspaceFiles, hudMode, workspacePath]
+  );
+
   const voice = useLiveVoice({
     voiceName: selectedVoice,
     onVoiceChange: handleVoiceChange,
@@ -528,6 +766,8 @@ export default function App() {
     onWeatherUpdate: handleWeatherUpdate,
     onSearchUpdate: handleSearchUpdate,
     onGoogleTasksUpdate: handleGoogleTasksUpdate,
+    onWorkspaceUpdate: handleWorkspaceUpdate,
+    onPendingDeleteUpdate: handlePendingDeleteUpdate,
     onEngineeringArtifact: handleEngineeringArtifact,
   });
 
@@ -905,6 +1145,33 @@ export default function App() {
             <dd className="text-[#D8EEFA]">PLAY</dd>
           </div>
           <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>EXCEL BOM</dt>
+            <dd className="text-[#D8EEFA]">XLSX</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>FREECAD</dt>
+            <dd className="text-[#D8EEFA]">AUTO-RUN</dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className={dimText}>WORKSPACE</dt>
+            <dd>
+              <button
+                type="button"
+                onClick={() => setHudMode("files")}
+                className="text-[#70D9F5] hover:text-[#EAF5FC] transition-colors cursor-pointer uppercase"
+                title={workspace?.rootPath || "Open Maverick workspace folder"}
+              >
+                {workspace?.source === "dropbox"
+                  ? "DROPBOX"
+                  : workspace?.source === "documents"
+                  ? "DOCS"
+                  : workspace?.source === "custom"
+                  ? "CUSTOM"
+                  : "FILES"}
+              </button>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-2">
             <dt className={dimText}>HISTORY</dt>
             <dd>
               <button
@@ -1008,7 +1275,13 @@ export default function App() {
               <p
                 className={`font-mono text-[11px] tracking-[0.28em] uppercase ${accentText}`}
               >
-                [ • {hudMode === "tasks" ? "GOOGLE TASKS" : hudMode} ]
+                [ •{" "}
+                {hudMode === "tasks"
+                  ? "GOOGLE TASKS"
+                  : hudMode === "files"
+                  ? "MAVERICK FILES"
+                  : hudMode}{" "}
+                ]
               </p>
               <button
                 type="button"
@@ -1094,6 +1367,180 @@ export default function App() {
                     NO PREVIOUS GOOGLE TASKS YET
                   </p>
                 )}
+              </div>
+            )}
+
+            {hudMode === "files" && (
+              <div className="space-y-4">
+                <div className="space-y-2 border border-[#214056]/80 bg-[#030A11] p-3">
+                  <div className="flex items-center justify-between gap-2 font-mono text-[9px] tracking-[0.16em]">
+                    <span className={dimText}>
+                      ACTIVE WORKSPACE ({workspace?.source.toUpperCase() || "LOADING"})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenWorkspaceExplorer(workspacePath)}
+                      className="text-[#70D9F5] hover:text-[#EAF5FC] cursor-pointer transition-colors"
+                    >
+                      OPEN FOLDER
+                    </button>
+                  </div>
+                  <p className="font-mono text-[10px] text-[#EAF5FC] break-all">
+                    {workspace?.rootPath || "Detecting Dropbox\\Projects\\Maverick..."}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleSetWorkspaceFolder("dropbox")}
+                      className={`px-2 py-1 font-mono text-[9px] tracking-[0.14em] border cursor-pointer transition-colors ${
+                        workspace?.source === "dropbox"
+                          ? "border-[#70D9F5] text-[#EAF5FC] bg-[#0D2434]"
+                          : "border-[#214056] text-[#7FB0C7] hover:text-[#EAF5FC]"
+                      }`}
+                    >
+                      DROPBOX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSetWorkspaceFolder("documents")}
+                      className={`px-2 py-1 font-mono text-[9px] tracking-[0.14em] border cursor-pointer transition-colors ${
+                        workspace?.source === "documents"
+                          ? "border-[#70D9F5] text-[#EAF5FC] bg-[#0D2434]"
+                          : "border-[#214056] text-[#7FB0C7] hover:text-[#EAF5FC]"
+                      }`}
+                    >
+                      DOCUMENTS
+                    </button>
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[200px]">
+                      <input
+                        type="text"
+                        value={customFolderInput}
+                        onChange={(e) => setCustomFolderInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            void handleSetWorkspaceFolder(customFolderInput);
+                          }
+                        }}
+                        placeholder="Custom folder path..."
+                        className="flex-1 bg-[#02070C] border border-[#214056] px-2 py-1 font-mono text-[10px] text-[#EAF5FC] placeholder-[#4E8099] focus:outline-none focus:border-[#70D9F5]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSetWorkspaceFolder(customFolderInput)}
+                        className="px-2.5 py-1 font-mono text-[9px] tracking-[0.14em] border border-[#4EC6EA]/40 text-[#8EE6FF] hover:bg-[#0D2130] cursor-pointer"
+                      >
+                        SET
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-mono text-[10px] tracking-[0.12em]">
+                    <button
+                      type="button"
+                      onClick={() => setWorkspacePath("")}
+                      className="text-[#70D9F5] hover:text-[#EAF5FC] cursor-pointer"
+                    >
+                      ROOT
+                    </button>
+                    {workspacePath ? (
+                      <>
+                        <span className={dimText}>/</span>
+                        <span className="text-[#D8EEFA]">{workspacePath}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const parts = workspacePath.split("/").filter(Boolean);
+                            parts.pop();
+                            setWorkspacePath(parts.join("/"));
+                          }}
+                          className="ml-2 px-1.5 py-0.5 text-[9px] border border-[#214056] text-[#7FB0C7] hover:text-[#EAF5FC] cursor-pointer"
+                        >
+                          .. UP
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={newFolderInput}
+                      onChange={(e) => setNewFolderInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          void handleCreateWorkspaceFolder();
+                        }
+                      }}
+                      placeholder="New folder..."
+                      className="w-[140px] bg-[#02070C] border border-[#214056] px-2 py-1 font-mono text-[10px] text-[#EAF5FC] placeholder-[#4E8099] focus:outline-none focus:border-[#70D9F5]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCreateWorkspaceFolder()}
+                      className="px-2 py-1 font-mono text-[9px] tracking-[0.14em] border border-[#4EC6EA]/40 text-[#8EE6FF] hover:bg-[#0D2130] cursor-pointer"
+                    >
+                      + DIR
+                    </button>
+                  </div>
+                </div>
+
+                {workspaceLoading ? (
+                  <p className="py-8 text-center font-mono text-xs tracking-[0.18em] text-[#6EA8C2]">
+                    SCANNING WORKSPACE...
+                  </p>
+                ) : workspaceEntries.length > 0 ? (
+                  <ul className="divide-y divide-[#1A3446]/80 border border-[#214056]/80 bg-[#030A11]">
+                    {workspaceEntries.map((entry) => (
+                      <li
+                        key={entry.relativePath}
+                        className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-[#081A27]/80 transition-colors"
+                      >
+                        {entry.isDirectory ? (
+                          <button
+                            type="button"
+                            onClick={() => setWorkspacePath(entry.relativePath)}
+                            className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            <Folder className="w-3.5 h-3.5 text-[#70D9F5] shrink-0" />
+                            <span className="font-mono text-[11px] text-[#EAF5FC] truncate">
+                              {entry.name}
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <FileText className="w-3.5 h-3.5 text-[#6EA8C2] shrink-0" />
+                            <span className="font-mono text-[11px] text-[#D8EEFA] truncate">
+                              {entry.name}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex items-center gap-3 shrink-0 font-mono text-[9px] text-[#6EA8C2] tabular-nums">
+                          <span>
+                            {entry.isDirectory ? "DIR" : formatBytes(entry.sizeBytes)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleRequestDelete(entry.relativePath)}
+                            title={`Request delete permission for ${entry.name}`}
+                            aria-label={`Delete ${entry.name}`}
+                            className="text-[#5A8AA1] hover:text-[#E6A29C] transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="py-8 text-center font-mono text-xs tracking-[0.18em] text-[#6EA8C2]">
+                    FOLDER IS EMPTY
+                  </p>
+                )}
+
+                <p className="font-mono text-[9px] tracking-[0.12em] text-[#4E8099]">
+                  SANDBOXED TO MAVERICK WORKSPACE · DELETE ALWAYS REQUIRES CONFIRMATION
+                </p>
               </div>
             )}
 
@@ -1428,6 +1875,54 @@ export default function App() {
                 </div>
               </div>
             )}
+          </section>
+        </div>
+      )}
+
+      {/* Mandatory permission-gated delete confirmation overlay */}
+      {pendingDelete && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center p-4 bg-[#020508]/70 backdrop-blur-[2px]">
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="maverick-delete-title"
+            className="w-[min(460px,92vw)] p-5 sm:p-6 hud-frame hud-frame-speaking"
+          >
+            <p
+              id="maverick-delete-title"
+              className="font-mono text-[11px] tracking-[0.26em] text-[#E6A29C] pb-3 mb-4 border-b border-[#C97A76]/30 uppercase"
+            >
+              [ • CONFIRM DELETION ]
+            </p>
+            <p className="text-xs sm:text-sm text-[#EAF5FC] leading-relaxed">
+              Delete this {pendingDelete.isDirectory ? "folder" : "file"} from your Maverick workspace?
+            </p>
+            <div className="mt-3 p-3 bg-[#170B0C] border border-[#C97A76]/35 font-mono text-[11px] space-y-1">
+              <p className="text-[#F5D3D0] break-all">{pendingDelete.relativePath}</p>
+              <p className="text-[9px] tracking-[0.14em] text-[#B88985] uppercase">
+                {pendingDelete.isDirectory
+                  ? "FOLDER (INCLUDING CONTENTS)"
+                  : `FILE · ${formatBytes(pendingDelete.sizeBytes)}`}
+                {" · "}
+                {isElectron ? "MOVES TO RECYCLE BIN" : "REMOVED FROM WORKSPACE"}
+              </p>
+            </div>
+            <div className="mt-5 flex items-center justify-end gap-3 font-mono text-[10px] tracking-[0.18em]">
+              <button
+                type="button"
+                onClick={() => void handleCancelDelete()}
+                className="px-4 py-2 border border-[#4EC6EA]/40 text-[#9DD3EB] hover:bg-[#0D2130] cursor-pointer transition-colors"
+              >
+                CANCEL
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDelete()}
+                className="px-4 py-2 border border-[#C97A76] bg-[#3B181A] text-[#FBE6E4] hover:bg-[#4F2124] cursor-pointer transition-colors"
+              >
+                CONFIRM DELETE
+              </button>
+            </div>
           </section>
         </div>
       )}
