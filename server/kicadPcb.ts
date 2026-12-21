@@ -12,6 +12,10 @@ export type PcbConnectorPlacement = "opposite_edges" | "same_edge" | "bottom_sid
 
 export interface PcbComponentOverride {
   ref: string;
+  /** Exact world X coordinate on KiCad canvas (mm) — preserves user drags directly in KiCad! */
+  absX?: number;
+  /** Exact world Y coordinate on KiCad canvas (mm) — preserves user drags directly in KiCad! */
+  absY?: number;
   /** Absolute X offset from board left edge (mm), if specified */
   xFromLeftMm?: number;
   /** Absolute Y offset from board top edge (mm), if specified */
@@ -801,14 +805,152 @@ function segmentToRectDist(
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// LIVE .KICAD_PCB FOOTPRINT READER (PRESERVES USER DRAGS & ROTATIONS IN KICAD!)
+// ---------------------------------------------------------------------------
+
+export interface DiskFootprintPose {
+  ref: string;
+  x: number;
+  y: number;
+  rotation: number;
+  side: "F.Cu" | "B.Cu";
+}
+
+/**
+ * Parses a saved KiCad 7/8/9 `.kicad_pcb` file on disk and returns the exact
+ * `(x, y, rotation, side)` of every real component footprint so any manual
+ * dragging/rotating the user did directly inside KiCad PCB Editor is preserved 100%!
+ */
+export function readFootprintPositionsFromKicadPcbFile(
+  pcbPath: string
+): Record<string, DiskFootprintPose> {
+  const result: Record<string, DiskFootprintPose> = {};
+  if (!pcbPath || !fs.existsSync(pcbPath)) return result;
+
+  let text = "";
+  try {
+    text = fs.readFileSync(pcbPath, "utf8");
+  } catch {
+    return result;
+  }
+
+  const len = text.length;
+  let idx = 0;
+
+  while (idx < len) {
+    const start = text.indexOf("(footprint", idx);
+    if (start < 0) break;
+
+    // Ensure "(footprint" is followed by whitespace (not "(footprint_...")
+    const nextCh = text[start + 10];
+    if (nextCh && !/\s/.test(nextCh)) {
+      idx = start + 10;
+      continue;
+    }
+
+    // Scan balanced parentheses for this entire (footprint ...) block
+    let depth = 0;
+    let inStr = false;
+    let end = start;
+    for (let i = start; i < len; i++) {
+      const ch = text[i];
+      if (ch === '"' && text[i - 1] !== "\\") {
+        inStr = !inStr;
+        continue;
+      }
+      if (inStr) continue;
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end <= start) break;
+    const block = text.slice(start, end);
+    idx = end;
+
+    // Skip mounting hole footprints
+    if (/MountingHole/i.test(block.slice(0, 120))) continue;
+
+    // Extract Reference (KiCad 8/9: `(property "Reference" "U1"`, KiCad 7: `(fp_text reference "U1"`)
+    const refMatch =
+      block.match(/\(property\s+"Reference"\s+"([^"]+)"/) ||
+      block.match(/\(fp_text\s+reference\s+"([^"]+)"/);
+    if (!refMatch) continue;
+    const ref = refMatch[1].trim().toUpperCase();
+    if (!ref || /^H\d+$/.test(ref)) continue;
+
+    // Scan top-level direct children (depth === 1 inside `(footprint ...`) for `(layer ...)` and `(at x y [rot])`
+    let side: "F.Cu" | "B.Cu" = "F.Cu";
+    let fpX: number | null = null;
+    let fpY: number | null = null;
+    let fpRot = 0;
+
+    let d = 0;
+    let sIn = false;
+    let childStart = -1;
+    for (let i = 0; i < block.length; i++) {
+      const ch = block[i];
+      if (ch === '"' && block[i - 1] !== "\\") {
+        sIn = !sIn;
+        continue;
+      }
+      if (sIn) continue;
+      if (ch === "(") {
+        d++;
+        if (d === 2) childStart = i;
+      } else if (ch === ")") {
+        if (d === 2 && childStart >= 0) {
+          const child = block.slice(childStart, i + 1);
+          if (child.startsWith("(layer ")) {
+            if (/"B\.Cu"|B\.Cu\b/.test(child)) side = "B.Cu";
+            else side = "F.Cu";
+          } else if (child.startsWith("(at ")) {
+            const atM = child.match(
+              /^\(at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?\s*\)$/
+            );
+            if (atM) {
+              fpX = Number(atM[1]);
+              fpY = Number(atM[2]);
+              fpRot = atM[3] !== undefined ? Number(atM[3]) : 0;
+            }
+          }
+          childStart = -1;
+        }
+        d--;
+      }
+    }
+
+    if (fpX !== null && fpY !== null && Number.isFinite(fpX) && Number.isFinite(fpY)) {
+      const normRot = ((Math.round(fpRot) % 360) + 360) % 360;
+      result[ref] = {
+        ref,
+        x: rMm(fpX),
+        y: rMm(fpY),
+        rotation: normRot,
+        side,
+      };
+    }
+  }
+
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // STAGE 1 & 2: COMPACT 2D OPEN-PLANE PLACEMENT + SNUG BOARD OUTLINE FITTER
 // ---------------------------------------------------------------------------
 
 /**
  * Places all components in a compact, true 2D cluster (utilizing upper & lower zones
  * around J1, centralized U1, L1, and J2 — NOT stretched in one long horizontal line!),
- * resolves ALL courtyard collisions on an OPEN plane with zero clamping collisions,
- * and then fits the snug board bounding rectangle (plus optional mounting holes) around them.
+ * OR preserves the user's exact world `(absX, absY, rotation, side)` coordinates when
+ * read back from KiCad PCB Editor / voice-edited via `modify_pcb_board`, and wraps
+ * the tight rounded board bounding rectangle (plus optional mounting holes) around them
+ * WITHOUT shifting user-placed components!
  */
 function placeComponentsOpenPlaneAndFitBoard(
   realParts: KicadPlacedPart[],
@@ -822,17 +964,13 @@ function placeComponentsOpenPlaneAndFitBoard(
   heightMm: number;
   footprints: PcbPlacedFootprint[];
 } {
-  const originX = 100;
-  const originY = 80;
+  const defaultOriginX = 100;
+  const defaultOriginY = 80;
   const spacing = Math.max(1.4, options.componentSpacingMm ?? 1.8);
   const connSide: "F.Cu" | "B.Cu" =
     options.connectorPlacement === "bottom_side" ? "B.Cu" : "F.Cu";
   const sameEdge = options.connectorPlacement === "same_edge";
 
-  // Compact 2D coordinates relative to a temporary cluster origin (0, 0),
-  // using full vertical height (F1 above J1, D1 rotated horizontally below J1,
-  // C1 & C2 tucked neatly beside input, U1 centralized, D2 below U1, L1 beside U1,
-  // C4/R1/R2 above L1/C3, C3 beside L1, LED/R3 tucked cleanly above/below J2!).
   const clusterDefaults = (
     role: PlanPartRole,
     extraIdx: number
@@ -845,26 +983,15 @@ function placeComponentsOpenPlaneAndFitBoard(
         ? { x: 6, y: 27, rot: 0, side: connSide }
         : { x: 52, y: 18, rot: 0, side: connSide };
     }
-    // F1 neatly ABOVE J1; D1 rotated 90° horizontal neatly BELOW J1!
     if (role === "fuse") return { x: 7, y: 6, rot: 0, side: "F.Cu" };
     if (role === "tvs") return { x: 8, y: 31, rot: 90, side: "F.Cu" };
-
-    // Input filter caps stacked neatly in column 2
     if (role === "input_cap_bulk") return { x: 17, y: 14, rot: 0, side: "F.Cu" };
     if (role === "input_cap_ceramic") return { x: 18, y: 26, rot: 0, side: "F.Cu" };
-
-    // Buck IC centralized with generous escape space; Catch Diode cleanly below U1
     if (role === "buck_ic") return { x: 27, y: 15, rot: 0, side: "F.Cu" };
     if (role === "diode_catch") return { x: 27, y: 28, rot: 0, side: "F.Cu" };
-
-    // Feedback divider cleanly above U1/L1
     if (role === "feedback_r_top") return { x: 35, y: 6, rot: 0, side: "F.Cu" };
     if (role === "feedback_r_bot") return { x: 40, y: 6, rot: 0, side: "F.Cu" };
-
-    // Shielded inductor neatly right of U1/D2 with wide clearance
     if (role === "inductor") return { x: 40, y: 20, rot: 0, side: "F.Cu" };
-
-    // Output filtering & LED cleanly packed around J2 (top & bottom of right side)
     if (role === "output_cap_ceramic") return { x: 48, y: 7, rot: 0, side: "F.Cu" };
     if (role === "output_cap_bulk") return { x: 41, y: 33, rot: 90, side: "F.Cu" };
     if (role === "led_resistor") return { x: 53, y: 7, rot: 0, side: "F.Cu" };
@@ -880,6 +1007,7 @@ function placeComponentsOpenPlaneAndFitBoard(
 
   const footprints: PcbPlacedFootprint[] = [];
   const overrides = options.componentOverrides || {};
+  const userExactRefs = new Set<string>();
   const userLockedRefs = new Set<string>();
 
   let extraIdx = 0;
@@ -896,23 +1024,35 @@ function placeComponentsOpenPlaneAndFitBoard(
     let side: "F.Cu" | "B.Cu" = def.side;
 
     if (ov) {
-      if (ov.xFromLeftMm != null && Number.isFinite(ov.xFromLeftMm)) {
-        x = rMm(ov.xFromLeftMm);
-      } else if (ov.dxMm != null && Number.isFinite(ov.dxMm)) {
-        x = rMm(x + ov.dxMm);
-      }
-      if (ov.yFromTopMm != null && Number.isFinite(ov.yFromTopMm)) {
-        y = rMm(ov.yFromTopMm);
-      } else if (ov.dyMm != null && Number.isFinite(ov.dyMm)) {
-        y = rMm(y + ov.dyMm);
+      if (
+        ov.absX != null &&
+        Number.isFinite(ov.absX) &&
+        ov.absY != null &&
+        Number.isFinite(ov.absY)
+      ) {
+        x = rMm(ov.absX);
+        y = rMm(ov.absY);
+        userExactRefs.add(part.ref.toUpperCase());
+        userLockedRefs.add(part.ref.toUpperCase());
+      } else {
+        if (ov.xFromLeftMm != null && Number.isFinite(ov.xFromLeftMm)) {
+          x = rMm(ov.xFromLeftMm);
+        } else if (ov.dxMm != null && Number.isFinite(ov.dxMm)) {
+          x = rMm(x + ov.dxMm);
+        }
+        if (ov.yFromTopMm != null && Number.isFinite(ov.yFromTopMm)) {
+          y = rMm(ov.yFromTopMm);
+        } else if (ov.dyMm != null && Number.isFinite(ov.dyMm)) {
+          y = rMm(y + ov.dyMm);
+        }
+        userLockedRefs.add(part.ref.toUpperCase());
       }
       if (ov.rotation != null && Number.isFinite(ov.rotation)) {
-        rot = ((Math.round(ov.rotation / 90) * 90) % 360 + 360) % 360;
+        rot = ((Math.round(ov.rotation) % 360) + 360) % 360;
       }
       if (ov.side === "F.Cu" || ov.side === "B.Cu") {
         side = ov.side;
       }
-      userLockedRefs.add(part.ref.toUpperCase());
     }
 
     const padsWithNets = geom.pads.map((pad) => ({
@@ -936,29 +1076,56 @@ function placeComponentsOpenPlaneAndFitBoard(
     });
   }
 
+  // Are ALL (or almost all) footprints positioned in absolute world KiCad coordinates (synced from disk / user layout)?
+  const hasExactWorldLayout = userExactRefs.size > 0;
+
+  // If mixed (e.g. a brand-new schematic component added after user dragged existing parts),
+  // anchor non-exact footprints relative to the user's canvas centroid so they land nearby!
+  if (hasExactWorldLayout && userExactRefs.size < footprints.length) {
+    let sumX = 0;
+    let sumY = 0;
+    for (const fp of footprints) {
+      if (userExactRefs.has(fp.ref.toUpperCase())) {
+        sumX += fp.x;
+        sumY += fp.y;
+      }
+    }
+    const baseShiftX = sumX / userExactRefs.size - 28;
+    const baseShiftY = sumY / userExactRefs.size - 18;
+    for (const fp of footprints) {
+      if (!userExactRefs.has(fp.ref.toUpperCase())) {
+        fp.x = rMm(fp.x + baseShiftX);
+        fp.y = rMm(fp.y + baseShiftY);
+      }
+    }
+  }
+
   const isThtFp = (fp: PcbPlacedFootprint) =>
     fp.role === "mounting_hole" || fp.pads.some((p) => p.type !== "smd");
 
-  // OPEN-PLANE pairwise courtyard separation (NEVER clamps back onto another part!)
+  // OPEN-PLANE pairwise courtyard separation ONLY for auto-placed (non-userExact) components!
+  // User-positioned components (from KiCad mouse drags or explicit voice placement) are NEVER silently moved!
   for (let iter = 0; iter < 80; iter++) {
     let anyMoved = false;
     for (let i = 0; i < footprints.length; i++) {
       for (let j = i + 1; j < footprints.length; j++) {
         const a = footprints[i];
         const b = footprints[j];
+        const aExact = userExactRefs.has(a.ref.toUpperCase());
+        const bExact = userExactRefs.has(b.ref.toUpperCase());
+        if (aExact && bExact) continue;
         if (a.side !== b.side && !isThtFp(a) && !isThtFp(b)) continue;
 
         const ba = getWorldCourtyardBox(a, 0.55);
         const bb = getWorldCourtyardBox(b, 0.55);
-        // Extra routing corridor around U1 so fine-pitch pins always have clean fanout space!
         const extraIcGap = a.role === "buck_ic" || b.role === "buck_ic" ? 1.4 : 0;
         const reqGap = spacing + extraIcGap;
 
         const overlapX = Math.min(ba.x2, bb.x2) - Math.max(ba.x1, bb.x1) + reqGap;
         const overlapY = Math.min(ba.y2, bb.y2) - Math.max(ba.y1, bb.y1) + reqGap;
         if (overlapX > 0 && overlapY > 0) {
-          const aLocked = userLockedRefs.has(a.ref.toUpperCase());
-          const bLocked = userLockedRefs.has(b.ref.toUpperCase());
+          const aLocked = aExact || userLockedRefs.has(a.ref.toUpperCase());
+          const bLocked = bExact || userLockedRefs.has(b.ref.toUpperCase());
           const pushH = overlapX <= overlapY;
           const amount = (pushH ? overlapX : overlapY) + 0.2;
           const dir = pushH ? (a.x <= b.x ? -1 : 1) : a.y <= b.y ? -1 : 1;
@@ -977,8 +1144,7 @@ function placeComponentsOpenPlaneAndFitBoard(
           } else if (!bLocked) {
             if (pushH) b.x = rMm(b.x - dir * amount);
             else b.y = rMm(b.y - dir * amount);
-          } else {
-            // Both user-locked: gently nudge b slightly so zero physical crash
+          } else if (!aExact && !bExact) {
             if (pushH) b.x = rMm(b.x - dir * amount);
             else b.y = rMm(b.y - dir * amount);
           }
@@ -989,7 +1155,7 @@ function placeComponentsOpenPlaneAndFitBoard(
     if (!anyMoved) break;
   }
 
-  // Compute exact tight bounding box of the resolved component cluster
+  // Compute exact tight bounding box of all placed footprints
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -1003,39 +1169,80 @@ function placeComponentsOpenPlaneAndFitBoard(
   }
 
   const holeSpec = getMountingHoleSpec(options.mountingHoles);
-  const edgePadX = holeSpec ? 5.5 : 2.5;
-  const edgePadTop = holeSpec ? 5.5 : 3.2; // room for top reference silkscreen
-  const edgePadBot = holeSpec ? 5.5 : 3.6; // room for bottom title silkscreen
+  const edgePadX = holeSpec && options.stage !== "placement" ? 6.0 : 2.8;
+  const edgePadTop = holeSpec && options.stage !== "placement" ? 6.0 : 3.2;
+  const edgePadBot = holeSpec && options.stage !== "placement" ? 6.0 : 3.8;
 
   const autoW = Math.ceil((maxX - minX + edgePadX * 2) / 2) * 2;
   const autoH = Math.ceil((maxY - minY + edgePadTop + edgePadBot) / 2) * 2;
 
-  const widthMm =
+  let widthMm =
     options.sizeMode === "custom" && options.widthMm
       ? Math.max(autoW, Math.round(options.widthMm))
       : options.sizeMode === "standard"
       ? Math.ceil(autoW * 1.12)
       : autoW;
-  const heightMm =
+  let heightMm =
     options.sizeMode === "custom" && options.heightMm
       ? Math.max(autoH, Math.round(options.heightMm))
       : options.sizeMode === "standard"
       ? Math.ceil(autoH * 1.12)
       : autoH;
 
-  // Shift entire cluster smoothly so it sits centered inside [originX..originX+widthMm, originY..originY+heightMm]
-  const clusterW = maxX - minX;
-  const clusterH = maxY - minY;
-  const shiftX = originX + (widthMm - clusterW) / 2 - minX;
-  const shiftY = originY + (heightMm - clusterH) / 2 - minY;
+  let originX = defaultOriginX;
+  let originY = defaultOriginY;
 
-  for (const fp of footprints) {
-    fp.x = rMm(Math.round((fp.x + shiftX) * 2) / 2);
-    fp.y = rMm(Math.round((fp.y + shiftY) * 2) / 2);
+  if (hasExactWorldLayout) {
+    // Wrap board outline tightly AROUND the user's exact world coordinates — NEVER shift footprints!
+    const clusterW = maxX - minX;
+    const clusterH = maxY - minY;
+    originX = rMm(minX - (widthMm - clusterW) / 2);
+    originY = rMm(minY - (heightMm - clusterH) / 2);
+  } else {
+    // Initial auto-placement: center cluster cleanly at standard KiCad A4 center (100, 80)
+    const clusterW = maxX - minX;
+    const clusterH = maxY - minY;
+    const shiftX = originX + (widthMm - clusterW) / 2 - minX;
+    const shiftY = originY + (heightMm - clusterH) / 2 - minY;
+
+    for (const fp of footprints) {
+      fp.x = rMm(Math.round((fp.x + shiftX) * 2) / 2);
+      fp.y = rMm(Math.round((fp.y + shiftY) * 2) / 2);
+    }
   }
 
-  // Add 4 corner mounting holes in outline/routed stages (or if explicitly requested)
+  // Add 4 corner mounting holes in outline/routed stages only
   if (holeSpec && options.stage !== "placement") {
+    // If any corner mounting hole would collide with a user-placed footprint, expand the outline outward!
+    for (let expand = 0; expand < 4; expand++) {
+      const testCorners = [
+        { x: rMm(originX + holeSpec.inset), y: rMm(originY + holeSpec.inset) },
+        { x: rMm(originX + widthMm - holeSpec.inset), y: rMm(originY + holeSpec.inset) },
+        { x: rMm(originX + holeSpec.inset), y: rMm(originY + heightMm - holeSpec.inset) },
+        { x: rMm(originX + widthMm - holeSpec.inset), y: rMm(originY + heightMm - holeSpec.inset) },
+      ];
+      let collides = false;
+      for (const tc of testCorners) {
+        const hx1 = tc.x - holeSpec.courtyardR - 0.8;
+        const hx2 = tc.x + holeSpec.courtyardR + 0.8;
+        const hy1 = tc.y - holeSpec.courtyardR - 0.8;
+        const hy2 = tc.y + holeSpec.courtyardR + 0.8;
+        for (const fp of footprints) {
+          const fb = getWorldCourtyardBox(fp, 0.5);
+          if (Math.min(hx2, fb.x2) > Math.max(hx1, fb.x1) && Math.min(hy2, fb.y2) > Math.max(hy1, fb.y1)) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) break;
+      }
+      if (!collides) break;
+      originX = rMm(originX - 2);
+      originY = rMm(originY - 1.5);
+      widthMm = rMm(widthMm + 4);
+      heightMm = rMm(heightMm + 3);
+    }
+
     const holePositions = [
       { ref: "H1", x: rMm(originX + holeSpec.inset), y: rMm(originY + holeSpec.inset) },
       { ref: "H2", x: rMm(originX + widthMm - holeSpec.inset), y: rMm(originY + holeSpec.inset) },
@@ -1043,7 +1250,7 @@ function placeComponentsOpenPlaneAndFitBoard(
       { ref: "H4", x: rMm(originX + widthMm - holeSpec.inset), y: rMm(originY + heightMm - holeSpec.inset) },
     ];
     for (const hp of holePositions) {
-      const holeFp: PcbPlacedFootprint = {
+      footprints.push({
         ref: hp.ref,
         value: options.mountingHoles.toUpperCase(),
         footprintName: holeSpec.fpName,
@@ -1066,21 +1273,7 @@ function placeComponentsOpenPlaneAndFitBoard(
             drill: holeSpec.drill,
           },
         ],
-      };
-      // If any corner component is close to a mounting hole, nudge component slightly inward!
-      const hBox = getWorldCourtyardBox(holeFp, 0.5);
-      for (const fp of footprints) {
-        const fBox = getWorldCourtyardBox(fp, 0.5);
-        const ox = Math.min(hBox.x2, fBox.x2) - Math.max(hBox.x1, fBox.x1) + 1.2;
-        const oy = Math.min(hBox.y2, fBox.y2) - Math.max(hBox.y1, fBox.y1) + 1.2;
-        if (ox > 0 && oy > 0) {
-          const cx = originX + widthMm / 2;
-          const cy = originY + heightMm / 2;
-          if (ox <= oy) fp.x = rMm(fp.x + (fp.x < cx ? ox : -ox));
-          else fp.y = rMm(fp.y + (fp.y < cy ? oy : -oy));
-        }
-      }
-      footprints.push(holeFp);
+      });
     }
   }
 
@@ -1697,18 +1890,24 @@ function routeBoardTwoLayerOctilinear(
       const v2y = c.y - b.y;
       const len1 = Math.hypot(v1x, v1y);
       const len2 = Math.hypot(v2x, v2y);
-      if (len1 > 0.45 && len2 > 0.45) {
+      if (len1 > 0.35 && len2 > 0.35) {
         const cosAngle = (v1x * v2x + v1y * v2y) / (len1 * len2);
-        if (cosAngle <= 0.15) {
-          const cut = Math.min(1.25, len1 * 0.42, len2 * 0.42);
-          if (cut >= 0.25) {
+        if (cosAngle <= 0.25) {
+          const maxCut = Math.min(len1 * 0.44, len2 * 0.44);
+          const candidates = [1.25, 0.85, 0.55, 0.35, 0.22]
+            .map((cVal) => Math.min(cVal, maxCut))
+            .filter((cVal) => cVal >= 0.18);
+          let applied = false;
+          for (const cut of candidates) {
             const p1 = { x: rMm(b.x - (v1x / len1) * cut), y: rMm(b.y - (v1y / len1) * cut) };
             const p2 = { x: rMm(b.x + (v2x / len2) * cut), y: rMm(b.y + (v2y / len2) * cut) };
             if (isSegmentClear(p1.x, p1.y, p2.x, p2.y, layerIdx, width, netName)) {
               chamfered.push(p1, p2);
-              continue;
+              applied = true;
+              break;
             }
           }
+          if (applied) continue;
         }
       }
       chamfered.push(b);
@@ -2033,6 +2232,108 @@ function routeBoardTwoLayerOctilinear(
         connectedCells.push({ gx: startEsc.gx, gy: startEsc.gy, layer: startEsc.layer });
       }
     }
+  }
+
+  // Global 90-degree elbow eliminator pass: chamfers EVERY remaining degree-2 ~90° bend
+  // (including pad-escape-stub to A*-route transitions!) into a crisp 45° miter!
+  const isAnchorPt = (wx: number, wy: number): boolean => {
+    for (const p of allPads) {
+      if (Math.hypot(wx - p.x, wy - p.y) < 0.08) return true;
+    }
+    for (const v of vias) {
+      if (Math.hypot(wx - v.x, wy - v.y) < 0.08) return true;
+    }
+    return false;
+  };
+
+  const ptKey = (x: number, y: number) => `${Math.round(x * 50)}:${Math.round(y * 50)}`;
+
+  for (let pass90 = 0; pass90 < 2; pass90++) {
+    const incident = new Map<string, Array<{ idx: number; end: 1 | 2 }>>();
+    for (let i = 0; i < tracks.length; i++) {
+      const t = tracks[i];
+      const k1 = `${t.layer}|${t.netName}|${ptKey(t.x1, t.y1)}`;
+      const k2 = `${t.layer}|${t.netName}|${ptKey(t.x2, t.y2)}`;
+      if (!incident.has(k1)) incident.set(k1, []);
+      if (!incident.has(k2)) incident.set(k2, []);
+      incident.get(k1)!.push({ idx: i, end: 1 });
+      incident.get(k2)!.push({ idx: i, end: 2 });
+    }
+
+    const addedSegs: PcbTrackSegment[] = [];
+    for (const entries of incident.values()) {
+      if (entries.length !== 2) continue;
+      const e1 = entries[0];
+      const e2 = entries[1];
+      if (e1.idx === e2.idx) continue;
+      const s1 = tracks[e1.idx];
+      const s2 = tracks[e2.idx];
+
+      const bx = e1.end === 1 ? s1.x1 : s1.x2;
+      const by = e1.end === 1 ? s1.y1 : s1.y2;
+      if (isAnchorPt(bx, by)) continue;
+
+      const ax = e1.end === 1 ? s1.x2 : s1.x1;
+      const ay = e1.end === 1 ? s1.y2 : s1.y1;
+      const cx = e2.end === 1 ? s2.x2 : s2.x1;
+      const cy = e2.end === 1 ? s2.y2 : s2.y1;
+
+      // Vectors pointing AWAY from shared corner B -> A and B -> C
+      const u1x = ax - bx;
+      const u1y = ay - by;
+      const u2x = cx - bx;
+      const u2y = cy - by;
+      const len1 = Math.hypot(u1x, u1y);
+      const len2 = Math.hypot(u2x, u2y);
+      if (len1 < 0.35 || len2 < 0.35) continue;
+
+      // Angle between incoming (A->B) and outgoing (B->C): cosTurn = -(u1·u2)/(len1*len2)
+      const cosTurn = -(u1x * u2x + u1y * u2y) / (len1 * len2);
+      // Skip collinear/45-deg gentle turns (cosTurn > 0.35 means <= ~70 deg turn -> already 45-deg smooth!)
+      if (cosTurn > 0.35) continue;
+
+      const layerIdx: 0 | 1 = s1.layer === "F.Cu" ? 0 : 1;
+      const w = Math.min(s1.width, s2.width);
+      const maxCut = Math.min(len1 * 0.42, len2 * 0.42);
+      const cutTries = [1.1, 0.75, 0.5, 0.32, 0.2]
+        .map((c) => Math.min(c, maxCut))
+        .filter((c) => c >= 0.16);
+
+      for (const cut of cutTries) {
+        const p1x = rMm(bx + (u1x / len1) * cut);
+        const p1y = rMm(by + (u1y / len1) * cut);
+        const p2x = rMm(bx + (u2x / len2) * cut);
+        const p2y = rMm(by + (u2y / len2) * cut);
+        if (isSegmentClear(p1x, p1y, p2x, p2y, layerIdx, w, s1.netName)) {
+          if (e1.end === 1) {
+            s1.x1 = p1x;
+            s1.y1 = p1y;
+          } else {
+            s1.x2 = p1x;
+            s1.y2 = p1y;
+          }
+          if (e2.end === 1) {
+            s2.x1 = p2x;
+            s2.y1 = p2y;
+          } else {
+            s2.x2 = p2x;
+            s2.y2 = p2y;
+          }
+          addedSegs.push({
+            x1: p1x,
+            y1: p1y,
+            x2: p2x,
+            y2: p2y,
+            width: rMm(w),
+            layer: s1.layer,
+            netName: s1.netName,
+          });
+          break;
+        }
+      }
+    }
+    if (addedSegs.length === 0) break;
+    tracks.push(...addedSegs);
   }
 
   return { tracks, vias };
@@ -2681,7 +2982,9 @@ function renderKicadZoneSexpr(zone: PcbCopperZone, netIds: Map<string, number>):
     `    (connect_pads (clearance ${zone.clearance}))`,
     `    (min_thickness ${zone.minThickness})`,
     `    (filled_areas_thickness no)`,
-    `    (fill yes (thermal_gap 0.35) (thermal_bridge_width 0.45))`,
+    `    (fill yes (thermal_gap 0.35) (thermal_bridge_width 0.45) (smoothing fillet) (radius 0.5))`,
+    `    (island_removal_mode 2)`,
+    `    (island_area_min 4)`,
     `    (polygon`,
     `      (pts`,
     outlinePts,
@@ -2769,14 +3072,10 @@ function renderKicadPcbFile(state: PcbBoardState): string {
     lines.push(renderKicadFootprintSexpr(fp, netIds));
   }
 
-  // Stage 1 ("placement"): dashed reference frame on Dwgs.User (open plane!).
-  // Stage 2 & 3 ("outline" / "routed"): real solid Edge.Cuts board outline fitted snugly around components!
-  if (state.stage === "placement") {
-    lines.push(...renderBoardOutline(x0, y0, x1, y1, state.options.cornerRadiusMm, "Dwgs.User", "dash"));
-    lines.push(
-      `  (gr_text "STAGE 1: PLACEMENT PREVIEW — Proposed Board: ${state.widthMm}mm x ${state.heightMm}mm" (at ${rMm((x0 + x1) / 2)} ${rMm(y1 + 3.2)} 0) (layer "Dwgs.User") (uuid "${crypto.randomUUID()}") (effects (font (size 1.1 1.1) (thickness 0.15))))`
-    );
-  } else {
+  // Stage 1 ("placement"): PURE clean black canvas — ONLY the placed components + ratsnest nets!
+  // NO board outline, NO dashed frame, NO copper zones, NO tracks, NO extra silkscreen text!
+  // Stage 2 & 3 ("outline" / "routed"): snug rounded Edge.Cuts board outline + connector labels!
+  if (state.stage !== "placement") {
     lines.push(...renderBoardOutline(x0, y0, x1, y1, state.options.cornerRadiusMm, "Edge.Cuts", "solid"));
     const silkTitle =
       state.options.silkscreenTitle?.trim() ||
@@ -2785,26 +3084,26 @@ function renderKicadPcbFile(state: PcbBoardState): string {
       `  (gr_text "${escapeSexpr(silkTitle)}" (at ${rMm((x0 + x1) / 2)} ${rMm(y1 - 1.6)} 0) (layer "F.SilkS") (uuid "${crypto.randomUUID()}") (effects (font (size 0.85 0.85) (thickness 0.13))))`,
       `  (gr_text "${state.widthMm}mm x ${state.heightMm}mm" (at ${rMm((x0 + x1) / 2)} ${rMm(y1 + 3.2)} 0) (layer "Dwgs.User") (uuid "${crypto.randomUUID()}") (effects (font (size 1.1 1.1) (thickness 0.15))))`
     );
-  }
 
-  const j1 = state.footprints.find((f) => f.role === "input_conn");
-  const j2 = state.footprints.find((f) => f.role === "output_conn");
-  if (j1) {
-    const silkLayer = j1.side === "B.Cu" ? "B.SilkS" : "F.SilkS";
-    const mirror = j1.side === "B.Cu" ? " (justify mirror)" : "";
-    lines.push(
-      `  (gr_text "+VIN" (at ${rMm(j1.x + 5.4)} ${rMm(j1.y - 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`,
-      `  (gr_text "GND" (at ${rMm(j1.x + 5.4)} ${rMm(j1.y + 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`
-    );
-  }
-  if (j2) {
-    const silkLayer = j2.side === "B.Cu" ? "B.SilkS" : "F.SilkS";
-    const mirror = j2.side === "B.Cu" ? " (justify mirror)" : "";
-    const labelOffsetX = state.options.connectorPlacement === "same_edge" ? 5.4 : -5.6;
-    lines.push(
-      `  (gr_text "+5V" (at ${rMm(j2.x + labelOffsetX)} ${rMm(j2.y - 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`,
-      `  (gr_text "GND" (at ${rMm(j2.x + labelOffsetX)} ${rMm(j2.y + 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`
-    );
+    const j1 = state.footprints.find((f) => f.role === "input_conn");
+    const j2 = state.footprints.find((f) => f.role === "output_conn");
+    if (j1) {
+      const silkLayer = j1.side === "B.Cu" ? "B.SilkS" : "F.SilkS";
+      const mirror = j1.side === "B.Cu" ? " (justify mirror)" : "";
+      lines.push(
+        `  (gr_text "+VIN" (at ${rMm(j1.x + 5.4)} ${rMm(j1.y - 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`,
+        `  (gr_text "GND" (at ${rMm(j1.x + 5.4)} ${rMm(j1.y + 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`
+      );
+    }
+    if (j2) {
+      const silkLayer = j2.side === "B.Cu" ? "B.SilkS" : "F.SilkS";
+      const mirror = j2.side === "B.Cu" ? " (justify mirror)" : "";
+      const labelOffsetX = state.options.connectorPlacement === "same_edge" ? 5.4 : -5.6;
+      lines.push(
+        `  (gr_text "+5V" (at ${rMm(j2.x + labelOffsetX)} ${rMm(j2.y - 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`,
+        `  (gr_text "GND" (at ${rMm(j2.x + labelOffsetX)} ${rMm(j2.y + 2.54)} 0) (layer "${silkLayer}") (uuid "${crypto.randomUUID()}") (effects (font (size 0.75 0.75) (thickness 0.12))${mirror}))`
+      );
+    }
   }
 
   for (const seg of state.tracks) {
@@ -3179,19 +3478,19 @@ export function buildKicadPcbFromSchematic(
 
   let summary: string;
   if (board.stage === "placement") {
-    summary = `Stage 1 (Placement): Placed ${board.footprints.length} components in a compact 2D cluster with 0 courtyard overlaps (proposed snug board outline: ${board.widthMm} x ${board.heightMm} mm). Inspect the layout and tell me any parts to move/rotate, or say when you're ready for the board outline and routing.`;
+    summary = `Stage 1 (Open-Canvas Component Placement): Placed ${board.footprints.length} components cleanly on the open black KiCad canvas with NO board outline, NO polygons, and NO tracks yet. Feel free to drag or rotate components directly in KiCad (or tell me which parts to move), then give me the go-ahead when you're ready for me to wrap the board outline, pour the smooth copper planes, and route the tracks.`;
   } else if (board.stage === "outline") {
-    summary = `Stage 2 (Board Outline): Fitted ${board.widthMm} x ${board.heightMm} mm Edge.Cuts outline around ${board.footprints.length} placed footprints (${options.mountingHoles === "none" ? "no mounting holes" : `4x ${options.mountingHoles.toUpperCase()} corner holes`}, 0 courtyard overlaps). Ready to add copper planes and route.`;
+    summary = `Stage 2 (Board Outline): Fitted ${board.widthMm} x ${board.heightMm} mm Edge.Cuts outline snugly around your ${board.footprints.length} placed footprints (${options.mountingHoles === "none" ? "no mounting holes" : `4x ${options.mountingHoles.toUpperCase()} corner holes`}). Ready to pour smooth copper planes and route.`;
   } else {
     const topTracks = board.tracks.filter((t) => t.layer === "F.Cu").length;
     const botTracks = board.tracks.filter((t) => t.layer === "B.Cu").length;
     const planeDesc = board.zones
-      .map((z) => `${z.layer} ${z.netName} (${z.filledPolygons.length} filled regions)`)
+      .map((z) => `${z.layer} ${z.netName}`)
       .join(" + ");
     const drcText = board.drc.passed
       ? `DRC PASSED (0 errors, 0 unrouted after ${board.drc.passesRun} pass${board.drc.passesRun === 1 ? "" : "es"})`
       : `DRC flagged ${board.drc.errorCount} error(s) and ${board.drc.unroutedCount} unrouted`;
-    summary = `Stage 3 (Routed): ${board.widthMm} x ${board.heightMm} mm 2-layer PCB with ${topTracks} F.Cu + ${botTracks} B.Cu 45-deg tracks, ${board.vias.length} vias, and filled planes [${planeDesc || "none"}]. ${drcText}.`;
+    summary = `Stage 3 (Routed): Wrapped ${board.widthMm} x ${board.heightMm} mm board around your exact placement with ${topTracks} F.Cu + ${botTracks} B.Cu 45-deg tracks, ${board.vias.length} vias, and smooth copper planes [${planeDesc || "none"}]. ${drcText}.`;
   }
 
   return {
@@ -3199,6 +3498,45 @@ export function buildKicadPcbFromSchematic(
     summary,
     svgPreview: buildKicadPcbSvg(board),
   };
+}
+
+/**
+ * Reads any manual component drags/rotations from the live `.kicad_pcb` file on disk
+ * (falling back to the last saved `existing` board state) into exact world `absX`/`absY`
+ * overrides so user edits made directly inside KiCad PCB Editor are 100% preserved!
+ */
+function buildPreservedOverridesFromDisk(
+  project: KicadProjectState,
+  existing: PcbBoardState | null
+): Record<string, PcbComponentOverride> {
+  const overrides: Record<string, PcbComponentOverride> = {};
+  // Seed from existing saved board state first
+  if (existing && existing.slug === project.slug) {
+    for (const fp of existing.footprints) {
+      if (fp.role === "mounting_hole") continue;
+      const k = fp.ref.toUpperCase();
+      overrides[k] = {
+        ref: k,
+        absX: fp.x,
+        absY: fp.y,
+        rotation: fp.rotation,
+        side: fp.side,
+      };
+    }
+  }
+  // Overwrite with live on-disk KiCad `.kicad_pcb` positions (captures mouse drags & rotations!)
+  const diskPath = existing?.slug === project.slug ? existing.pcbPath : project.pcbPath;
+  const diskPoses = readFootprintPositionsFromKicadPcbFile(diskPath);
+  for (const [refKey, pose] of Object.entries(diskPoses)) {
+    overrides[refKey] = {
+      ref: refKey,
+      absX: pose.x,
+      absY: pose.y,
+      rotation: pose.rotation,
+      side: pose.side,
+    };
+  }
+  return overrides;
 }
 
 export function modifyKicadPcb(
@@ -3212,9 +3550,13 @@ export function modifyKicadPcb(
       ? { ...existing.options }
       : { ...DEFAULT_PCB_OPTIONS };
 
+  // ALWAYS preserve exact live on-disk KiCad positions unless resetOverrides is explicitly requested!
   const overrides: Record<string, PcbComponentOverride> = req.resetOverrides
     ? {}
-    : { ...(baseOpts.componentOverrides || {}) };
+    : buildPreservedOverridesFromDisk(project, existing);
+
+  const curOriginX = existing && existing.slug === project.slug ? existing.originX : 100;
+  const curOriginY = existing && existing.slug === project.slug ? existing.originY : 80;
 
   if (Array.isArray(req.moveComponents)) {
     for (const mv of req.moveComponents) {
@@ -3223,21 +3565,23 @@ export function modifyKicadPcb(
       const prev = overrides[refKey] || { ref: refKey };
       const next: PcbComponentOverride = { ...prev, ref: refKey };
       if (mv.xFromLeftMm != null && Number.isFinite(mv.xFromLeftMm)) {
-        next.xFromLeftMm = mv.xFromLeftMm;
+        next.absX = rMm(curOriginX + mv.xFromLeftMm);
+        delete next.xFromLeftMm;
         delete next.dxMm;
       } else if (mv.dxMm != null && Number.isFinite(mv.dxMm)) {
-        if (next.xFromLeftMm != null) next.xFromLeftMm = rMm(next.xFromLeftMm + mv.dxMm);
+        if (next.absX != null) next.absX = rMm(next.absX + mv.dxMm);
         else next.dxMm = rMm((next.dxMm ?? 0) + mv.dxMm);
       }
       if (mv.yFromTopMm != null && Number.isFinite(mv.yFromTopMm)) {
-        next.yFromTopMm = mv.yFromTopMm;
+        next.absY = rMm(curOriginY + mv.yFromTopMm);
+        delete next.yFromTopMm;
         delete next.dyMm;
       } else if (mv.dyMm != null && Number.isFinite(mv.dyMm)) {
-        if (next.yFromTopMm != null) next.yFromTopMm = rMm(next.yFromTopMm + mv.dyMm);
+        if (next.absY != null) next.absY = rMm(next.absY + mv.dyMm);
         else next.dyMm = rMm((next.dyMm ?? 0) + mv.dyMm);
       }
       if (mv.rotation != null && Number.isFinite(mv.rotation)) {
-        next.rotation = mv.rotation;
+        next.rotation = ((Math.round(mv.rotation) % 360) + 360) % 360;
       }
       if (mv.side === "F.Cu" || mv.side === "B.Cu") {
         next.side = mv.side;
@@ -3294,5 +3638,24 @@ export function modifyKicadPcb(
     netLayerPreferences: nextLayerPrefs,
     netTraceWidthsMm: nextTraceWidths,
     componentOverrides: overrides,
+  });
+}
+
+/**
+ * STAGE 2/3 FINALIZER — Reads the user's exact component placement directly from
+ * the saved `.kicad_pcb` file on disk, wraps the tight rounded `Edge.Cuts` outline
+ * around their exact layout (zero shifting!), pours smooth Top VCC + Bottom GND
+ * copper planes, routes 2-layer 45-degree tracks with 0 90-degree corners, and runs DRC!
+ */
+export function finalizeAndRouteKicadPcb(
+  project: KicadProjectState,
+  plan: EngineeringDesignPlan | null,
+  req?: Omit<PcbModifyRequest, "stage"> & { outlineOnly?: boolean }
+): { board: PcbBoardState; summary: string; svgPreview: string } {
+  return modifyKicadPcb(project, plan, {
+    ...(req || {}),
+    stage: req?.outlineOnly ? "outline" : "routed",
+    groundPlane: req?.groundPlane ?? true,
+    topCopperPlane: req?.topCopperPlane ?? true,
   });
 }

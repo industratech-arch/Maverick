@@ -2658,6 +2658,151 @@ function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds | null) {
   }
 }
 
+/**
+ * If KiCad PCB Editor is currently open on Windows, triggers Ctrl+S and waits
+ * briefly so any manual component dragging/rotating the user performed with
+ * their mouse is flushed to the `.kicad_pcb` file on disk before Maverick reads it.
+ */
+export async function saveOpenKicadPcbToDisk(): Promise<{ saved: boolean }> {
+  if (process.platform !== "win32" || !isDesktopModeEnabled()) {
+    return { saved: false };
+  }
+  const script = [
+    "Add-Type -AssemblyName System.Windows.Forms",
+    'Add-Type -TypeDefinition @"',
+    "using System;",
+    "using System.Text;",
+    "using System.Runtime.InteropServices;",
+    "public class MavPcbSave {",
+    "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+    "  public static IntPtr FindPcb() {",
+    "    IntPtr found = IntPtr.Zero;",
+    "    EnumWindows((hWnd, lParam) => {",
+    "      if (!IsWindowVisible(hWnd)) return true;",
+    "      var sb = new StringBuilder(512);",
+    "      GetWindowText(hWnd, sb, sb.Capacity);",
+    "      string t = sb.ToString();",
+    '      if (t.IndexOf("PCB Editor", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".kicad_pcb", StringComparison.OrdinalIgnoreCase) >= 0) {',
+    "        found = hWnd; return false;",
+    "      }",
+    "      return true;",
+    "    }, IntPtr.Zero);",
+    "    return found;",
+    "  }",
+    "}",
+    '"@',
+    "$h = [MavPcbSave]::FindPcb()",
+    "if ($h -ne [IntPtr]::Zero) {",
+    "  [MavPcbSave]::SetForegroundWindow($h) | Out-Null",
+    "  Start-Sleep -Milliseconds 180",
+    '  [System.Windows.Forms.SendKeys]::SendWait("^s")',
+    "  Start-Sleep -Milliseconds 650",
+    '  Write-Output "SAVED"',
+    "}",
+  ].join("\n");
+
+  try {
+    const out = await execFileStdout(
+      getPowerShellExe(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+      6000
+    );
+    return { saved: out.includes("SAVED") };
+  } catch {
+    return { saved: false };
+  }
+}
+
+/**
+ * Runs KiCad 8/9's bundled Python `pcbnew.ZONE_FILLER` directly on the `.kicad_pcb`
+ * file so copper polygon zones have 100% native, razor-smooth rounded fillet contours,
+ * circular pad/via clearances, and thermal reliefs (eliminating any jagged scanline edges!).
+ */
+export async function fillKicadZonesNative(
+  pcbPath: string
+): Promise<{ filled: boolean; message: string }> {
+  const workspaceRoot = path.resolve(getWorkspaceRoot());
+  const resolvedPcb = path.resolve(pcbPath);
+  if (
+    !isDesktopModeEnabled() ||
+    !resolvedPcb.startsWith(workspaceRoot + path.sep) ||
+    !safeExistsSync(resolvedPcb)
+  ) {
+    return { filled: false, message: "Skipped native KiCad zone fill (non-desktop mode)." };
+  }
+
+  let kicadPythonExe: string | null = null;
+  if (process.platform === "win32") {
+    const scanned = await scanCoreApps();
+    const kicadInfo = scanned.kicad;
+    const candidateDirs = [
+      kicadInfo?.exePath ? path.dirname(kicadInfo.exePath) : null,
+      kicadInfo?.secondaryExePath ? path.dirname(kicadInfo.secondaryExePath) : null,
+    ].filter((d): d is string => Boolean(d));
+
+    for (const dir of candidateDirs) {
+      const cand = path.join(dir, "python.exe");
+      if (safeExistsSync(cand)) {
+        kicadPythonExe = cand;
+        break;
+      }
+    }
+    if (!kicadPythonExe) {
+      kicadPythonExe = scanWindowsExecutable(["kicad"], ["python.exe"], ["bin", ""]);
+    }
+  }
+
+  if (!kicadPythonExe || !safeExistsSync(kicadPythonExe)) {
+    return {
+      filled: false,
+      message: "KiCad bundled python.exe not found; using Maverick copper fills.",
+    };
+  }
+
+  const pyCode = [
+    "import sys, pcbnew",
+    "p = sys.argv[1]",
+    "board = pcbnew.LoadBoard(p)",
+    "zones = board.Zones()",
+    "if len(zones) > 0:",
+    "    filler = pcbnew.ZONE_FILLER(board)",
+    "    filler.Fill(zones)",
+    "    pcbnew.SaveBoard(p, board)",
+    "print('FILLED_ZONES:' + str(len(zones)))",
+  ].join("\n");
+
+  try {
+    const out = await new Promise<string>((resolve, reject) => {
+      execFile(
+        kicadPythonExe!,
+        ["-c", pyCode, resolvedPcb],
+        { timeout: 18000, windowsHide: true },
+        (err, stdout) => {
+          if (err) reject(err);
+          else resolve(stdout || "");
+        }
+      );
+    });
+    if (out.includes("FILLED_ZONES:")) {
+      return {
+        filled: true,
+        message: "Filled smooth native KiCad copper zones via pcbnew.ZONE_FILLER.",
+      };
+    }
+    return { filled: false, message: "KiCad zone filler returned no confirmation." };
+  } catch (err) {
+    return {
+      filled: false,
+      message: `Native KiCad zone fill skipped: ${err instanceof Error ? err.message : "unknown error"}`,
+    };
+  }
+}
+
 export interface KicadCliDrcResult {
   available: boolean;
   ok: boolean;
