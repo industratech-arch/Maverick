@@ -10,6 +10,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Also build macOS DMG (may queue on GitHub arm64 runners)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -19,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -57,6 +63,46 @@ jobs:
           name: maverick-installer-${{ matrix.os }}
           path: |
             desktop/release/*.exe
-            desktop/release/*.dmg
             desktop/release/*.AppImage
+          if-no-files-found: ignore
+
+  build-macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
+    continue-on-error: true
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install root dependencies, build UI & bundle desktop server
+        shell: bash
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run build
+          npm run build:desktop-server
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        shell: bash
+        run: npm install --no-audit --no-fund
+
+      - name: Package installer & publish release
+        working-directory: desktop
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node -e 'const fs=require("fs");const [owner,repo]=process.env.GITHUB_REPOSITORY.split("/");const p=JSON.parse(fs.readFileSync("package.json","utf8"));p.repository="github:"+owner+"/"+repo;p.build.publish=[{provider:"github",owner,repo,releaseType:"release"}];fs.writeFileSync("package.json",JSON.stringify(p,null,2));'
+          npx electron-builder --publish always
+
+      - name: Upload macOS installer artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maverick-installer-macos-latest
+          path: desktop/release/*.dmg
           if-no-files-found: ignore
