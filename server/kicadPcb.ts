@@ -977,12 +977,12 @@ export function readFootprintPositionsFromKicadPcbFile(
       } else if (ch === ")") {
         if (d === 2 && childStart >= 0) {
           const child = block.slice(childStart, i + 1);
-          if (child.startsWith("(layer ")) {
+          if (/^\(layer\s/.test(child)) {
             if (/"B\.Cu"|B\.Cu\b/.test(child)) side = "B.Cu";
             else side = "F.Cu";
-          } else if (child.startsWith("(at ")) {
+          } else if (/^\(at\s/.test(child)) {
             const atM = child.match(
-              /^\(at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?\s*\)$/
+              /^\(at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?(?:\s+unlocked)?\s*\)$/i
             );
             if (atM) {
               fpX = Number(atM[1]);
@@ -1127,30 +1127,35 @@ function placeComponentsOpenPlaneAndFitBoard(
     extraIdx: number
   ): { x: number; y: number; rot: number; side: "F.Cu" | "B.Cu" } => {
     if (role === "input_conn") {
-      return { x: 6, y: sameEdge ? 10 : 18, rot: 0, side: connSide };
+      return { x: 6, y: sameEdge ? 10 : 14, rot: 0, side: connSide };
     }
     if (role === "output_conn") {
       return sameEdge
-        ? { x: 6, y: 27, rot: 0, side: connSide }
-        : { x: 52, y: 18, rot: 0, side: connSide };
+        ? { x: 6, y: 24, rot: 0, side: connSide }
+        : { x: 63, y: 14, rot: 0, side: connSide };
     }
-    if (role === "fuse") return { x: 7, y: 6, rot: 0, side: "F.Cu" };
-    if (role === "tvs") return { x: 8, y: 31, rot: 90, side: "F.Cu" };
-    if (role === "input_cap_bulk") return { x: 17, y: 14, rot: 0, side: "F.Cu" };
-    if (role === "input_cap_ceramic") return { x: 18, y: 26, rot: 0, side: "F.Cu" };
-    if (role === "buck_ic") return { x: 27, y: 15, rot: 0, side: "F.Cu" };
-    if (role === "diode_catch") return { x: 27, y: 28, rot: 0, side: "F.Cu" };
-    if (role === "feedback_r_top") return { x: 35, y: 6, rot: 0, side: "F.Cu" };
-    if (role === "feedback_r_bot") return { x: 40, y: 6, rot: 0, side: "F.Cu" };
-    if (role === "inductor") return { x: 40, y: 20, rot: 0, side: "F.Cu" };
-    if (role === "output_cap_ceramic") return { x: 48, y: 7, rot: 0, side: "F.Cu" };
-    if (role === "output_cap_bulk") return { x: 41, y: 33, rot: 90, side: "F.Cu" };
-    if (role === "led_resistor") return { x: 53, y: 7, rot: 0, side: "F.Cu" };
-    if (role === "status_led") return { x: 53, y: 30, rot: 0, side: "F.Cu" };
+    // Tight left-to-right power-flow architecture with unified polarity
+    // (TOP = +VIN_RAW -> +VIN_PROT -> U1 -> SW -> +5V_OUT; BOTTOM = unified GND return row):
+    // Input Protection & Bulk/HF Decoupling: J1 -> F1 -> D1 + C1 + C2 (right beside U1 VIN)
+    if (role === "fuse") return { x: 15.5, y: 6, rot: 0, side: "F.Cu" };
+    if (role === "tvs") return { x: 15.5, y: 16.5, rot: 0, side: "F.Cu" };
+    if (role === "input_cap_bulk") return { x: 24, y: 16.5, rot: 0, side: "F.Cu" };
+    if (role === "input_cap_ceramic") return { x: 24, y: 6.5, rot: 0, side: "F.Cu" };
+    // Buck Regulator & Tight Switching Hot Loop: U1 (SW) -> D2 (directly below) + L1 (immediately right)
+    if (role === "buck_ic") return { x: 32, y: 8.5, rot: 0, side: "F.Cu" };
+    if (role === "diode_catch") return { x: 32.5, y: 19, rot: 0, side: "F.Cu" };
+    if (role === "feedback_r_top") return { x: 39, y: 5, rot: 0, side: "F.Cu" };
+    if (role === "feedback_r_bot") return { x: 44, y: 5, rot: 0, side: "F.Cu" };
+    if (role === "inductor") return { x: 43.5, y: 16, rot: 0, side: "F.Cu" };
+    // Output Filter & Indicator: L1 (+5V_OUT) -> C4 (HF) + C3 (Bulk) + R1/D3 -> J2
+    if (role === "output_cap_ceramic") return { x: 49.5, y: 5.5, rot: 0, side: "F.Cu" };
+    if (role === "output_cap_bulk") return { x: 54.5, y: 17, rot: 0, side: "F.Cu" };
+    if (role === "led_resistor") return { x: 55, y: 5.5, rot: 0, side: "F.Cu" };
+    if (role === "status_led") return { x: 60, y: 5.5, rot: 0, side: "F.Cu" };
 
     return {
       x: 20 + (extraIdx % 4) * 9,
-      y: 34,
+      y: 26,
       rot: 0,
       side: "F.Cu",
     };

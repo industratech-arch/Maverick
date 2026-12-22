@@ -115,8 +115,26 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.8";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.4.9";
 const isProduction = process.env.NODE_ENV === "production";
+
+async function ensureOpenKicadPcbSaved(pcbPath: string): Promise<{
+  ok: boolean;
+  error?: string;
+  needsManualSave?: boolean;
+}> {
+  if (!isDesktopModeEnabled()) return { ok: true };
+  const saveRes = await saveOpenKicadPcbToDisk(pcbPath);
+  if (saveRes.kicadOpen && saveRes.stillDirty && !saveRes.flushedToDisk) {
+    return {
+      ok: false,
+      needsManualSave: true,
+      error:
+        "KiCad PCB Editor still shows unsaved edits (* in the title bar) — I paused so I wouldn't close KiCad and lose your manual placement. Please press Ctrl+S in KiCad once, then tell me to go ahead!",
+    };
+  }
+  return { ok: true };
+}
 
 // Shared Gemini client for Interactions API (web search grounding & CAD/schematic helpers).
 const ai = new GoogleGenAI({
@@ -2382,8 +2400,10 @@ async function createApp() {
         res.status(400).json({ ok: false, error: "No active KiCad schematic found." });
         return;
       }
-      if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      const saveGate = await ensureOpenKicadPcbSaved(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      if (!saveGate.ok) {
+        res.status(409).json({ ok: false, needsManualSave: true, error: saveGate.error });
+        return;
       }
       const plan = getActiveDesignPlan();
       const built = drawKicadPcbOutline(project, plan, req.body || {});
@@ -2412,8 +2432,10 @@ async function createApp() {
         res.status(400).json({ ok: false, error: "No active KiCad schematic found." });
         return;
       }
-      if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      const saveGate = await ensureOpenKicadPcbSaved(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      if (!saveGate.ok) {
+        res.status(409).json({ ok: false, needsManualSave: true, error: saveGate.error });
+        return;
       }
       const plan = getActiveDesignPlan();
       const analysis = analyzeKicadPcbPlanes(project, plan);
@@ -2436,8 +2458,10 @@ async function createApp() {
         res.status(400).json({ ok: false, error: "No active KiCad schematic found." });
         return;
       }
-      if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      const saveGate = await ensureOpenKicadPcbSaved(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      if (!saveGate.ok) {
+        res.status(409).json({ ok: false, needsManualSave: true, error: saveGate.error });
+        return;
       }
       const plan = getActiveDesignPlan();
       const built = addKicadPcbPolygons(project, plan, req.body || {});
@@ -2475,8 +2499,10 @@ async function createApp() {
         res.status(400).json({ ok: false, error: "No active KiCad schematic found." });
         return;
       }
-      if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      const saveGate = await ensureOpenKicadPcbSaved(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      if (!saveGate.ok) {
+        res.status(409).json({ ok: false, needsManualSave: true, error: saveGate.error });
+        return;
       }
       const plan = getActiveDesignPlan();
       const built = routeKicadPcbTracks(project, plan, req.body || {});
@@ -2517,8 +2543,10 @@ async function createApp() {
         res.status(400).json({ ok: false, error: "No active KiCad schematic found." });
         return;
       }
-      if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      const saveGate = await ensureOpenKicadPcbSaved(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      if (!saveGate.ok) {
+        res.status(409).json({ ok: false, needsManualSave: true, error: saveGate.error });
+        return;
       }
       const plan = getActiveDesignPlan();
       const built = finalizeAndRouteKicadPcb(project, plan, req.body || {});
@@ -2563,8 +2591,10 @@ async function createApp() {
         res.status(400).json({ ok: false, error: "No active KiCad schematic found." });
         return;
       }
-      if (isDesktopModeEnabled()) {
-        await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      const saveGate = await ensureOpenKicadPcbSaved(getActivePcbBoard()?.pcbPath || project.pcbPath);
+      if (!saveGate.ok) {
+        res.status(409).json({ ok: false, needsManualSave: true, error: saveGate.error });
+        return;
       }
       const plan = getActiveDesignPlan();
       const built = modifyKicadPcb(project, plan, (req.body || {}) as PcbModifyRequest);
@@ -2607,8 +2637,10 @@ async function createApp() {
       res.status(400).json({ ok: false, error: "No active KiCad PCB board found." });
       return;
     }
-    if (isDesktopModeEnabled()) {
-      await saveOpenKicadPcbToDisk(board.pcbPath);
+    const saveGate = await ensureOpenKicadPcbSaved(board.pcbPath);
+    if (!saveGate.ok) {
+      res.status(409).json({ ok: false, needsManualSave: true, error: saveGate.error });
+      return;
     }
     let currentBoard = board;
     let kicadDrc = await runKicadCliDrc(currentBoard.pcbPath);
@@ -4055,8 +4087,19 @@ async function createApp() {
                             },
                           };
                         }
-                        if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
+                        const saveGate = await ensureOpenKicadPcbSaved(
+                          getActivePcbBoard()?.pcbPath || active.pcbPath
+                        );
+                        if (!saveGate.ok) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              needsManualSave: true,
+                              result: saveGate.error,
+                            },
+                          };
                         }
                         const plan = getActiveDesignPlan();
                         const rawHoles = args.mountingHoles
@@ -4171,8 +4214,19 @@ async function createApp() {
                             },
                           };
                         }
-                        if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
+                        const saveGate = await ensureOpenKicadPcbSaved(
+                          getActivePcbBoard()?.pcbPath || active.pcbPath
+                        );
+                        if (!saveGate.ok) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              needsManualSave: true,
+                              result: saveGate.error,
+                            },
+                          };
                         }
                         const plan = getActiveDesignPlan();
                         const analysis = analyzeKicadPcbPlanes(active, plan);
@@ -4207,8 +4261,19 @@ async function createApp() {
                             },
                           };
                         }
-                        if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
+                        const saveGate = await ensureOpenKicadPcbSaved(
+                          getActivePcbBoard()?.pcbPath || active.pcbPath
+                        );
+                        if (!saveGate.ok) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              needsManualSave: true,
+                              result: saveGate.error,
+                            },
+                          };
                         }
                         const plan = getActiveDesignPlan();
                         const polyReq: Omit<PcbModifyRequest, "stage"> = {};
@@ -4349,8 +4414,19 @@ async function createApp() {
                             },
                           };
                         }
-                        if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
+                        const saveGate = await ensureOpenKicadPcbSaved(
+                          getActivePcbBoard()?.pcbPath || active.pcbPath
+                        );
+                        if (!saveGate.ok) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              needsManualSave: true,
+                              result: saveGate.error,
+                            },
+                          };
                         }
                         const plan = getActiveDesignPlan();
 
@@ -4454,9 +4530,19 @@ async function createApp() {
                             },
                           };
                         }
-                        // Flush any manual mouse drags or Edge.Cuts edits from open KiCad PCB Editor before reading disk!
-                        if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk(getActivePcbBoard()?.pcbPath || active.pcbPath);
+                        const saveGate = await ensureOpenKicadPcbSaved(
+                          getActivePcbBoard()?.pcbPath || active.pcbPath
+                        );
+                        if (!saveGate.ok) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              needsManualSave: true,
+                              result: saveGate.error,
+                            },
+                          };
                         }
                         const plan = getActiveDesignPlan();
                         const modReq: PcbModifyRequest = {};
@@ -4670,8 +4756,17 @@ async function createApp() {
                             },
                           };
                         }
-                        if (isDesktopModeEnabled()) {
-                          await saveOpenKicadPcbToDisk(board.pcbPath);
+                        const saveGate = await ensureOpenKicadPcbSaved(board.pcbPath);
+                        if (!saveGate.ok) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              needsManualSave: true,
+                              result: saveGate.error,
+                            },
+                          };
                         }
                         const autoFix = args.autoFix !== false;
                         let currentBoard = board;

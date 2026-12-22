@@ -2646,11 +2646,41 @@ function scheduleRestoreKicadPcbBounds(bounds: CapturedWindowBounds | null) {
  * any manual component dragging, rotating, or Edge.Cuts outline edits the user
  * performed in KiCad are guaranteed flushed before Maverick reads the file.
  */
+export interface KicadPcbSaveResult {
+  kicadOpen: boolean;
+  hadUnsavedChanges: boolean;
+  saved: boolean;
+  flushedToDisk: boolean;
+  stillDirty: boolean;
+  method: "wm_command" | "sendinput" | "already_clean" | "not_open" | "failed";
+  windowTitle?: string;
+}
+
+/**
+ * If KiCad PCB Editor is currently open on Windows, saves any manual user edits
+ * (dragged/rotated footprints, manual Edge.Cuts edits) cleanly to disk BEFORE
+ * Maverick reads or modifies `.kicad_pcb`:
+ *  1. Tier 1 (Zero-focus, zero-deadlock): Finds KiCad's native Win32 `File -> Save`
+ *     menu item (`Ctrl+S`) on `pcbnew.exe`'s HWND and dispatches `PostMessage(WM_COMMAND)`.
+ *     Works even when Maverick/Chrome has focus on another monitor!
+ *  2. Tier 2 (Fallback): Uses `SwitchToThisWindow` (no `AttachThreadInput` deadlock!),
+ *     verifies `GetForegroundWindow()` belongs to `pcbnew.exe`, and sends `Ctrl+S`
+ *     via non-blocking Win32 `SendInput`.
+ *  3. Verifies both `.kicad_pcb` disk `mtime` and KiCad's window-title `*` dirty flag
+ *     so callers NEVER kill KiCad or overwrite unsaved manual placement!
+ */
 export async function saveOpenKicadPcbToDisk(
   pcbPath?: string
-): Promise<{ saved: boolean; flushedToDisk?: boolean }> {
+): Promise<KicadPcbSaveResult> {
   if (process.platform !== "win32" || !isDesktopModeEnabled()) {
-    return { saved: false };
+    return {
+      kicadOpen: false,
+      hadUnsavedChanges: false,
+      saved: false,
+      flushedToDisk: false,
+      stillDirty: false,
+      method: "not_open",
+    };
   }
 
   let beforeMtime: number | null = null;
@@ -2662,35 +2692,72 @@ export async function saveOpenKicadPcbToDisk(
       beforeMtime = null;
     }
   }
+  const psPathEsc = resolvedPath ? resolvedPath.replace(/'/g, "''") : "";
+  const psBeforeTicks =
+    resolvedPath && safeExistsSync(resolvedPath)
+      ? (() => {
+          try {
+            return Math.trunc(fs.statSync(resolvedPath).mtimeMs);
+          } catch {
+            return 0;
+          }
+        })()
+      : 0;
 
   // DEADLOCK-FREE Windows save:
-  // - NEVER uses AttachThreadInput or keybd_event(Alt) (which can deadlock/freeze Electron or KiCad!)
-  // - NEVER sends Ctrl+S unless GetForegroundWindow() is VERIFIED to equal KiCad PCB Editor's hWnd
-  //   (preventing accidental Ctrl+S into Maverick's own Electron window!)
+  // - NEVER uses AttachThreadInput, keybd_event(Alt), or blocking SendKeys::SendWait!
+  // - Tier 1 uses PostMessage(WM_COMMAND) directly to KiCad's native File->Save menu ID (zero focus needed!).
+  // - Tier 2 uses SwitchToThisWindow + verified foreground PID + non-blocking SendInput Ctrl+S.
   const script = [
     'Add-Type -TypeDefinition @"',
     "using System;",
     "using System.Text;",
     "using System.Runtime.InteropServices;",
-    "public class MavPcbSave {",
+    "public class MavPcbSave2 {",
     "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    "  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }",
+    "  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }",
+    "  [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }",
+    "  [StructLayout(LayoutKind.Explicit)] public struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public HARDWAREINPUT hi; }",
+    "  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public INPUTUNION u; }",
     '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
     '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
     '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
     '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetSubMenu(IntPtr hMenu, int nPos);',
+    '  [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr hMenu);',
+    '  [DllImport("user32.dll")] public static extern uint GetMenuItemID(IntPtr hMenu, int nPos);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMenuString(IntPtr hMenu, uint uIDItem, StringBuilder lpString, int nMaxCount, uint uFlag);',
+    '  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);',
     '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
     '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
     '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
     '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
     '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
     '  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);',
+    '  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+    "  public static string GetTitle(IntPtr hWnd) {",
+    "    var sb = new StringBuilder(512);",
+    "    GetWindowText(hWnd, sb, sb.Capacity);",
+    "    return sb.ToString();",
+    "  }",
+    "  public static bool IsDirtyTitle(string title) {",
+    "    if (string.IsNullOrEmpty(title)) return false;",
+    "    string t = title.Trim();",
+    '    if (t.StartsWith("*")) return true;',
+    '    if (t.IndexOf("[modified]", StringComparison.OrdinalIgnoreCase) >= 0) return true;',
+    '    int dash = t.IndexOf("\\u2014");',
+    '    if (dash < 0) dash = t.IndexOf(" - ");',
+    "    string head = dash > 0 ? t.Substring(0, dash).Trim() : t;",
+    '    return head.EndsWith("*") || head.StartsWith("*");',
+    "  }",
     "  public static IntPtr FindPcb() {",
     "    IntPtr found = IntPtr.Zero;",
     "    EnumWindows((hWnd, lParam) => {",
     "      if (!IsWindowVisible(hWnd)) return true;",
-    "      var sb = new StringBuilder(512);",
-    "      GetWindowText(hWnd, sb, sb.Capacity);",
-    "      string t = sb.ToString();",
+    "      string t = GetTitle(hWnd);",
     '      if (t.IndexOf("PCB Editor", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf(".kicad_pcb", StringComparison.OrdinalIgnoreCase) >= 0) {',
     "        found = hWnd; return false;",
     "      }",
@@ -2703,70 +2770,193 @@ export async function saveOpenKicadPcbToDisk(
     "    GetWindowThreadProcessId(hWnd, out pid);",
     "    return pid;",
     "  }",
-    "}",
-    '"@',
-    "$h = [MavPcbSave]::FindPcb()",
-    "if ($h -ne [IntPtr]::Zero) {",
-    "  if ([MavPcbSave]::IsIconic($h)) { [MavPcbSave]::ShowWindow($h, 9) | Out-Null }",
-    "  [MavPcbSave]::AllowSetForegroundWindow(-1) | Out-Null",
-    "  $ws = New-Object -ComObject WScript.Shell",
-    "  $pidTarget = [int][MavPcbSave]::GetPid($h)",
-    "  $ws.AppActivate($pidTarget) | Out-Null",
-    "  [MavPcbSave]::BringWindowToTop($h) | Out-Null",
-    "  [MavPcbSave]::SetForegroundWindow($h) | Out-Null",
-    "  Start-Sleep -Milliseconds 160",
-    "  $fgNow = [MavPcbSave]::GetForegroundWindow()",
-    "  if ($fgNow -eq $h -or ([MavPcbSave]::GetPid($fgNow) -eq $pidTarget)) {",
-    '    $ws.SendKeys("^s")',
-    "    Start-Sleep -Milliseconds 260",
-    '    Write-Output "SAVED"',
-    "  } else {",
-    '    Write-Output "NOT_FOCUSED"',
+    "  public static uint FindSaveMenuCmdId(IntPtr hWnd) {",
+    "    IntPtr menu = GetMenu(hWnd);",
+    "    if (menu == IntPtr.Zero) return 0;",
+    "    int topCount = GetMenuItemCount(menu);",
+    "    int limit = topCount > 3 ? 3 : topCount;",
+    "    for (int m = 0; m < limit; m++) {",
+    "      IntPtr sub = GetSubMenu(menu, m);",
+    "      if (sub == IntPtr.Zero) continue;",
+    "      int count = GetMenuItemCount(sub);",
+    "      for (int i = 0; i < count; i++) {",
+    "        var sb = new StringBuilder(256);",
+    "        GetMenuString(sub, (uint)i, sb, sb.Capacity, 0x0400);",
+    "        string raw = sb.ToString();",
+    "        if (string.IsNullOrWhiteSpace(raw)) continue;",
+    '        string[] parts = raw.Split(new char[] { \'\\t\' });',
+    '        string label = parts[0].Replace("&", "").Trim().ToLowerInvariant();',
+    '        string accel = parts.Length > 1 ? parts[1].Trim().ToLowerInvariant() : "";',
+    '        if (label.Contains("save as") || label.Contains("save copy") || label.Contains("save a copy") || label.Contains("save all") || label.Contains("revert")) continue;',
+    '        bool match = (accel == "ctrl+s") || (label == "save") || (label == "save board");',
+    "        if (match) {",
+    "          uint id = GetMenuItemID(sub, i);",
+    "          if (id != 0 && id != 0xFFFFFFFF) return id;",
+    "        }",
+    "      }",
+    "    }",
+    "    return 0;",
+    "  }",
+    "  public static bool PostSaveCommand(IntPtr hWnd) {",
+    "    uint id = FindSaveMenuCmdId(hWnd);",
+    "    if (id == 0) return false;",
+    "    return PostMessage(hWnd, 0x0111, new IntPtr((long)id), IntPtr.Zero);",
+    "  }",
+    "  public static uint SendCtrlS() {",
+    "    INPUT[] inp = new INPUT[4];",
+    "    inp[0].type = 1; inp[0].u.ki.wVk = 0x11; inp[0].u.ki.dwFlags = 0;",
+    "    inp[1].type = 1; inp[1].u.ki.wVk = 0x53; inp[1].u.ki.dwFlags = 0;",
+    "    inp[2].type = 1; inp[2].u.ki.wVk = 0x53; inp[2].u.ki.dwFlags = 0x0002;",
+    "    inp[3].type = 1; inp[3].u.ki.wVk = 0x11; inp[3].u.ki.dwFlags = 0x0002;",
+    "    return SendInput(4, inp, Marshal.SizeOf(typeof(INPUT)));",
     "  }",
     "}",
+    '"@',
+    `$pcbPath = '${psPathEsc}'`,
+    `$beforeMs = [double]${psBeforeTicks}`,
+    "function Get-FileMtimeMs([string]$p) {",
+    "  if ([string]::IsNullOrEmpty($p) -or !(Test-Path -LiteralPath $p)) { return 0 }",
+    "  try { return ([DateTimeOffset](Get-Item -LiteralPath $p).LastWriteTimeUtc).ToUnixTimeMilliseconds() } catch { return 0 }",
+    "}",
+    "$h = [MavPcbSave2]::FindPcb()",
+    "if ($h -eq [IntPtr]::Zero) {",
+    '  Write-Output "STATUS=NOT_OPEN"',
+    "  exit 0",
+    "}",
+    "$tBefore = [MavPcbSave2]::GetTitle($h)",
+    "$dirtyBefore = [MavPcbSave2]::IsDirtyTitle($tBefore)",
+    "$baseMs = Get-FileMtimeMs $pcbPath",
+    "if ($baseMs -le 0) { $baseMs = $beforeMs }",
+    "$method = 'failed'",
+    "$flushed = $false",
+    "$dirtyAfter = $dirtyBefore",
+    "",
+    "# Tier 1: Zero-focus native Win32 WM_COMMAND to File -> Save (Ctrl+S)",
+    "if ([MavPcbSave2]::PostSaveCommand($h)) {",
+    "  $method = 'wm_command'",
+    "  for ($i = 0; $i -lt 10; $i++) {",
+    "    Start-Sleep -Milliseconds 100",
+    "    $curMs = Get-FileMtimeMs $pcbPath",
+    "    $tNow = [MavPcbSave2]::GetTitle($h)",
+    "    $dirtyAfter = [MavPcbSave2]::IsDirtyTitle($tNow)",
+    "    if (($baseMs -gt 0 -and $curMs -gt $baseMs) -or ($dirtyBefore -and !$dirtyAfter)) {",
+    "      if ($baseMs -gt 0 -and $curMs -gt $baseMs) { $flushed = $true }",
+    "      break",
+    "    }",
+    "  }",
+    "}",
+    "",
+    "# Tier 2: Only if still dirty (or WM_COMMAND menu not found), SwitchToThisWindow + verified SendInput Ctrl+S",
+    "if (($dirtyBefore -and $dirtyAfter) -or ($method -eq 'failed')) {",
+    "  if ([MavPcbSave2]::IsIconic($h)) { [MavPcbSave2]::ShowWindow($h, 9) | Out-Null }",
+    "  [MavPcbSave2]::AllowSetForegroundWindow(-1) | Out-Null",
+    "  [MavPcbSave2]::SwitchToThisWindow($h, $true)",
+    "  [MavPcbSave2]::BringWindowToTop($h) | Out-Null",
+    "  [MavPcbSave2]::SetForegroundWindow($h) | Out-Null",
+    "  Start-Sleep -Milliseconds 180",
+    "  $fgNow = [MavPcbSave2]::GetForegroundWindow()",
+    "  $pidTarget = [MavPcbSave2]::GetPid($h)",
+    "  if ($fgNow -eq $h -or ([MavPcbSave2]::GetPid($fgNow) -eq $pidTarget)) {",
+    "    $sent = [MavPcbSave2]::SendCtrlS()",
+    "    if ($sent -gt 0) {",
+    "      $method = 'sendinput'",
+    "      for ($j = 0; $j -lt 10; $j++) {",
+    "        Start-Sleep -Milliseconds 110",
+    "        $curMs = Get-FileMtimeMs $pcbPath",
+    "        $tNow = [MavPcbSave2]::GetTitle($h)",
+    "        $dirtyAfter = [MavPcbSave2]::IsDirtyTitle($tNow)",
+    "        if (($baseMs -gt 0 -and $curMs -gt $baseMs) -or ($dirtyBefore -and !$dirtyAfter)) {",
+    "          if ($baseMs -gt 0 -and $curMs -gt $baseMs) { $flushed = $true }",
+    "          break",
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+    "$tFinal = [MavPcbSave2]::GetTitle($h)",
+    "$dirtyFinal = [MavPcbSave2]::IsDirtyTitle($tFinal)",
+    "$curFinalMs = Get-FileMtimeMs $pcbPath",
+    "if ($baseMs -gt 0 -and $curFinalMs -gt $baseMs) { $flushed = $true }",
+    "if (!$dirtyBefore -and !$flushed -and !$dirtyFinal) { $method = 'already_clean' }",
+    'Write-Output ("STATUS=OPEN|METHOD=" + $method + "|DIRTY_BEFORE=" + ([int]$dirtyBefore) + "|DIRTY_AFTER=" + ([int]$dirtyFinal) + "|FLUSHED=" + ([int]$flushed) + "|TITLE=" + $tFinal)',
   ].join("\n");
 
   try {
     const out = await execFileStdout(
       getPowerShellExe(),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      3800
+      5500
     );
-    const saved = out.includes("SAVED");
-    if (!saved) {
-      return { saved: false };
+
+    if (out.includes("STATUS=NOT_OPEN")) {
+      return {
+        kicadOpen: false,
+        hadUnsavedChanges: false,
+        saved: false,
+        flushedToDisk: false,
+        stillDirty: false,
+        method: "not_open",
+      };
     }
 
-    let flushedToDisk = false;
-    if (resolvedPath && beforeMtime !== null) {
-      const deadline = Date.now() + 1200;
+    const methodMatch = out.match(/METHOD=([a-z_]+)/);
+    const method = (methodMatch?.[1] as KicadPcbSaveResult["method"]) || "failed";
+    const hadUnsavedChanges = out.includes("DIRTY_BEFORE=1");
+    const stillDirty = out.includes("DIRTY_AFTER=1");
+    let flushedToDisk = out.includes("FLUSHED=1");
+    const titleMatch = out.match(/TITLE=([^\r\n]+)/);
+    const windowTitle = titleMatch?.[1]?.trim();
+
+    // Double-check filesystem mtime in Node.js (and let KiCad finish closing the write handle cleanly)
+    if (resolvedPath && beforeMtime !== null && !flushedToDisk && (method === "wm_command" || method === "sendinput")) {
+      const deadline = Date.now() + 700;
       while (Date.now() < deadline) {
         try {
           const curMtime = fs.statSync(resolvedPath).mtimeMs;
           if (curMtime > beforeMtime) {
             flushedToDisk = true;
-            // Small settle delay so KiCad finishes closing the write handle cleanly
-            await new Promise((r) => setTimeout(r, 120));
             break;
           }
         } catch {
-          // Ignore transient read lock while KiCad saves
+          // Ignore transient lock during save
         }
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 90));
       }
-    } else {
-      await new Promise((r) => setTimeout(r, 350));
+    }
+    if (flushedToDisk) {
+      await new Promise((r) => setTimeout(r, 150));
     }
 
+    const saved =
+      flushedToDisk ||
+      (hadUnsavedChanges && !stillDirty) ||
+      (!hadUnsavedChanges && !stillDirty && method !== "failed");
+
     logDesktop(
-      `saveOpenKicadPcbToDisk: Ctrl+S sent (${flushedToDisk ? "disk mtime updated" : "already clean/settled"})`
+      `saveOpenKicadPcbToDisk: method=${method}, dirtyBefore=${hadUnsavedChanges}, dirtyAfter=${stillDirty}, flushed=${flushedToDisk}, title="${windowTitle || ""}"`
     );
-    return { saved: true, flushedToDisk };
+
+    return {
+      kicadOpen: true,
+      hadUnsavedChanges,
+      saved,
+      flushedToDisk,
+      stillDirty: stillDirty && !flushedToDisk,
+      method,
+      windowTitle,
+    };
   } catch (err) {
     logDesktop(
       `saveOpenKicadPcbToDisk failed: ${err instanceof Error ? err.message : "unknown error"}`
     );
-    return { saved: false };
+    return {
+      kicadOpen: true,
+      hadUnsavedChanges: false,
+      saved: false,
+      flushedToDisk: false,
+      stillDirty: false,
+      method: "failed",
+    };
   }
 }
 
