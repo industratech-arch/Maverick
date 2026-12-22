@@ -3059,11 +3059,21 @@ export async function fillKicadZonesNative(
   ].join("\n");
 
   try {
+    const kicadBinDir = path.dirname(kicadPythonExe!);
+    const kicadSitePkgs = path.join(kicadBinDir, "Lib", "site-packages");
+    const kicadEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${kicadBinDir};${process.env.PATH || ""}`,
+      PYTHONHOME: kicadBinDir,
+      PYTHONPATH: safeExistsSync(kicadSitePkgs)
+        ? `${kicadSitePkgs};${kicadBinDir}`
+        : kicadBinDir,
+    };
     const out = await new Promise<string>((resolve, reject) => {
       execFile(
         kicadPythonExe!,
         ["-c", pyCode, resolvedPcb],
-        { timeout: 18000, windowsHide: true },
+        { timeout: 18000, windowsHide: true, env: kicadEnv },
         (err, stdout, stderr) => {
           if (err) {
             const detail = (stderr || stdout || err.message || "").trim();
@@ -3248,6 +3258,102 @@ export async function runKicadCliDrc(pcbPath: string): Promise<KicadCliDrcResult
  * Opens or seamlessly refreshes the KiCad PCB Editor (`pcbnew.exe`) on the `.kicad_pcb`
  * file without touching any open Schematic Editor (`eeschema.exe`) or Project Manager.
  */
+/**
+ * Ensures KiCad 8/9 PCB Editor uses Millimeters (mm) and a fine 0.1 mm active grid
+ * (instead of 1.0 mm or inches/mils) by cleanly updating only the units & grid fields
+ * in `%APPDATA%\kicad\<ver>\pcbnew.json` when present.
+ */
+function ensureKicadMillimeterGridDefaults(): void {
+  if (process.platform !== "win32") return;
+  const appData = process.env.APPDATA;
+  if (!appData) return;
+
+  for (const ver of ["9.0", "8.0", "7.0"]) {
+    const cfgPath = path.join(appData, "kicad", ver, "pcbnew.json");
+    if (!safeExistsSync(cfgPath)) continue;
+    try {
+      const raw = fs.readFileSync(cfgPath, "utf8");
+      const cfg = JSON.parse(raw) as Record<string, unknown>;
+      let dirty = false;
+
+      // 1. Units = 1 (Millimeters in KiCad: 0=in, 1=mm, 5=mils)
+      if (!cfg.system || typeof cfg.system !== "object") {
+        cfg.system = { units: 1 };
+        dirty = true;
+      } else {
+        const sys = cfg.system as Record<string, unknown>;
+        if (sys.units !== 1) {
+          sys.units = 1;
+          dirty = true;
+        }
+      }
+      if ("pcb_display_units" in cfg && cfg.pcb_display_units !== 1) {
+        cfg.pcb_display_units = 1;
+        dirty = true;
+      }
+
+      // 2. Grid = 0.1 mm active grid (user grid + grid list index)
+      if (!cfg.grid || typeof cfg.grid !== "object") {
+        cfg.grid = {
+          user_grid_x: "0.1 mm",
+          user_grid_y: "0.1 mm",
+          last_size_idx: 0,
+        };
+        dirty = true;
+      } else {
+        const grid = cfg.grid as Record<string, unknown>;
+        const wantUserX = typeof grid.user_grid_x === "number" ? 0.1 : "0.1 mm";
+        const wantUserY = typeof grid.user_grid_y === "number" ? 0.1 : "0.1 mm";
+        if (grid.user_grid_x !== wantUserX) {
+          grid.user_grid_x = wantUserX;
+          dirty = true;
+        }
+        if (grid.user_grid_y !== wantUserY) {
+          grid.user_grid_y = wantUserY;
+          dirty = true;
+        }
+        if (Array.isArray(grid.sizes)) {
+          const sizes = grid.sizes as Array<Record<string, unknown>>;
+          let idx01 = sizes.findIndex((s) => {
+            const nameStr = String(s?.name || "").toLowerCase();
+            const xStr = String(s?.x || "").toLowerCase();
+            return (
+              /0[.,]10*\s*mm/.test(nameStr) ||
+              /^0[.,]10*\s*mm$/.test(xStr.trim()) ||
+              Number(s?.x) === 0.1
+            );
+          });
+          if (idx01 < 0) {
+            // Match existing KiCad grid entry schema (string "0.1 mm" or numeric 0.1)
+            const sample = sizes[0];
+            const isNumeric = sample && typeof sample.x === "number";
+            sizes.push(
+              isNumeric
+                ? { name: "0.1000 mm", x: 0.1, y: 0.1 }
+                : { name: "0.1000 mm", x: "0.1 mm", y: "0.1 mm" }
+            );
+            idx01 = sizes.length - 1;
+            dirty = true;
+          }
+          if (grid.last_size_idx !== idx01) {
+            grid.last_size_idx = idx01;
+            dirty = true;
+          }
+        }
+      }
+
+      if (dirty) {
+        fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+        logDesktop(`Configured KiCad ${ver} defaults: units=mm, grid=0.1mm (${cfgPath})`);
+      }
+    } catch (err) {
+      logDesktop(
+        `Skipped KiCad ${ver} pcbnew.json grid update: ${err instanceof Error ? err.message : "unknown"}`
+      );
+    }
+  }
+}
+
 export async function openOrReloadKicadPcb(
   pcbPath: string,
   proPath?: string
@@ -3288,6 +3394,7 @@ export async function openOrReloadKicadPcb(
     const closed = await closeOpenKicadPcbOnly(projectDir, resolvedPcb);
     wasRefresh = closed.hadPcbWindow;
     capturedBounds = closed.bounds;
+    ensureKicadMillimeterGridDefaults();
 
     // Locate pcbnew.exe right beside kicad.exe or eeschema.exe
     const scanned = await scanCoreApps();

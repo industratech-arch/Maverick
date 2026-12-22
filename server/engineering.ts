@@ -281,7 +281,27 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 1.905, 5.08, 270, 2.54, "C", "3"),
       kicadPin("passive", 1.905, -5.08, 90, 2.54, "E", "1"),
     ].join("\n");
-  } else if (libId === "Connector:Conn_01x02_Pin" || libId === "Connector:Screw_Terminal_01x02") {
+  } else if (libId === "Connector:Conn_01x02_Pin") {
+    graphics = [
+      `        (rectangle (start -2.54 3.81) (end 2.54 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`,
+      `        (rectangle (start -0.635 1.778) (end 2.54 0.762) (stroke (width 0.1524) (type default)) (fill (type none)))`,
+      `        (rectangle (start -0.635 -0.762) (end 2.54 -1.778) (stroke (width 0.1524) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", 5.08, 1.27, 180, 2.54, "Pin_1", "1"),
+      kicadPin("passive", 5.08, -1.27, 180, 2.54, "Pin_2", "2"),
+    ].join("\n");
+  } else if (libId === "Connector:Conn_01x02_Pin_Left") {
+    graphics = [
+      `        (rectangle (start -2.54 3.81) (end 2.54 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`,
+      `        (rectangle (start -2.54 1.778) (end 0.635 0.762) (stroke (width 0.1524) (type default)) (fill (type none)))`,
+      `        (rectangle (start -2.54 -0.762) (end 0.635 -1.778) (stroke (width 0.1524) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", -5.08, 1.27, 0, 2.54, "Pin_1", "1"),
+      kicadPin("passive", -5.08, -1.27, 0, 2.54, "Pin_2", "2"),
+    ].join("\n");
+  } else if (libId === "Connector:Screw_Terminal_01x02") {
     graphics = `        (rectangle (start -2.54 3.81) (end 2.54 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`;
     pins = [
       kicadPin("passive", 5.08, 1.27, 180, 2.54, "Pin_1", "1"),
@@ -337,6 +357,7 @@ function buildLibSymbolDef(libId: string): string {
     libId.startsWith("Device:") || isPower;
   const isTwoPinConn =
     libId === "Connector:Conn_01x02_Pin" ||
+    libId === "Connector:Conn_01x02_Pin_Left" ||
     libId === "Connector:Screw_Terminal_01x02" ||
     libId === "Connector:Screw_Terminal_01x02_Left";
 
@@ -1191,7 +1212,34 @@ function buildMinimalKicadPro(slug: string, rootUuid: string): string {
             defaults: {
               board_outline_line_width: 0.1,
               copper_line_width: 0.2,
+              copper_text_size_h: 1.0,
+              copper_text_size_v: 1.0,
+              copper_text_thickness: 0.15,
+              silk_line_width: 0.12,
+              silk_text_size_h: 0.8,
+              silk_text_size_v: 0.8,
+              silk_text_thickness: 0.13,
             },
+            rules: {
+              min_clearance: 0.2,
+              min_copper_edge_clearance: 0.5,
+              min_hole_clearance: 0.25,
+              min_hole_to_hole: 0.25,
+              min_microvia_diameter: 0.2,
+              min_microvia_drill: 0.1,
+              min_silk_clearance: 0.1,
+              min_through_hole_diameter: 0.35,
+              min_track_width: 0.2,
+              min_via_annular_width: 0.15,
+              min_via_diameter: 0.7,
+            },
+            track_widths: [0, 0.25, 0.32, 0.5, 0.8, 1.0, 1.5],
+            via_dimensions: [
+              { diameter: 0.7, drill: 0.35 },
+              { diameter: 0.8, drill: 0.4 },
+              { diameter: 1.2, drill: 0.6 },
+              { diameter: 1.3, drill: 0.65 },
+            ],
           },
           ipc2581: {},
           layer_presets: [],
@@ -1439,10 +1487,29 @@ function resolveComponentDefaults(
     prefix = "R";
     if (!lib) lib = "Device:R";
     if (!footprint) footprint = "Resistor_SMD:R_0805_2012Metric";
-  } else if (/\b(terminal|connector|header|jack|input|output|vin|vout)\b/.test(hint) || /^j\d+/i.test(input.ref || "")) {
+  } else if (/\b(terminal|connector|header|pinheader|sil|inline|jst|jack|input|output|vin|vout)\b/.test(hint) || /^j\d+/i.test(input.ref || "")) {
     prefix = "J";
-    if (!lib) lib = "Connector:Screw_Terminal_01x02";
-    if (!footprint) footprint = "TerminalBlock:TerminalBlock_bornier-2_P5.08mm";
+    const fullConnHint = `${hint} ${input.footprint || ""} ${input.notes || ""}`.toLowerCase();
+    const pinMatch = fullConnHint.match(/1x0?(\d+)|\b(\d+)\s*[-]?\s*(?:pin|way|pos)\b/);
+    const pinCount = Math.max(1, Math.min(20, Number(pinMatch?.[1] || pinMatch?.[2] || 2) || 2));
+    const pinPad = String(pinCount).padStart(2, "0");
+    if (/\b(pin\s*header|pinheader|single\s*inline|inline\s*header|sil|header|2\.54)\b/.test(fullConnHint) && !/\b(terminal\s*block|screw\s*terminal|bornier|phoenix)\b/.test(fullConnHint)) {
+      const orient = /\b(horizontal|right\s*angle|angled)\b/.test(fullConnHint) ? "Horizontal" : "Vertical";
+      if (!lib) lib = `Connector:Conn_01x${pinPad}_Pin`;
+      if (!footprint) footprint = `Connector_PinHeader_2.54mm:PinHeader_1x${pinPad}_P2.54mm_${orient}`;
+    } else if (/\bjst\b|\bxh\b/.test(fullConnHint)) {
+      if (!lib) lib = `Connector:Conn_01x${pinPad}_Pin`;
+      if (!footprint) footprint = `Connector_JST:JST_XH_B${pinCount}B-XH-A_1x${pinPad}_P2.50mm_Vertical`;
+    } else if (/\bbarrel\b/.test(fullConnHint)) {
+      if (!lib) lib = "Connector:Conn_01x02_Pin";
+      if (!footprint) footprint = "Connector_BarrelJack:BarrelJack_Horizontal";
+    } else if (/\b3\.5\b|\b3\.81\b/.test(fullConnHint)) {
+      if (!lib) lib = `Connector:Screw_Terminal_01x${pinPad}`;
+      if (!footprint) footprint = `TerminalBlock_Phoenix:TerminalBlock_Phoenix_MC-1,5-${pinCount}-G-3.5_1x${pinPad}_P3.50mm_Horizontal`;
+    } else {
+      if (!lib) lib = `Connector:Screw_Terminal_01x${pinPad}`;
+      if (!footprint) footprint = `TerminalBlock:TerminalBlock_bornier-${pinCount}_P5.08mm`;
+    }
   } else if (/\b(lm2596|buck|dc-dc|converter|switching|xl4015|mp1584|tps)\b/.test(hint)) {
     prefix = "U";
     if (!lib) lib = "Regulator_Switching:LM2596";
@@ -1818,11 +1885,21 @@ export function updateKicadProject(params: {
     changes.push("cleared schematic components");
   }
 
+  // Snapshot removed parts BEFORE filtering so replacing J1/J2 in the same call keeps their exact wired positions!
+  const removedByRef = new Map<string, KicadPlacedPart>();
+  const removedRefsSet = new Set<string>();
   if (Array.isArray(params.removeRefs) && params.removeRefs.length > 0) {
     const removeSet = new Set(
       params.removeRefs.map((r) => String(r).trim().toUpperCase())
     );
     const before = active.parts.length;
+    for (const p of active.parts) {
+      const k = p.ref.toUpperCase();
+      if (removeSet.has(k)) {
+        removedByRef.set(k, p);
+        removedRefsSet.add(k);
+      }
+    }
     active.parts = active.parts.filter(
       (p) => !removeSet.has(p.ref.toUpperCase())
     );
@@ -1832,14 +1909,18 @@ export function updateKicadProject(params: {
     }
   }
 
+  const replacedRefsSet = new Set<string>();
   if (Array.isArray(params.addComponents) && params.addComponents.length > 0) {
     const addedRefs: string[] = [];
     for (const input of params.addComponents) {
       if (!input || !String(input.value || "").trim()) continue;
       const defaults = resolveComponentDefaults(input, active.parts);
+      const refUpper = defaults.ref.toUpperCase();
       const existingIdx = active.parts.findIndex(
-        (p) => p.ref.toUpperCase() === defaults.ref.toUpperCase()
+        (p) => p.ref.toUpperCase() === refUpper
       );
+      const prevPart =
+        existingIdx >= 0 ? active.parts[existingIdx] : removedByRef.get(refUpper);
       const extraIndex =
         existingIdx >= 0
           ? existingIdx
@@ -1853,26 +1934,60 @@ export function updateKicadProject(params: {
       const defaultY = hasExistingCircuit
         ? roundMm(142.24 + row * 17.78)
         : roundMm(50.8 + Math.floor(active.parts.length / 5) * 30.48);
+      const resolvedLib =
+        prevPart?.lib.endsWith("_Left") &&
+        (defaults.lib === "Connector:Conn_01x02_Pin" ||
+          defaults.lib === "Connector:Screw_Terminal_01x02")
+          ? `${defaults.lib}_Left`
+          : defaults.lib;
+      // CRITICAL: When replacing an existing/removed ref (e.g. J1 5.08mm -> J1 PinHeader 2.54mm),
+      // keep its exact wired schematic coordinates (x, y, rotation) so it replaces IN-PLACE cleanly!
       const placed: KicadPlacedPart = {
         ref: defaults.ref,
         value: String(input.value).trim().slice(0, 48),
         footprint: defaults.footprint,
-        lib: defaults.lib,
-        x: Number.isFinite(input.x) ? Number(input.x) : defaultX,
-        y: Number.isFinite(input.y) ? Number(input.y) : defaultY,
-        rotation: Number.isFinite(input.rotation) ? Number(input.rotation) : 0,
-        notes: input.notes?.trim() ? input.notes.trim().slice(0, 80) : undefined,
+        lib: resolvedLib,
+        x: Number.isFinite(input.x)
+          ? Number(input.x)
+          : prevPart
+          ? prevPart.x
+          : defaultX,
+        y: Number.isFinite(input.y)
+          ? Number(input.y)
+          : prevPart
+          ? prevPart.y
+          : defaultY,
+        rotation: Number.isFinite(input.rotation)
+          ? Number(input.rotation)
+          : prevPart
+          ? prevPart.rotation ?? 0
+          : 0,
+        notes: input.notes?.trim()
+          ? input.notes.trim().slice(0, 80)
+          : prevPart?.notes,
       };
       if (existingIdx >= 0) {
         active.parts[existingIdx] = placed;
       } else {
         active.parts.push(placed);
       }
-      addedRefs.push(`${placed.ref} (${placed.value})`);
+      replacedRefsSet.add(refUpper);
+      addedRefs.push(`${placed.ref} (${placed.value} [${placed.footprint}])`);
     }
     if (addedRefs.length > 0) {
       changes.push(`placed ${addedRefs.join(", ")}`);
     }
+  }
+
+  // If any parts were genuinely deleted (removed and NOT replaced in-place), prune any wires/labels dangling on their pins
+  for (const delRef of removedRefsSet) {
+    if (replacedRefsSet.has(delRef)) continue;
+    const removedPart = removedByRef.get(delRef);
+    if (!removedPart) continue;
+    const pinPts = ["1", "2", "3", "4"].map((pin) => getSymbolPinSheetPosition(removedPart, pin));
+    const nearRemovedPin = (px: number, py: number) =>
+      pinPts.some((pt) => Math.hypot(px - pt.x, py - pt.y) < 0.6);
+    active.labels = active.labels.filter((l) => !nearRemovedPin(l.x, l.y));
   }
 
   if (Array.isArray(params.addNets) && params.addNets.length > 0) {

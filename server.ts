@@ -124,7 +124,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.5.1";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.5.2";
 const isProduction = process.env.NODE_ENV === "production";
 
 function checkStageConfirmationGate(
@@ -445,6 +445,21 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
             required: ["ref"],
           },
         },
+        replaceComponents: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              ref: { type: Type.STRING },
+              value: { type: Type.STRING },
+              footprint: { type: Type.STRING },
+              type: { type: Type.STRING },
+              notes: { type: Type.STRING },
+            },
+            required: ["ref", "value"],
+          },
+        },
+        removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
         cornerRadiusMm: { type: Type.NUMBER },
         boardMarginMm: { type: Type.NUMBER },
         widthMm: { type: Type.NUMBER },
@@ -4268,7 +4283,7 @@ async function createApp() {
                       }
 
                       if (call.name === "modify_pcb_board") {
-                        const active = getActiveKicadProject();
+                        let active = getActiveKicadProject();
                         if (!active) {
                           return {
                             id: call.id,
@@ -4293,6 +4308,39 @@ async function createApp() {
                               result: saveGate.error,
                             },
                           };
+                        }
+                        // Support replacing/deleting components directly on the PCB (syncs schematic + PCB cleanly!)
+                        const pcbReplaceComponents = Array.isArray(args.replaceComponents)
+                          ? (args.replaceComponents as KicadComponentInput[])
+                          : undefined;
+                        const pcbRemoveRefs = Array.isArray(args.removeRefs)
+                          ? (args.removeRefs as unknown[]).map((r) => String(r))
+                          : undefined;
+                        let didComponentSwap = false;
+                        if (
+                          (pcbReplaceComponents && pcbReplaceComponents.length > 0) ||
+                          (pcbRemoveRefs && pcbRemoveRefs.length > 0)
+                        ) {
+                          const schSync = updateKicadProject({
+                            removeRefs: pcbRemoveRefs,
+                            addComponents: pcbReplaceComponents,
+                          });
+                          if (schSync.ok && schSync.project) {
+                            active = schSync.project;
+                            didComponentSwap = true;
+                            if (schSync.artifact) {
+                              sendJson(clientWs, {
+                                type: "engineeringArtifact",
+                                kind: "kicad",
+                                artifact: schSync.artifact,
+                              });
+                            }
+                            if (isDesktopModeEnabled()) {
+                              await openOrReloadKicadProject(active.schPath, active.proPath, {
+                                forceReopen: true,
+                              });
+                            }
+                          }
                         }
                         const plan = getActiveDesignPlan();
                         const modReq: PcbModifyRequest = {};
@@ -4432,7 +4480,7 @@ async function createApp() {
                         if (args.resetOverrides !== undefined) modReq.resetOverrides = Boolean(args.resetOverrides);
 
                         // HARD NO-OP GUARD: Never silently reload an unchanged board and pretend a correction happened!
-                        if (Object.keys(modReq).length === 0) {
+                        if (Object.keys(modReq).length === 0 && !didComponentSwap) {
                           return {
                             id: call.id,
                             name: call.name,
@@ -5115,17 +5163,68 @@ async function createApp() {
                         let openOk = true;
                         let openExecuted = false;
                         let openNote = updated.message;
+                        const hasStructuralSchChange = Boolean(
+                          (addComponents && addComponents.length > 0) ||
+                            (removeRefs && removeRefs.length > 0) ||
+                            (addNets && addNets.length > 0) ||
+                            args.clearComponents
+                        );
                         if (isDesktopModeEnabled()) {
                           const launched = await openOrReloadKicadProject(
                             updated.project.schPath,
                             updated.project.proPath,
                             {
-                              forceReopen: Boolean(args.forceReopen),
+                              forceReopen: Boolean(args.forceReopen) || hasStructuralSchChange,
                             }
                           );
                           openOk = launched.ok;
                           openExecuted = launched.executed;
                           openNote = `${updated.message} ${launched.message}`.trim();
+                        }
+
+                        // LIVE SCHEMATIC -> PCB SYNC: If a PCB already exists for this project, rebuild it immediately
+                        // so deleted/replaced footprints (e.g. 5.08mm terminal block -> 2.54mm PinHeader) update on disk & in KiCad PCB Editor!
+                        const activePcbForSync = getActivePcbBoard();
+                        let syncedPcbNote = "";
+                        if (
+                          hasStructuralSchChange &&
+                          activePcbForSync &&
+                          activePcbForSync.slug === updated.project.slug
+                        ) {
+                          try {
+                            const synced = modifyKicadPcb(
+                              updated.project,
+                              getActiveDesignPlan(),
+                              {}
+                            );
+                            if (synced.board.stage === "polygons" || synced.board.stage === "routed") {
+                              await fillKicadZonesNative(synced.board.pcbPath);
+                            }
+                            if (isDesktopModeEnabled()) {
+                              await openOrReloadKicadPcb(synced.board.pcbPath, synced.board.proPath);
+                            }
+                            sendJson(clientWs, {
+                              type: "engineeringArtifact",
+                              kind: "kicad_pcb",
+                              artifact: {
+                                id: synced.board.id,
+                                title: `${synced.board.title} — PCB`,
+                                summary: synced.summary,
+                                savedPath: synced.board.pcbPath,
+                                svgPreview: synced.svgPreview,
+                                stage: synced.board.stage,
+                                widthMm: synced.board.widthMm,
+                                heightMm: synced.board.heightMm,
+                                drc: synced.board.drc,
+                              },
+                            });
+                            syncedPcbNote = ` Also synced updated footprints to ${path.basename(synced.board.pcbPath)}.`;
+                          } catch {
+                            // Non-fatal; schematic still saved & reloaded.
+                          }
+                        }
+                        if (syncedPcbNote) {
+                          openNote = `${openNote}${syncedPcbNote}`.trim();
                         }
 
                         sendJson(clientWs, {

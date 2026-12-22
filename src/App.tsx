@@ -1139,7 +1139,7 @@ export default function App() {
   useEffect(() => {
     if (authPhase !== "unlocked" || !voice.isConnected) return;
     const snapshot: DashboardSnapshot = {
-      appVersion: appVersion || "1.5.1",
+      appVersion: appVersion || "1.5.2",
       hudMode,
       globeVisualState: visualTone,
       globePreview,
