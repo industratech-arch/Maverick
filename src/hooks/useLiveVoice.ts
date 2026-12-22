@@ -420,6 +420,19 @@ export function useLiveVoice({
     const rms = computeRms(samples);
     inputLevelRef.current = inputLevelRef.current * 0.55 + rms * 0.45;
 
+    // Do not stream room noise / KiCad window clicks while a tool is actively executing.
+    if (isThinkingRef.current) {
+      return;
+    }
+
+    // While Maverick is actively speaking, suppress low-level speaker echo so it doesn't
+    // stutter or interrupt itself, while still allowing clear close-mic human barge-in.
+    const isAssistantSpeaking =
+      activeSourcesRef.current.size > 0 || stateRef.current === "speaking";
+    if (isAssistantSpeaking && rms < 0.045) {
+      return;
+    }
+
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 

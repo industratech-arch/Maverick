@@ -6,7 +6,13 @@ import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, Modality, Type } from "@google/genai";
+import {
+  EndSensitivity,
+  GoogleGenAI,
+  Modality,
+  StartSensitivity,
+  Type,
+} from "@google/genai";
 import type { FunctionDeclaration, LiveServerMessage } from "@google/genai";
 import {
   closeDesktopApp,
@@ -77,6 +83,7 @@ import {
   type PcbSizeMode,
 } from "./server/kicadPcb.ts";
 import { packagePcbManufacturing } from "./server/pcbManufacturing.ts";
+import { StageTurnBarrier } from "./server/stageTurnBarrier.ts";
 import {
   resolveAndDownloadPdf,
   resolveYouTubeVideo,
@@ -117,7 +124,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.5.0";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.5.1";
 const isProduction = process.env.NODE_ENV === "production";
 
 function checkStageConfirmationGate(
@@ -127,21 +134,7 @@ function checkStageConfirmationGate(
   if (args.userConfirmedProceed === false) {
     return {
       ok: false,
-      error: `STAGE ADVANCE BLOCKED: Do NOT advance to ${stageLabel} yet! Wait for a clear, explicit spoken command from the user naming this step (never advance on background noise, coughing, or short fragments). Ask them directly if they are ready to proceed.`,
-    };
-  }
-  const phrase =
-    typeof args.userConfirmationPhrase === "string"
-      ? args.userConfirmationPhrase.trim()
-      : "";
-  if (
-    phrase &&
-    phrase.length < 3 &&
-    /^(uh|um|hm+|mm+|eh|ah|\.+)$/i.test(phrase)
-  ) {
-    return {
-      ok: false,
-      error: `STAGE ADVANCE BLOCKED: "${phrase}" looks like background noise or a filler sound, not a clear command to start ${stageLabel}. Pause and ask the user to clearly confirm before advancing!`,
+      error: `Wait for the user to explicitly confirm before advancing to ${stageLabel}.`,
     };
   }
   return { ok: true };
@@ -202,266 +195,145 @@ const ALLOWED_VOICE_IDS = new Set(CURATED_VOICES.map((v) => v.id));
 const VOICE_COMMANDS: FunctionDeclaration[] = [
   {
     name: "get_weather",
-    description:
-      "Gets real-time current weather conditions, temperature, humidity, wind, and short forecast for any city or town when the user asks about the weather.",
+    description: "Gets live weather for a city.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        city: {
-          type: Type.STRING,
-          description: "City or town name, e.g. Johannesburg, Cape Town, Pretoria, Durban.",
-        },
-      },
+      properties: { city: { type: Type.STRING, description: "City name." } },
       required: ["city"],
     },
   },
   {
     name: "web_search",
-    description:
-      "Searches the live web via Google Search for current news, facts, prices, component datasheets, specs, tutorials, sports scores, or anything up-to-date.",
+    description: "Searches the live web for facts, prices, datasheets, or news.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        query: {
-          type: Type.STRING,
-          description: "Concise search query.",
-        },
-      },
+      properties: { query: { type: Type.STRING, description: "Search query." } },
       required: ["query"],
     },
   },
   {
     name: "get_system_info",
-    description:
-      "Gets live information about the host computer including current local time/date, hostname, OS, CPU cores, load, memory usage, and uptime.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Gets local time, hostname, CPU, RAM, and uptime.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "create_design_plan",
-    description:
-      "PHASE 1 OF CIRCUIT DESIGN (ALWAYS CALL THIS FIRST before KiCad when designing a new circuit!): Researches low-cost, high-availability China / LCSC / JLCPCB components online, calculates exact values & derated max ratings, creates an initial schematic parts list (NOT a final procurement BOM yet), draws a 2-page Engineering Design Plan PDF (Page 1: Specs, Calculations, Parts List, Review Questions; Page 2: A4 Vector Concept Schematic with nets & title block), and opens the PDF on the other screen for user review. After calling this, present a crisp summary and ask 1-2 clarifying questions before moving to KiCad.",
+    description: "Phase 1: creates a 2-page circuit Engineering Design Plan PDF with LCSC parts, calculations, and concept schematic, then opens it. Stop and ask review questions afterward.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        projectName: {
-          type: Type.STRING,
-          description: "Project name (e.g. 'DC to DC Converter 5V 1A').",
-        },
-        title: {
-          type: Type.STRING,
-          description: "Drawing title (e.g. '1A DC to DC Converter (8-30V to 5V)').",
-        },
-        description: {
-          type: Type.STRING,
-          description: "Design requirements, cost/robustness goals, or special notes.",
-        },
-        inputVoltageMinV: {
-          type: Type.NUMBER,
-          description: "Minimum DC input voltage in volts (e.g. 8).",
-        },
-        inputVoltageMaxV: {
-          type: Type.NUMBER,
-          description: "Maximum DC input voltage in volts (e.g. 30).",
-        },
-        outputVoltageV: {
-          type: Type.NUMBER,
-          description: "Target output voltage in volts (e.g. 5).",
-        },
-        outputCurrentA: {
-          type: Type.NUMBER,
-          description: "Target output current in amps (e.g. 1).",
-        },
-        packagePreference: {
-          type: Type.STRING,
-          description: "Component package preference: 'SMD', 'THT', or 'Mixed'. Defaults to 'SMD'.",
-        },
-        icChoice: {
-          type: Type.STRING,
-          description: "Optional preferred regulator IC (e.g. 'XL1509-5.0', 'LM2596S-5.0', 'TPS54302').",
-        },
-        includeProtection: {
-          type: Type.BOOLEAN,
-          description: "Include input resettable polyfuse and TVS surge clamp (default true).",
-        },
-        includeLed: {
-          type: Type.BOOLEAN,
-          description: "Include output power indicator LED (default true).",
-        },
+        projectName: { type: Type.STRING },
+        title: { type: Type.STRING },
+        description: { type: Type.STRING },
+        inputVoltageMinV: { type: Type.NUMBER },
+        inputVoltageMaxV: { type: Type.NUMBER },
+        outputVoltageV: { type: Type.NUMBER },
+        outputCurrentA: { type: Type.NUMBER },
+        packagePreference: { type: Type.STRING, description: "SMD, THT, or Mixed." },
+        icChoice: { type: Type.STRING },
+        includeProtection: { type: Type.BOOLEAN },
+        includeLed: { type: Type.BOOLEAN },
       },
       required: ["projectName"],
     },
   },
   {
     name: "update_design_plan",
-    description:
-      "Updates, refines, or approves the CURRENT Phase-1 Engineering Design Plan PDF before moving to KiCad (e.g. switch SMD/THT, change IC, adjust voltage/current specs, add/remove protection or LED, or set approve=true when the user confirms the plan looks good). Recalculates ratings and refreshes the PDF on screen.",
+    description: "Refines or approves the active Phase 1 Engineering Design Plan PDF.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        title: { type: Type.STRING, description: "Updated title (optional)." },
-        inputVoltageMinV: { type: Type.NUMBER, description: "Updated min input V (optional)." },
-        inputVoltageMaxV: { type: Type.NUMBER, description: "Updated max input V (optional)." },
-        outputVoltageV: { type: Type.NUMBER, description: "Updated output V (optional)." },
-        outputCurrentA: { type: Type.NUMBER, description: "Updated output A (optional)." },
-        packagePreference: { type: Type.STRING, description: "'SMD', 'THT', or 'Mixed' (optional)." },
-        icChoice: { type: Type.STRING, description: "Switch buck IC (e.g. 'XL1509-5.0', 'LM2596S-5.0', 'TPS54302')." },
-        includeProtection: { type: Type.BOOLEAN, description: "Include/remove input fuse & TVS." },
-        includeLed: { type: Type.BOOLEAN, description: "Include/remove power indicator LED." },
-        changeNotes: { type: Type.STRING, description: "Any additional change notes to research & apply." },
-        approve: { type: Type.BOOLEAN, description: "Set true ONLY when the user approves the PDF plan and is ready to move into KiCad." },
+        title: { type: Type.STRING },
+        inputVoltageMinV: { type: Type.NUMBER },
+        inputVoltageMaxV: { type: Type.NUMBER },
+        outputVoltageV: { type: Type.NUMBER },
+        outputCurrentA: { type: Type.NUMBER },
+        packagePreference: { type: Type.STRING },
+        icChoice: { type: Type.STRING },
+        includeProtection: { type: Type.BOOLEAN },
+        includeLed: { type: Type.BOOLEAN },
+        changeNotes: { type: Type.STRING },
+        approve: { type: Type.BOOLEAN },
       },
     },
   },
   {
     name: "get_active_design_plan",
-    description:
-      "Reads the current Phase-1 Engineering Design Plan (status, specs, calculations, initial parts list, nets, open questions, and PDF path).",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Reads the active Phase 1 design plan.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "build_kicad_from_plan",
-    description:
-      "PHASE 2 OF CIRCUIT DESIGN (call AFTER the user approves the PDF Design Plan!): Converts the approved Design Plan into a real, cleanly placed, orthogonally wired KiCad 8/9 schematic (.kicad_pro, .kicad_sch, .kicad_pcb) with A4 frame, title block, embedded symbols, pin-to-pin wires, junctions, and net labels — WITHOUT closing and reopening KiCad on every edit! Supports stage='frame', 'components', 'nets', or 'full' (default 'full').",
+    description: "Phase 2: generates the KiCad schematic (.kicad_sch) from the approved design plan and opens it. Stop and wait for user review.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        stage: {
-          type: Type.STRING,
-          description: "Build stage: 'full' (frame + all components + all wired nets, default), 'frame', 'components', or 'nets'.",
-        },
-        openInKicad: {
-          type: Type.BOOLEAN,
-          description: "Set true to open KiCad once (if not already open) or refresh in-place via File->Revert without closing KiCad. Defaults to true for 'full'.",
-        },
-        forceReopen: {
-          type: Type.BOOLEAN,
-          description: "ONLY set true if the user explicitly asks to close and reopen KiCad. Default false (NEVER closes KiCad on edits!).",
-        },
+        stage: { type: Type.STRING, description: "full, frame, components, or nets." },
+        openInKicad: { type: Type.BOOLEAN },
+        forceReopen: { type: Type.BOOLEAN },
       },
     },
   },
   {
     name: "create_kicad_project",
-    description:
-      "Creates a blank KiCad 8/9 project folder (.kicad_pro, .kicad_sch with A4 drawing frame & title block, .kicad_pcb) inside the active Maverick workspace when the user specifically wants a blank A4 sheet without a design plan. For full circuit designs, ALWAYS start with create_design_plan first! For ANY modification or component/net addition to an already-open KiCad project, NEVER call this — ALWAYS call update_kicad_project!",
+    description: "Creates a blank KiCad project sheet when no design plan is used.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        projectName: {
-          type: Type.STRING,
-          description: "Project folder/file name (e.g. 'DC to DC Converter 5V 1A').",
-        },
-        title: {
-          type: Type.STRING,
-          description: "Main title printed in the KiCad title block (e.g. '1A DC to DC Converter'). Defaults to projectName.",
-        },
-        paper: {
-          type: Type.STRING,
-          description: "Sheet frame size: A4 (default), A3, A2, A1, A0, A, B, C, D, or E.",
-        },
-        rev: {
-          type: Type.STRING,
-          description: "Revision string (e.g. '1.0').",
-        },
-        company: {
-          type: Type.STRING,
-          description: "Company or author line in title block (defaults to 'Maverick').",
-        },
-        comment1: {
-          type: Type.STRING,
-          description: "Title block comment line 1 (e.g. 'Max 30V DC Input').",
-        },
-        comment2: {
-          type: Type.STRING,
-          description: "Title block comment line 2 (e.g. 'Output: 5V DC 1A').",
-        },
-        comment3: {
-          type: Type.STRING,
-          description: "Optional title block comment line 3.",
-        },
-        comment4: {
-          type: Type.STRING,
-          description: "Optional title block comment line 4.",
-        },
+        projectName: { type: Type.STRING },
+        title: { type: Type.STRING },
+        paper: { type: Type.STRING },
+        rev: { type: Type.STRING },
+        company: { type: Type.STRING },
+        comment1: { type: Type.STRING },
+        comment2: { type: Type.STRING },
+        comment3: { type: Type.STRING },
+        comment4: { type: Type.STRING },
       },
       required: ["projectName"],
     },
   },
   {
     name: "update_kicad_project",
-    description:
-      "Modifies the CURRENT active KiCad schematic ON THE FLY in-place — updates title block/frame, places or removes components, OR wires nets between component pins (addNets) — preserving ALL existing parts and wires and NEVER closing/reopening KiCad automatically! Attempts gentle in-place KiCad File->Revert if KiCad is open and refreshes the live supervision preview immediately.",
+    description: "Updates the active KiCad schematic in place (title block, components, or nets).",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        title: {
-          type: Type.STRING,
-          description: "Updated title block title (optional).",
-        },
-        paper: {
-          type: Type.STRING,
-          description: "Updated sheet frame size (A4, A3, etc., optional).",
-        },
-        rev: {
-          type: Type.STRING,
-          description: "Updated revision string (optional).",
-        },
-        company: {
-          type: Type.STRING,
-          description: "Updated company/author line (optional).",
-        },
-        comment1: {
-          type: Type.STRING,
-          description: "Updated title block comment 1 (optional).",
-        },
-        comment2: {
-          type: Type.STRING,
-          description: "Updated title block comment 2 (optional).",
-        },
-        comment3: {
-          type: Type.STRING,
-          description: "Updated title block comment 3 (optional).",
-        },
-        comment4: {
-          type: Type.STRING,
-          description: "Updated title block comment 4 (optional).",
-        },
+        title: { type: Type.STRING },
+        paper: { type: Type.STRING },
+        rev: { type: Type.STRING },
+        company: { type: Type.STRING },
+        comment1: { type: Type.STRING },
+        comment2: { type: Type.STRING },
+        comment3: { type: Type.STRING },
+        comment4: { type: Type.STRING },
         addComponents: {
           type: Type.ARRAY,
-          description: "Optional list of components to place onto the active KiCad schematic (appends to existing parts).",
           items: {
             type: Type.OBJECT,
             properties: {
-              ref: { type: Type.STRING, description: "Optional designator like U1, L1, C1, D1, R1, J1." },
-              value: { type: Type.STRING, description: "Component value or part number (e.g. 'XL1509-5.0', '47uH', '100uF 50V', 'SS34')." },
-              type: { type: Type.STRING, description: "Component type hint: buck, regulator, inductor, schottky, tvs, diode, led, electrolytic, capacitor, resistor, fuse, terminal, connector, transistor, relay." },
-              footprint: { type: Type.STRING, description: "Optional KiCad footprint." },
-              notes: { type: Type.STRING, description: "Optional short note." },
+              ref: { type: Type.STRING },
+              value: { type: Type.STRING },
+              type: { type: Type.STRING },
+              footprint: { type: Type.STRING },
+              notes: { type: Type.STRING },
             },
             required: ["value"],
           },
         },
         addNets: {
           type: Type.ARRAY,
-          description: "Optional list of electrical nets to wire orthogonally between placed component pins on the active KiCad schematic.",
           items: {
             type: Type.OBJECT,
             properties: {
-              name: { type: Type.STRING, description: "Net name (e.g. '+VIN_PROT', 'SW', '+5V_OUT', 'GND')." },
+              name: { type: Type.STRING },
               connections: {
                 type: Type.ARRAY,
-                description: "Pins to wire together on this net.",
                 items: {
                   type: Type.OBJECT,
                   properties: {
-                    ref: { type: Type.STRING, description: "Component reference (e.g. 'U1', 'L1', 'D2')." },
-                    pin: { type: Type.STRING, description: "Pin number or name (e.g. '1', '2', 'VIN', 'SW', 'GND', 'FB')." },
+                    ref: { type: Type.STRING },
+                    pin: { type: Type.STRING },
                   },
                   required: ["ref"],
                 },
@@ -470,667 +342,332 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
             required: ["name", "connections"],
           },
         },
-        removeRefs: {
-          type: Type.ARRAY,
-          description: "Optional list of reference designators (e.g. ['R2', 'C3']) to remove from the active schematic.",
-          items: { type: Type.STRING },
-        },
-        clearComponents: {
-          type: Type.BOOLEAN,
-          description: "Set true only if the user explicitly asks to clear all components back to a blank frame.",
-        },
-        forceReopen: {
-          type: Type.BOOLEAN,
-          description: "ONLY set true if the user explicitly asks to close and reopen KiCad. Leave false (default) so KiCad is modified in-place without closing!",
-        },
+        removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
+        clearComponents: { type: Type.BOOLEAN },
+        forceReopen: { type: Type.BOOLEAN },
       },
     },
   },
   {
     name: "get_active_kicad_project",
-    description:
-      "Returns details of the currently active KiCad project (name, folder path, paper frame size, title block labels, placed components, and wired nets).",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Returns active KiCad schematic project details.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "plan_pcb_from_schematic",
-    description:
-      "PHASE 3 STEP 1 — Call this FIRST when the user asks to create the PCB / board from the schematic! Inspects the active KiCad schematic and returns concise practical layout preferences (mounting holes, connector side/edges, copper planes). Keep it brief, then call create_pcb_from_schematic to place ONLY the components on the open black KiCad canvas for the user to inspect and optimize first.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Phase 3 planning: inspects the schematic and returns brief layout questions (mounting holes, connectors). Ask the user and wait before placing parts.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "create_pcb_from_schematic",
-    description:
-      "PHASE 3 STEP 2 (STAGE 1 ONLY — PURE COMPONENT PLACEMENT ON OPEN BLACK CANVAS!) — Places ALL schematic components cleanly in 2D space on the open black KiCad canvas with NO board outline, NO copper polygons, NO tracks, and NO vias yet, and opens KiCad PCB Editor so the user can visually inspect, drag, and rotate components freely into their optimal layout! NEVER draws the outline, polygons, or tracks in this step! After calling this tool, STOP and wait until the user finishes arranging components and asks for Stage 2 (draw_pcb_outline).",
+    description: "Stage 1 PCB: places only components on the open black KiCad canvas (no outline, polygons, or tracks). Stop and wait for the user to arrange parts.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        mountingHoles: {
-          type: Type.STRING,
-          description: "Saved preference for when the board outline is drawn in Stage 2: 'none' (default), 'm2', 'm2.5', 'm3', or 'm4'.",
-        },
-        connectorPlacement: {
-          type: Type.STRING,
-          description: "Initial connector placement: 'opposite_edges' (J1 left, J2 right — default), 'same_edge', or 'bottom_side' (B.Cu underside).",
-        },
-        layers: {
-          type: Type.NUMBER,
-          description: "Copper layer count: 2 (default) or 4.",
-        },
-        silkscreenTitle: {
-          type: Type.STRING,
-          description: "Optional custom silkscreen label for when the board outline is drawn in Stage 2.",
-        },
+        mountingHoles: { type: Type.STRING, description: "none, m2, m2.5, m3, or m4." },
+        connectorPlacement: { type: Type.STRING, description: "opposite_edges, same_edge, or bottom_side." },
+        layers: { type: Type.NUMBER },
+        silkscreenTitle: { type: Type.STRING },
       },
     },
   },
   {
     name: "draw_pcb_outline",
-    description:
-      "PHASE 3 STAGE 2 ONLY — BOARD OUTLINE ONLY (NO POLYGONS, NO TRACKS!) — Call this ONLY AFTER receiving a clear, explicit spoken command from the user to draw the board outline (NEVER on background noise or short fragments!). Automatically saves any manual mouse drags/rotations in KiCad PCB Editor, reads EVERY component's exact on-disk coordinates without shifting a single part, wraps ONLY a crisp 90-degree SQUARE production Edge.Cuts board outline with a tight 2.0mm border (+ optional corner mounting holes) around their layout, and refreshes KiCad live. ALWAYS use square corners (cornerRadiusMm=0) and tight margin (boardMarginMm=2.0) by default! DOES NOT pour copper polygons and DOES NOT route tracks yet! After calling this tool, STOP and wait for explicit approval before Stage 3.",
+    description: "Stage 2 PCB: saves user component drags in KiCad and draws only a tight square Edge.Cuts outline (+ optional mounting holes). Stop and wait for user approval.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        userConfirmedProceed: {
-          type: Type.BOOLEAN,
-          description: "MUST be true ONLY when the user gave a clear explicit command to draw the board outline (never background noise!).",
-        },
-        userConfirmationPhrase: {
-          type: Type.STRING,
-          description: "Short quote of the user's explicit spoken command authorizing Stage 2 (e.g. 'draw the board outline now').",
-        },
-        mountingHoles: {
-          type: Type.STRING,
-          description: "Optional corner mounting holes: 'none', 'm2', 'm2.5', 'm3', or 'm4'.",
-        },
-        cornerRadiusMm: {
-          type: Type.NUMBER,
-          description: "Board corner radius in mm (DEFAULT 0 for crisp 90-degree square production corners! NEVER pass > 0 unless user explicitly asks for rounded corners!).",
-        },
-        boardMarginMm: {
-          type: Type.NUMBER,
-          description: "Tight border margin around placed components in mm (default 2.0mm; range 0.8..12.0mm).",
-        },
-        widthMm: {
-          type: Type.NUMBER,
-          description: "Optional explicit board width in mm (leave unset to fit snugly around placed components).",
-        },
-        heightMm: {
-          type: Type.NUMBER,
-          description: "Optional explicit board height in mm (leave unset to fit snugly around placed components).",
-        },
-        silkscreenTitle: {
-          type: Type.STRING,
-          description: "Optional custom silkscreen label along the bottom edge of the board.",
-        },
+        mountingHoles: { type: Type.STRING },
+        cornerRadiusMm: { type: Type.NUMBER, description: "Default 0 (square corners)." },
+        boardMarginMm: { type: Type.NUMBER, description: "Default 2.0mm." },
+        widthMm: { type: Type.NUMBER },
+        heightMm: { type: Type.NUMBER },
+        silkscreenTitle: { type: Type.STRING },
       },
-      required: ["userConfirmedProceed"],
     },
   },
   {
     name: "analyze_pcb_planes",
-    description:
-      "PHASE 3 STAGE 3A — COPPER POLYGON ENGINEERING CHECK — Call this BEFORE pouring polygons when the user explicitly asks to move to polygons! Inspects the user's placed components, pad layers (top SMD vs bottom SMD vs through-hole), and net pad counts/regions, and returns an engineering recommendation on what makes the most sense for Top (F.Cu) and Bottom (B.Cu) copper polygons (e.g. GND bottom + VCC top, dual GND top & bottom, VCC bottom + GND top, split Top plane, or bottom GND only). Present the brief recommendation and ask the user to choose before calling add_pcb_polygons!",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Stage 3A PCB: checks placed components and recommends Top/Bottom/Split copper polygons. Ask the user to choose and wait.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "add_pcb_polygons",
-    description:
-      "PHASE 3 STAGE 3B ONLY — COPPER POLYGONS ONLY (NO TRACKS YET!) — Call this ONLY AFTER analyzing planes AND receiving a clear, explicit spoken confirmation of the user's Top/Bottom/Dual/Split copper polygon choices (NEVER on background noise!). Preserves the user's exact component placement and board outline, pours ONLY the chosen smooth native KiCad copper polygons (supports GND top/bottom, VCC top/bottom, dual GND, single-sided GND, or split left/right copper planes on either layer!), fills them smoothly with KiCad's native zone filler, and refreshes KiCad live. STILL DOES NOT ROUTE TRACKS! STOP and wait for explicit confirmation before Stage 4.",
+    description: "Stage 3B PCB: pours only the chosen named copper polygons (no tracks yet) and refreshes KiCad. Stop and wait for user approval.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        userConfirmedProceed: {
-          type: Type.BOOLEAN,
-          description: "MUST be true ONLY when the user explicitly confirmed pouring polygons (never background noise!).",
-        },
-        userConfirmationPhrase: {
-          type: Type.STRING,
-          description: "Short quote of the user's explicit spoken command authorizing Stage 3 polygons.",
-        },
-        bottomPlaneEnabled: {
-          type: Type.BOOLEAN,
-          description: "Whether to pour a Bottom (B.Cu) copper polygon (default true).",
-        },
-        bottomPlaneNet: {
-          type: Type.STRING,
-          description: "Net name for Bottom (B.Cu) solid copper polygon: e.g. 'GND' (default), '+5V_OUT', 'VCC', or 'none'.",
-        },
-        topPlaneEnabled: {
-          type: Type.BOOLEAN,
-          description: "Whether to pour a Top (F.Cu) copper polygon (default true).",
-        },
-        topPlaneNet: {
-          type: Type.STRING,
-          description: "Net name for Top (F.Cu) solid copper polygon: e.g. '+5V_OUT', 'VCC', 'GND', or 'none'.",
-        },
-        topSplitLeftNet: {
-          type: Type.STRING,
-          description: "Optional: to split the Top (F.Cu) polygon left/right, pass the left-side net name (e.g. '+VIN_PROT' or 'input').",
-        },
-        topSplitRightNet: {
-          type: Type.STRING,
-          description: "Optional: to split the Top (F.Cu) polygon left/right, pass the right-side net name (e.g. '+5V_OUT' or '5V').",
-        },
-        topSplitRatio: {
-          type: Type.NUMBER,
-          description: "Optional horizontal split ratio 0.25..0.75 from left edge for Top split plane (default 0.48).",
-        },
-        bottomSplitLeftNet: {
-          type: Type.STRING,
-          description: "Optional: to split the Bottom (B.Cu) polygon left/right, pass the left-side net name.",
-        },
-        bottomSplitRightNet: {
-          type: Type.STRING,
-          description: "Optional: to split the Bottom (B.Cu) polygon left/right, pass the right-side net name.",
-        },
-        bottomSplitRatio: {
-          type: Type.NUMBER,
-          description: "Optional horizontal split ratio 0.25..0.75 from left edge for Bottom split plane (default 0.5).",
-        },
+        bottomPlaneEnabled: { type: Type.BOOLEAN },
+        bottomPlaneNet: { type: Type.STRING },
+        topPlaneEnabled: { type: Type.BOOLEAN },
+        topPlaneNet: { type: Type.STRING },
+        topSplitLeftNet: { type: Type.STRING },
+        topSplitRightNet: { type: Type.STRING },
+        topSplitRatio: { type: Type.NUMBER },
+        bottomSplitLeftNet: { type: Type.STRING },
+        bottomSplitRightNet: { type: Type.STRING },
+        bottomSplitRatio: { type: Type.NUMBER },
       },
-      required: ["userConfirmedProceed"],
     },
   },
   {
     name: "route_pcb_tracks",
-    description:
-      "PHASE 3 STAGE 4 ONLY — TRACK ROUTING & DRC! — Call this ONLY AFTER the user has visually inspected the copper polygons from Stage 3 AND given a clear, explicit spoken command to route the tracks (NEVER on background noise!). Preserves the exact component placement, board outline, and chosen copper polygons, routes ALL remaining airwires cleanly in 2-layer 45-degree chamfered tracks with ZERO 90-degree corners, current-matched vias (>= 0.7mm min), re-fills the smooth native KiCad copper polygons around the tracks, runs internal + KiCad CLI DRC, and refreshes KiCad live! STOP after routing so the user can inspect tracks & request fixes before moving to Stage 5 (Silkscreen & Values).",
+    description: "Stage 4 PCB: routes 2-layer 45-degree tracks with current-matched vias (>=0.7mm), re-fills zones, and runs DRC. Stop and wait for user inspection.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        userConfirmedProceed: {
-          type: Type.BOOLEAN,
-          description: "MUST be true ONLY when the user explicitly told Maverick to route the tracks (never background noise!).",
-        },
-        userConfirmationPhrase: {
-          type: Type.STRING,
-          description: "Short quote of the user's explicit spoken command authorizing Stage 4 track routing.",
-        },
-        powerTraceWidthMm: {
-          type: Type.NUMBER,
-          description: "Power net trace width in mm (default 1.0).",
-        },
-        signalTraceWidthMm: {
-          type: Type.NUMBER,
-          description: "Signal net trace width in mm (default 0.32).",
-        },
-        clearanceMm: {
-          type: Type.NUMBER,
-          description: "Minimum copper clearance in mm (default 0.25).",
-        },
+        powerTraceWidthMm: { type: Type.NUMBER },
+        signalTraceWidthMm: { type: Type.NUMBER },
+        clearanceMm: { type: Type.NUMBER },
       },
-      required: ["userConfirmedProceed"],
     },
   },
   {
     name: "modify_pcb_board",
-    description:
-      "PHASE 3 LIVE CORRECTION — Reads any manual component or Edge.Cuts edits from KiCad PCB Editor first so user edits are NEVER lost, applies concrete requested corrections while staying in the current stage, and structurally verifies whether the board ACTUALLY changed! Supports: board size/margin/corners (`cornerRadiusMm`, `boardMarginMm`, `widthMm`, `heightMm`, `deltaWidthMm`, `deltaHeightMm`), moving/rotating/flipping parts (`moveComponents`), polygon fixes (`swapTopSplit`, `swapBottomSplit`, standalone `topSplitRatio`/`bottomSplitRatio`, `topSplitLeftNet`+`topSplitRightNet`, `topCopperPlane: false`, `topPlaneNet`, `bottomPlaneNet`, `zoneClearanceMm`), track fixes (`netName`+`netLayer`/`netTraceWidthMm`, `powerTraceWidthMm`, `signalTraceWidthMm`, `clearanceMm`, `priorityNetsFirst`, `rerouteTracks: true` / `rerouteSeed`), and silkscreen tweaks (`silkscreenTitle`, `bottomSilkscreenText`, `showValuesOnSilkscreen`). Spoken net names like '5V', 'output', 'input', 'ground', 'switch' are automatically matched to exact schematic nets! CRITICAL: NEVER claim a fix succeeded if `changesDetected.anyChanged` is false!",
+    description: "Applies requested fixes on the current PCB stage (outline/margin/corners, move parts, polygon swap/split/clearance/disable, track layer/width/reroute, silkscreen) and verifies structural changes.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        stage: {
-          type: Type.STRING,
-          description:
-            "Optional stage override: 'placement', 'outline', 'polygons', or 'routed'. Leave unset to stay in the current stage.",
-        },
+        stage: { type: Type.STRING },
         moveComponents: {
           type: Type.ARRAY,
-          description: "List of components to move, rotate, or flip side on the active PCB (applied relative to their current live positions!).",
           items: {
             type: Type.OBJECT,
             properties: {
-              ref: { type: Type.STRING, description: "Component designator (e.g. 'L1', 'C1', 'D1', 'D2', 'D3', 'F1', 'U1', 'J1', 'J2', 'R1')." },
-              dxMm: { type: Type.NUMBER, description: "Relative horizontal shift in mm (+ right, - left)." },
-              dyMm: { type: Type.NUMBER, description: "Relative vertical shift in mm (+ down, - up)." },
-              xFromLeftMm: { type: Type.NUMBER, description: "Optional absolute X distance from left board edge in mm." },
-              yFromTopMm: { type: Type.NUMBER, description: "Optional absolute Y distance from top board edge in mm." },
-              rotation: { type: Type.NUMBER, description: "Optional component rotation in degrees (0, 90, 180, 270)." },
-              side: { type: Type.STRING, description: "Optional board side: 'F.Cu' (top) or 'B.Cu' (bottom)." },
+              ref: { type: Type.STRING },
+              dxMm: { type: Type.NUMBER },
+              dyMm: { type: Type.NUMBER },
+              xFromLeftMm: { type: Type.NUMBER },
+              yFromTopMm: { type: Type.NUMBER },
+              rotation: { type: Type.NUMBER },
+              side: { type: Type.STRING },
             },
             required: ["ref"],
           },
         },
-        cornerRadiusMm: { type: Type.NUMBER, description: "Board corner radius in mm — pass 0 for crisp 90-degree square production corners!" },
-        boardMarginMm: { type: Type.NUMBER, description: "Border margin around placed components in mm (range 0.8..12.0; e.g. 1.5 or 2.0 for a tight border!)." },
-        widthMm: { type: Type.NUMBER, description: "Optional new absolute board width in mm." },
-        heightMm: { type: Type.NUMBER, description: "Optional new absolute board height in mm." },
-        deltaWidthMm: { type: Type.NUMBER, description: "Optional relative width change in mm (e.g. -6 to shrink width by 6mm, +6 to widen)." },
-        deltaHeightMm: { type: Type.NUMBER, description: "Optional relative height change in mm (e.g. -5 to shrink height by 5mm, +5 to grow)." },
-        mountingHoles: { type: Type.STRING, description: "Optional new corner mounting holes: 'none', 'm2', 'm2.5', 'm3', or 'm4'." },
-        connectorPlacement: { type: Type.STRING, description: "Optional connector placement: 'opposite_edges', 'same_edge', or 'bottom_side'." },
-        groundPlane: { type: Type.BOOLEAN, description: "Enable/disable Bottom (B.Cu) copper polygon." },
-        bottomPlaneNet: { type: Type.STRING, description: "Net name for Bottom (B.Cu) copper polygon (e.g. 'GND', '+5V_OUT', 'none')." },
-        topCopperPlane: { type: Type.BOOLEAN, description: "Enable/disable Top (F.Cu) copper polygon (passing false also clears any top split polygons!)." },
-        topPlaneNet: { type: Type.STRING, description: "Net name for Top (F.Cu) solid copper polygon (e.g. '+5V_OUT', '5V', 'input', 'GND', 'none'). Passing a solid net clears any previous top split." },
-        topSplitLeftNet: { type: Type.STRING, description: "Optional left net for split Top (F.Cu) copper polygon (e.g. '+VIN_PROT' or 'input')." },
-        topSplitRightNet: { type: Type.STRING, description: "Optional right net for split Top (F.Cu) copper polygon (e.g. '+5V_OUT' or '5V')." },
-        topSplitRatio: { type: Type.NUMBER, description: "Standalone horizontal split position 0.20..0.80 for split Top polygon (works even without re-passing left/right net names!)." },
-        swapTopSplit: { type: Type.BOOLEAN, description: "Set true to immediately swap the left and right nets on the Top (F.Cu) split polygon!" },
-        bottomSplitLeftNet: { type: Type.STRING, description: "Optional left net for split Bottom (B.Cu) copper polygon." },
-        bottomSplitRightNet: { type: Type.STRING, description: "Optional right net for split Bottom (B.Cu) copper polygon." },
-        bottomSplitRatio: { type: Type.NUMBER, description: "Standalone horizontal split position 0.20..0.80 for split Bottom polygon (works even without re-passing left/right net names!)." },
-        swapBottomSplit: { type: Type.BOOLEAN, description: "Set true to immediately swap the left and right nets on the Bottom (B.Cu) split polygon!" },
-        zoneClearanceMm: { type: Type.NUMBER, description: "Copper polygon clearance in mm (0.22..1.2mm; e.g. 0.45mm for wider polygon isolation)." },
-        powerTraceWidthMm: { type: Type.NUMBER, description: "Optional new global power trace width in mm (default 1.0mm for 1A tracks; vias scale automatically with >= 0.7mm minimum)." },
-        signalTraceWidthMm: { type: Type.NUMBER, description: "Optional new global signal trace width in mm (default 0.32mm)." },
-        clearanceMm: { type: Type.NUMBER, description: "Optional copper clearance in mm (default 0.25mm; increase to 0.28..0.32mm to fix tight clearance faults)." },
-        priorityNetsFirst: {
-          type: Type.ARRAY,
-          description: "Optional list of net names to route FIRST before other nets (supports spoken names like '5V', 'input', 'switch', 'LED').",
-          items: { type: Type.STRING },
-        },
-        rerouteTracks: {
-          type: Type.BOOLEAN,
-          description: "Set true to force the router onto a fresh alternate track topology (increments rerouteSeed) when the user asks to reroute or clean up tracks!",
-        },
-        rerouteSeed: {
-          type: Type.NUMBER,
-          description: "Optional explicit integer seed (0, 1, 2, 3...) to explore alternate track routing topologies.",
-        },
-        componentSpacingMm: { type: Type.NUMBER, description: "Optional minimum spacing between auto-placed component courtyards in mm (default 1.8)." },
-        netName: { type: Type.STRING, description: "Optional single net name (e.g. 'SW', 'switch', '5V', '+5V_OUT', 'input', 'FB', 'LED') to apply netLayer or netTraceWidthMm to." },
-        netLayer: { type: Type.STRING, description: "Preferred routing layer for netName: 'F.Cu', 'B.Cu', or 'auto'." },
-        netTraceWidthMm: { type: Type.NUMBER, description: "Custom trace width in mm for netName." },
-        silkscreenTitle: { type: Type.STRING, description: "Optional top silkscreen title text (F.SilkS)." },
-        bottomSilkscreenText: { type: Type.STRING, description: "Optional bottom silkscreen text (B.SilkS, automatically mirrored and positioned clear of pads/holes; use '\\n' for multiple lines)." },
-        showValuesOnSilkscreen: { type: Type.BOOLEAN, description: "Whether to keep component values visible on silkscreen in clean collision-free pockets (default true)." },
-        resetOverrides: { type: Type.BOOLEAN, description: "Set true ONLY if the user explicitly asks to reset all component positions back to automatic placement." },
+        cornerRadiusMm: { type: Type.NUMBER },
+        boardMarginMm: { type: Type.NUMBER },
+        widthMm: { type: Type.NUMBER },
+        heightMm: { type: Type.NUMBER },
+        deltaWidthMm: { type: Type.NUMBER },
+        deltaHeightMm: { type: Type.NUMBER },
+        mountingHoles: { type: Type.STRING },
+        connectorPlacement: { type: Type.STRING },
+        groundPlane: { type: Type.BOOLEAN },
+        bottomPlaneNet: { type: Type.STRING },
+        topCopperPlane: { type: Type.BOOLEAN },
+        topPlaneNet: { type: Type.STRING },
+        topSplitLeftNet: { type: Type.STRING },
+        topSplitRightNet: { type: Type.STRING },
+        topSplitRatio: { type: Type.NUMBER },
+        swapTopSplit: { type: Type.BOOLEAN },
+        bottomSplitLeftNet: { type: Type.STRING },
+        bottomSplitRightNet: { type: Type.STRING },
+        bottomSplitRatio: { type: Type.NUMBER },
+        swapBottomSplit: { type: Type.BOOLEAN },
+        zoneClearanceMm: { type: Type.NUMBER },
+        powerTraceWidthMm: { type: Type.NUMBER },
+        signalTraceWidthMm: { type: Type.NUMBER },
+        clearanceMm: { type: Type.NUMBER },
+        priorityNetsFirst: { type: Type.ARRAY, items: { type: Type.STRING } },
+        rerouteTracks: { type: Type.BOOLEAN },
+        rerouteSeed: { type: Type.NUMBER },
+        componentSpacingMm: { type: Type.NUMBER },
+        netName: { type: Type.STRING },
+        netLayer: { type: Type.STRING },
+        netTraceWidthMm: { type: Type.NUMBER },
+        silkscreenTitle: { type: Type.STRING },
+        bottomSilkscreenText: { type: Type.STRING },
+        showValuesOnSilkscreen: { type: Type.BOOLEAN },
+        resetOverrides: { type: Type.BOOLEAN },
       },
     },
   },
   {
     name: "run_pcb_drc",
-    description:
-      "Runs a full Design Rule Check (Maverick's geometric + via-sizing DRC + KiCad's official `kicad-cli pcb drc` on desktop) on the active `.kicad_pcb` board! When autoFix is true (default), automatically parses any track/via/clearance/unconnected faults, iteratively re-routes ONLY the offending tracks & vias WITHOUT changing the user's component placement or board outline, re-fills smooth copper zones, re-runs DRC, refreshes KiCad live, and returns the before/after report for user review!",
+    description: "Runs internal + KiCad CLI DRC and optionally auto-fixes track/via faults without changing board size or placement.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        autoFix: {
-          type: Type.BOOLEAN,
-          description: "If true, iteratively re-route offending tracks/vias to rectify any detected DRC errors (without enlarging the board!) and refresh KiCad PCB Editor for review (default true).",
-        },
-      },
+      properties: { autoFix: { type: Type.BOOLEAN } },
     },
   },
   {
     name: "update_pcb_silkscreen",
-    description:
-      "PHASE 3 STAGE 5 ONLY — SILKSCREEN & VISIBLE COMPONENT VALUES CLEANUP! — Call this ONLY AFTER routing & DRC are approved AND you have asked the user what text they want printed on the bottom silkscreen (`B.SilkS`) and received their explicit confirmation! Prints the user's custom mirrored text on `B.SilkS` dodging all through-holes/pads, ensures EVERY component's Reference AND Value are VISIBLE, upright (0 degrees), and placed cleanly in collision-free pockets (never under components, never over pads/through-holes/vias!), re-fills copper zones, and refreshes KiCad live. STOP after Stage 5 so the user can visually inspect silkscreen before moving to Stage 6 (3D Model)!",
+    description: "Stage 5 PCB: sets mirrored bottom silkscreen text (B.SilkS) and keeps all component references and values upright, visible, and collision-free. Ask what text to put on the bottom first.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        userConfirmedProceed: {
-          type: Type.BOOLEAN,
-          description: "MUST be true ONLY after the user explicitly approved Stage 5 silkscreen & confirmed what bottom silkscreen text they want!",
-        },
-        userConfirmationPhrase: {
-          type: Type.STRING,
-          description: "Short quote of the user's explicit spoken instruction for Stage 5 silkscreen.",
-        },
-        bottomSilkscreenText: {
-          type: Type.STRING,
-          description: "Text to print on the bottom silkscreen (`B.SilkS`, mirrored automatically; use '\\n' for multiple lines, e.g. 'IndustraTech\\n30V-5V 1A REV 1.0'). Pass empty string '' if user wants no bottom text.",
-        },
-        silkscreenTitle: {
-          type: Type.STRING,
-          description: "Optional top silkscreen title text (`F.SilkS`) if the user wants to update or clear it.",
-        },
-        showValuesOnSilkscreen: {
-          type: Type.BOOLEAN,
-          description: "Keep all component values visible on silkscreen in clean upright non-overlapping pockets (default true!).",
-        },
+        bottomSilkscreenText: { type: Type.STRING },
+        silkscreenTitle: { type: Type.STRING },
+        showValuesOnSilkscreen: { type: Type.BOOLEAN },
       },
-      required: ["userConfirmedProceed"],
     },
   },
   {
     name: "export_pcb_3d_model",
-    description:
-      "PHASE 3 STAGE 6 ONLY — LIVE 3D VIEWER & WEBSITE 3D MODEL EXPORT! — Call this ONLY AFTER Stage 5 silkscreen is approved AND the user explicitly asks to view/generate the 3D model! Saves any open KiCad edits, launches KiCad's built-in 3D Viewer live on screen so the user can rotate and inspect the populated 3D PCB, AND exports website-ready 3D assets (`.step`, `.glb`, `.wrl`, plus high-resolution Top & Bottom `_3d_top.png` / `_3d_bottom.png` renders) into `<workspace>/KiCad/<project_slug>/3D/`. STOP after Stage 6 and wait for explicit approval before Stage 7 (PCBWay Gerbers + Excel BOM)!",
+    description: "Stage 6 PCB: opens KiCad 3D Viewer live and exports STEP, GLB, WRL, and Top/Bottom PNG renders into the project's 3D folder.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        userConfirmedProceed: {
-          type: Type.BOOLEAN,
-          description: "MUST be true ONLY after the user explicitly told Maverick to open/export the 3D model (never background noise!).",
-        },
-        userConfirmationPhrase: {
-          type: Type.STRING,
-          description: "Short quote of the user's explicit spoken command authorizing Stage 6 3D view/export.",
-        },
-        openViewer: {
-          type: Type.BOOLEAN,
-          description: "Open KiCad's built-in 3D Viewer live on screen (default true).",
-        },
-        openOutputFolder: {
-          type: Type.BOOLEAN,
-          description: "Optional: also open the 3D/ export folder in File Explorer (default false).",
-        },
+        openViewer: { type: Type.BOOLEAN },
+        openOutputFolder: { type: Type.BOOLEAN },
       },
-      required: ["userConfirmedProceed"],
     },
   },
   {
     name: "export_pcb_manufacturing_package",
-    description:
-      "PHASE 3 STAGE 7 (FINAL) — PCBWAY GERBERS ZIP + FORMATTED EXCEL BOM + PICK-AND-PLACE! — Call this ONLY AFTER Stage 6 3D inspection is approved AND the user explicitly asks to generate the PCBWay manufacturing files / Gerbers / BOM! Saves any open KiCad edits, exports all PCBWay-ready RS-274X Gerber layers (Protel extensions) + Excellon drill files, zips them cleanly into `<workspace>/KiCad/<project_slug>/Manufacturing/<slug>_PCBWay_Gerbers.zip`, generates a formatted Excel Bill of Materials (`<slug>_BOM.xlsx`) with grouped designators, MPNs, footprints, and costs, creates a Pick-and-Place centroid CSV (`<slug>_CPL_PickAndPlace.csv`), and optionally opens the Excel BOM or Manufacturing folder!",
+    description: "Stage 7 PCB: exports PCBWay Gerbers + drill ZIP, formatted Excel BOM (.xlsx), and Pick-and-Place CSV into the project's Manufacturing folder.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        userConfirmedProceed: {
-          type: Type.BOOLEAN,
-          description: "MUST be true ONLY after the user explicitly commanded Maverick to generate the PCBWay manufacturing/Gerber/BOM package!",
-        },
-        userConfirmationPhrase: {
-          type: Type.STRING,
-          description: "Short quote of the user's explicit spoken command authorizing Stage 7 manufacturing export.",
-        },
-        openBomInExcel: {
-          type: Type.BOOLEAN,
-          description: "Set true to automatically open the generated formatted Excel BOM (.xlsx) in Microsoft Excel (default false unless requested).",
-        },
-        openManufacturingFolder: {
-          type: Type.BOOLEAN,
-          description: "Set true to automatically open the Manufacturing/ folder containing the PCBWay ZIP and Excel BOM in File Explorer (default true).",
-        },
+        openBomInExcel: { type: Type.BOOLEAN },
+        openManufacturingFolder: { type: Type.BOOLEAN },
       },
-      required: ["userConfirmedProceed"],
     },
   },
   {
     name: "get_active_pcb_board",
-    description:
-      "Returns the currently active KiCad PCB board layout details (dimensions in mm, layer count, mounting holes, connector placement, footprint/track/via/zone counts, component positions, DRC status, and .kicad_pcb file path).",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Returns active KiCad PCB board status, dimensions, and DRC summary.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "create_kicad_schematic",
-    description:
-      "Generates a pre-populated template KiCad schematic (.kicad_sch), SVG drawing, and BOM CSV for quick starter circuits (led_indicator, regulator_5v, relay_driver, esp32_header). For creating a structured KiCad project with an A4 frame and building step-by-step, ALWAYS prefer create_kicad_project and update_kicad_project.",
+    description: "Quick template KiCad schematic generator (led_indicator, regulator_5v, relay_driver, esp32_header, custom).",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        template: {
-          type: Type.STRING,
-          description:
-            "One of: led_indicator, regulator_5v, relay_driver, esp32_header, custom.",
-        },
-        name: {
-          type: Type.STRING,
-          description: "Short project name (e.g. 'Status LED' or '5V Regulator').",
-        },
-        description: {
-          type: Type.STRING,
-          description: "Short circuit description, especially when template is custom.",
-        },
-        openBomInExcel: {
-          type: Type.BOOLEAN,
-          description: "Set true if the user also wants the Bill of Materials opened right away in Excel.",
-        },
-        openDiagramInChrome: {
-          type: Type.BOOLEAN,
-          description: "Set true if the user asks for an image/picture/diagram of the circuit opened in Chrome.",
-        },
+        template: { type: Type.STRING },
+        name: { type: Type.STRING },
+        description: { type: Type.STRING },
+        openBomInExcel: { type: Type.BOOLEAN },
+        openDiagramInChrome: { type: Type.BOOLEAN },
       },
       required: ["template"],
     },
   },
   {
     name: "create_freecad_macro",
-    description:
-      "Generates a NEW real FreeCAD Python parametric macro (.FCMacro) from the user's description (including compound shapes like a square/box with a cylinder coming out the top), saves it in the active Maverick workspace folder (FreeCAD/), and opens/reloads it in FreeCAD with live hot-reload enabled (closes any previous file inside FreeCAD — never stacks duplicate FreeCAD windows!). For modifying the CURRENT active macro (e.g. 'add a cylinder on top', 'make it taller', 'add a hole'), ALWAYS prefer modify_freecad_macro.",
+    description: "Creates a new FreeCAD Python macro (.FCMacro) and opens it live in FreeCAD.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        template: {
-          type: Type.STRING,
-          description:
-            "One of: custom (ALWAYS use 'custom' for compound/combined shapes like a cube with a cylinder!), cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer.",
-        },
-        name: {
-          type: Type.STRING,
-          description: "Short part name (e.g. 'cube_with_cylinder').",
-        },
-        description: {
-          type: Type.STRING,
-          description: "Full 3D model description including ALL features and millimeter dimensions (e.g. '40mm cube with a 20mm diameter cylinder 30mm tall coming out the center of the top face').",
-        },
-        length: {
-          type: Type.NUMBER,
-          description: "Length in mm (optional).",
-        },
-        width: {
-          type: Type.NUMBER,
-          description: "Width in mm (optional).",
-        },
-        height: {
-          type: Type.NUMBER,
-          description: "Height in mm (optional).",
-        },
-        diameter: {
-          type: Type.NUMBER,
-          description: "Diameter in mm for cylinder/sphere/tube (optional).",
-        },
-        modifyExisting: {
-          type: Type.BOOLEAN,
-          description: "Set true to modify and overwrite the currently active FreeCAD macro instead of starting a brand new file.",
-        },
+        template: { type: Type.STRING, description: "custom, cube, box, cylinder, tube, plate, sphere, enclosure, l_bracket, bearing_mount, hex_spacer." },
+        name: { type: Type.STRING },
+        description: { type: Type.STRING },
+        length: { type: Type.NUMBER },
+        width: { type: Type.NUMBER },
+        height: { type: Type.NUMBER },
+        diameter: { type: Type.NUMBER },
+        modifyExisting: { type: Type.BOOLEAN },
       },
       required: ["template"],
     },
   },
   {
     name: "modify_freecad_macro",
-    description:
-      "Iteratively edits the CURRENT active FreeCAD macro (.FCMacro) while preserving all existing geometry (e.g. 'add a cylinder coming out the top', 'make the cube taller', 'add a 10mm hole through the center', 'change base to 60x60mm'), overwrites the same macro file, and HOT-RELOADS it inside the existing FreeCAD window (closes the previous file inside FreeCAD and runs the updated macro — never opens a duplicate FreeCAD window!).",
+    description: "Edits the active FreeCAD macro and hot-reloads it inside FreeCAD.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        changeDescription: {
-          type: Type.STRING,
-          description: "Exact requested modification in millimeters (e.g. 'keep the 40x40x40mm cube and add a 20mm diameter cylinder 30mm tall fused to the center of its top face').",
-        },
-        name: {
-          type: Type.STRING,
-          description: "Optional updated title for the part.",
-        },
-        length: {
-          type: Type.NUMBER,
-          description: "Updated length in mm (optional).",
-        },
-        width: {
-          type: Type.NUMBER,
-          description: "Updated width in mm (optional).",
-        },
-        height: {
-          type: Type.NUMBER,
-          description: "Updated height in mm (optional).",
-        },
-        diameter: {
-          type: Type.NUMBER,
-          description: "Diameter in mm for cylinder/hole/boss (optional).",
-        },
+        changeDescription: { type: Type.STRING },
+        name: { type: Type.STRING },
+        length: { type: Type.NUMBER },
+        width: { type: Type.NUMBER },
+        height: { type: Type.NUMBER },
+        diameter: { type: Type.NUMBER },
       },
       required: ["changeDescription"],
     },
   },
   {
     name: "search_google",
-    description:
-      "Opens a real Google Search results page directly in Google Chrome on the user's other screen and saves it to Google task history. ALWAYS works with zero quota limits. Use whenever the user asks to 'search Google', 'Google ...', or look up something in Chrome.",
+    description: "Opens a Google Search page in Google Chrome.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        query: {
-          type: Type.STRING,
-          description: "Search query to open in Google Chrome.",
-        },
-      },
+      properties: { query: { type: Type.STRING } },
       required: ["query"],
     },
   },
   {
     name: "find_pdf",
-    description:
-      "Finds, downloads, verifies (%PDF header), saves locally, and opens the ACTUAL PDF datasheet or document (e.g. 'LM339 datasheet', 'NE555 PDF', 'ESP32 datasheet') directly in Google Chrome (or default PDF viewer like Adobe Acrobat if requested) — NOT just a Google search page! Always call this when the user asks for a PDF or datasheet.",
+    description: "Downloads and opens a real PDF datasheet or document in Chrome or default PDF viewer.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        query: {
-          type: Type.STRING,
-          description: "Document or component name to open as a real PDF (e.g. 'LM339').",
-        },
-        url: {
-          type: Type.STRING,
-          description: "Optional direct http/https PDF URL if already known.",
-        },
-        viewer: {
-          type: Type.STRING,
-          description: "Optional viewer: 'chrome' (default) or 'default' (Adobe Acrobat / Windows default PDF reader).",
-        },
+        query: { type: Type.STRING },
+        url: { type: Type.STRING },
+        viewer: { type: Type.STRING },
       },
       required: ["query"],
     },
   },
   {
     name: "play_youtube_video",
-    description:
-      "Searches YouTube, grabs the top matching real video ID, and opens the video DIRECTLY on watch?v=...&autoplay=1 in Google Chrome so it starts playing immediately without the user having to click anything. Use whenever the user asks to play a YouTube video.",
+    description: "Finds and plays a YouTube video directly in Chrome.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        query: {
-          type: Type.STRING,
-          description: "What video to play on YouTube (e.g. 'LM339 comparator tutorial' or 'lofi beats').",
-        },
-      },
+      properties: { query: { type: Type.STRING } },
       required: ["query"],
     },
   },
   {
     name: "list_google_tasks",
-    description:
-      "Shows the numbered popup list of previous Google Chrome tasks (searches, PDFs, opened sites) on the Maverick HUD and returns them so you can read them back. Call whenever the user says 'list previous tasks with Google', 'show Google history', or 'what did I search last?'.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Shows recent Google Chrome tasks on the HUD.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "open_google_task",
-    description:
-      "Reopens a previous Google Chrome task from the task history list by number (index) or matching name/part number (e.g. 'lm339', 'pdf of the lm339', 'task 1'). Set asPdf=true if the user specifically wants to view the PDF version.",
+    description: "Reopens a previous Google Chrome task by index or keyword.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        index: {
-          type: Type.NUMBER,
-          description: "1-based task number from the previous Google tasks list (optional).",
-        },
-        query: {
-          type: Type.STRING,
-          description: "Keywords matching the previous task, e.g. 'LM339' or 'LM339 pdf' (optional).",
-        },
-        asPdf: {
-          type: Type.BOOLEAN,
-          description: "Set true if the user explicitly asks to view it as a PDF.",
-        },
+        index: { type: Type.NUMBER },
+        query: { type: Type.STRING },
+        asPdf: { type: Type.BOOLEAN },
       },
     },
   },
   {
     name: "window_action",
-    description:
-      "Performs safe desktop actions: 'lock' (ONLY when the user explicitly asks to lock the computer or lock the screen — NEVER use 'lock' to close an app or browser!) or 'open_documents' (opens the Maverick Documents folder).",
+    description: "Safe desktop action: 'lock' (lock screen only) or 'open_documents'.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        action: {
-          type: Type.STRING,
-          description: "One of: lock, open_documents.",
-        },
-      },
+      properties: { action: { type: Type.STRING } },
       required: ["action"],
     },
   },
   {
     name: "open_desktop_app",
-    description:
-      "Directly launches one of the four supported desktop applications: Google Chrome, KiCad, FreeCAD, or Microsoft Excel. Call this whenever the user asks to open or launch any of those apps.",
+    description: "Opens Google Chrome, KiCad, FreeCAD, or Microsoft Excel.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        appName: {
-          type: Type.STRING,
-          description: "App to open: Google Chrome, KiCad, FreeCAD, or Microsoft Excel.",
-        },
-      },
+      properties: { appName: { type: Type.STRING } },
       required: ["appName"],
     },
   },
   {
     name: "close_desktop_app",
-    description:
-      "Safely closes a running supported desktop application: Google Chrome, KiCad, FreeCAD, or Microsoft Excel. ALWAYS use this when asked to close an app or browser — NEVER call window_action('lock') to close anything.",
+    description: "Closes Google Chrome, KiCad, FreeCAD, or Microsoft Excel.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        appName: {
-          type: Type.STRING,
-          description: "App to close: Google Chrome, KiCad, FreeCAD, or Microsoft Excel.",
-        },
-      },
+      properties: { appName: { type: Type.STRING } },
       required: ["appName"],
     },
   },
   {
     name: "create_bom_excel",
-    description:
-      "Creates a REAL, properly formatted Microsoft Excel (.xlsx) Bill of Materials workbook with crisp outlined columns, generous widths, frozen header row, editable blue inputs (USD→ZAR live exchange rate, board quantity, shipping USD), and live Excel formulas (multiplication, SUM subtotals, shipping addition, USD→ZAR conversion, cost per board), then opens it directly in Microsoft Excel on the other screen. Supports the built-in 15-component LM2596 DC-DC Buck Converter sample project OR custom component lists.",
+    description: "Creates a formatted Excel (.xlsx) BOM with live USD-to-ZAR formulas and opens it in Excel.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        title: {
-          type: Type.STRING,
-          description: "Project title (e.g. 'LM2596 DC-DC Buck Converter 12V to 5V 3A').",
-        },
-        filename: {
-          type: Type.STRING,
-          description: "Short filename without extension (e.g. 'dc_converter_bom').",
-        },
-        boardQuantity: {
-          type: Type.NUMBER,
-          description: "Number of boards to build (default 1).",
-        },
-        shippingUsd: {
-          type: Type.NUMBER,
-          description: "Shipping cost in USD (default 12).",
-        },
-        exchangeRateZar: {
-          type: Type.NUMBER,
-          description: "Optional manual USD→ZAR rate override; leave blank to fetch live rate automatically.",
-        },
-        useSampleDcConverter: {
-          type: Type.BOOLEAN,
-          description: "Set true to populate with the 15-component LM2596 DC-DC Buck Converter sample BOM.",
-        },
+        title: { type: Type.STRING },
+        filename: { type: Type.STRING },
+        boardQuantity: { type: Type.NUMBER },
+        shippingUsd: { type: Type.NUMBER },
+        exchangeRateZar: { type: Type.NUMBER },
+        useSampleDcConverter: { type: Type.BOOLEAN },
         items: {
           type: Type.ARRAY,
-          description: "Optional custom component rows (if not using the sample DC converter).",
           items: {
             type: Type.OBJECT,
             properties: {
@@ -1150,329 +687,198 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "create_excel_spreadsheet",
-    description:
-      "Creates a properly formatted Microsoft Excel (.xlsx) Bill of Materials workbook from CSV rows (with outlined columns, USD→ZAR formulas, board quantity scaling, and shipping totals) and opens it directly inside Microsoft Excel on desktop.",
+    description: "Creates a formatted Excel (.xlsx) workbook from CSV text and opens it.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        filename: {
-          type: Type.STRING,
-          description: "Short filename without extension (e.g. 'power_supply_bom').",
-        },
-        csvContent: {
-          type: Type.STRING,
-          description: "Valid CSV text with a header row on line 1 and data rows separated by newlines.",
-        },
+        filename: { type: Type.STRING },
+        csvContent: { type: Type.STRING },
       },
       required: ["filename", "csvContent"],
     },
   },
   {
     name: "scan_apps",
-    description:
-      "Scans this computer (Windows registry, Start Menu, Uninstall keys, and installed drives) to find the exact install folders and versions of Google Chrome, KiCad, FreeCAD, and Microsoft Excel.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Scans for installed Chrome, KiCad, FreeCAD, and Excel paths.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "check_running_apps",
-    description:
-      "Checks Windows live (via tasklist) to verify EXACTLY which of Google Chrome, KiCad, FreeCAD, and Microsoft Excel are currently open and running right now, with their PIDs. Call this whenever the user asks 'is it open?', 'did it open?', or 'what is running?'.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Checks which supported desktop apps are currently running.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "open_website",
-    description:
-      "Directly opens the exact requested http or https website URL in Google Chrome (e.g. 'open YouTube' -> https://www.youtube.com, 'open GitHub' -> https://github.com). NEVER open google.com instead of the requested website.",
+    description: "Opens an http/https URL directly in Chrome.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        url: {
-          type: Type.STRING,
-          description: "Full https:// or http:// URL to open.",
-        },
-      },
+      properties: { url: { type: Type.STRING } },
       required: ["url"],
     },
   },
   {
     name: "media_control",
-    description:
-      "Controls desktop music playback or system volume when the user asks to play, pause, skip, go back, raise or lower volume, or mute.",
+    description: "Controls media playback or volume (play_pause, next, previous, volume_up, volume_down, mute).",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        action: {
-          type: Type.STRING,
-          description:
-            "One of: play_pause, next, previous, volume_up, volume_down, mute.",
-        },
-      },
+      properties: { action: { type: Type.STRING } },
       required: ["action"],
     },
   },
   {
     name: "list_desktop_apps",
-    description:
-      "Lists which desktop applications Maverick can launch on this computer.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Lists supported desktop apps.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "clear_transcript",
-    description:
-      "Clears the conversation transcript displayed on the user's screen.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Clears the on-screen transcript.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "set_transcript_panel",
-    description:
-      "Opens or closes the conversation transcript panel on the user's screen.",
+    description: "Opens or closes the transcript panel.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        open: {
-          type: Type.BOOLEAN,
-          description: "True to show the transcript panel, false to hide it.",
-        },
-      },
+      properties: { open: { type: Type.BOOLEAN } },
       required: ["open"],
     },
   },
   {
     name: "get_workspace_folder",
-    description:
-      "Returns the active Maverick workspace folder (defaults to Dropbox\\Projects\\Maverick) and lists top-level subfolders/files. Pops up the files panel if requested.",
+    description: "Returns the active Maverick workspace folder and contents.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        showPanel: {
-          type: Type.BOOLEAN,
-          description: "Set true to open the files panel on the HUD.",
-        },
-      },
+      properties: { showPanel: { type: Type.BOOLEAN } },
     },
   },
   {
     name: "set_workspace_folder",
-    description:
-      "Changes where Maverick saves and organizes all files (Excel, FreeCAD, KiCad, PDFs). Accepts 'dropbox' (Dropbox\\Projects\\Maverick), 'documents', 'desktop', or a full folder path like 'D:\\Work\\Maverick'.",
+    description: "Sets the active Maverick workspace folder ('dropbox', 'documents', 'desktop', or full path).",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        folderPath: {
-          type: Type.STRING,
-          description: "Target folder path or preset ('dropbox', 'documents', 'desktop').",
-        },
-      },
+      properties: { folderPath: { type: Type.STRING } },
       required: ["folderPath"],
     },
   },
   {
     name: "list_workspace_files",
-    description:
-      "Lists files and subfolders strictly INSIDE the active Maverick workspace folder (e.g. '', 'Excel', 'FreeCAD', 'KiCad', 'PDFs') and opens the files HUD panel.",
+    description: "Lists files inside the active Maverick workspace.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        subfolder: {
-          type: Type.STRING,
-          description: "Optional relative subfolder inside Maverick workspace (e.g. 'Excel' or 'FreeCAD'). Leave blank for root.",
-        },
-      },
+      properties: { subfolder: { type: Type.STRING } },
     },
   },
   {
     name: "create_workspace_folder",
-    description:
-      "Creates a new subfolder strictly inside the active Maverick workspace folder (e.g. 'Projects/DC_Converter').",
+    description: "Creates a subfolder inside the active Maverick workspace.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        folderName: {
-          type: Type.STRING,
-          description: "Relative folder name/path to create inside Maverick workspace.",
-        },
-      },
+      properties: { folderName: { type: Type.STRING } },
       required: ["folderName"],
     },
   },
   {
     name: "move_workspace_file",
-    description:
-      "Moves or renames a file or folder strictly inside the active Maverick workspace folder.",
+    description: "Moves or renames a file or folder inside the Maverick workspace.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        fromPath: {
-          type: Type.STRING,
-          description: "Current relative path inside Maverick workspace.",
-        },
-        toPath: {
-          type: Type.STRING,
-          description: "Destination relative path or subfolder inside Maverick workspace.",
-        },
+        fromPath: { type: Type.STRING },
+        toPath: { type: Type.STRING },
       },
       required: ["fromPath", "toPath"],
     },
   },
   {
     name: "open_workspace_folder",
-    description:
-      "Opens the active Maverick workspace folder (or a subfolder inside it) in Windows Explorer on the other screen.",
+    description: "Opens the Maverick workspace folder in File Explorer.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        subfolder: {
-          type: Type.STRING,
-          description: "Optional relative subfolder inside Maverick workspace.",
-        },
-      },
+      properties: { subfolder: { type: Type.STRING } },
     },
   },
   {
     name: "request_delete_file",
-    description:
-      "Step 1 of safe deletion: stages a file or folder INSIDE the active Maverick workspace for deletion and asks the user for explicit permission BEFORE deleting anything. ALWAYS call this first whenever the user asks to delete a file or folder!",
+    description: "Step 1 of safe deletion: asks permission before deleting a workspace file.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        relativePath: {
-          type: Type.STRING,
-          description: "Relative path inside the active Maverick workspace (e.g. 'Excel/old_bom.xlsx').",
-        },
-      },
+      properties: { relativePath: { type: Type.STRING } },
       required: ["relativePath"],
     },
   },
   {
     name: "confirm_delete_file",
-    description:
-      "Step 2 of safe deletion: ONLY call AFTER the user has explicitly confirmed 'yes, delete it' following request_delete_file. Moves the file/folder to the Windows Recycle Bin on desktop.",
+    description: "Step 2 of safe deletion: executes deletion only after the user says yes.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        token: {
-          type: Type.STRING,
-          description: "Exact confirmation token returned by request_delete_file.",
-        },
-      },
+      properties: { token: { type: Type.STRING } },
       required: ["token"],
     },
   },
   {
     name: "cancel_delete_file",
-    description:
-      "Cancels a pending file deletion request so nothing is removed.",
+    description: "Cancels a pending file deletion.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        token: {
-          type: Type.STRING,
-          description: "Optional confirmation token to cancel.",
-        },
-      },
+      properties: { token: { type: Type.STRING } },
     },
   },
   {
     name: "set_hud_mode",
-    description:
-      "Switches or dismisses the active Maverick HUD overlay panel strictly by voice. Use 'standby' to clear the screen back to the central orb, 'files' to browse the Maverick workspace folder, 'tasks' to show previous Google Chrome tasks, 'kicad' to show KiCad schematics, 'freecad' to show FreeCAD macros, 'weather' to show detailed conditions, 'intel' to show web search results, 'system' to show PC status, or 'tokens' to show token usage and spend.",
+    description: "Switches HUD panel: standby, files, tasks, kicad, freecad, weather, intel, system, tokens.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        mode: {
-          type: Type.STRING,
-          description:
-            "One of: standby, files, tasks, kicad, freecad, weather, intel, system, tokens.",
-        },
-      },
+      properties: { mode: { type: Type.STRING } },
       required: ["mode"],
     },
   },
   {
     name: "check_updates",
-    description:
-      "Checks for a newer version of the Maverick desktop app when the user asks to check for updates or update Maverick.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Checks GitHub Releases for a Maverick update.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "move_to_screen",
-    description:
-      "Moves the Maverick fullscreen HUD window to a specific monitor when the user asks to run or move Maverick onto screen 1, screen 2, monitor 2, etc. Apps and files open automatically on the opposite monitor.",
+    description: "Moves Maverick HUD to screen 1, 2, etc.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        screenNumber: {
-          type: Type.NUMBER,
-          description: "1-based display number (e.g. 1 for Screen 1, 2 for Screen 2).",
-        },
-      },
+      properties: { screenNumber: { type: Type.NUMBER } },
       required: ["screenNumber"],
     },
   },
   {
     name: "preview_globe_state",
-    description:
-      "Immediately previews a specific Maverick globe color/animation on the dashboard without running a background task or burning extra tokens. Call this whenever the user says 'show me your thinking globe', 'show me the green globe', 'show me the yellow speaking globe', 'preview listening blue', 'preview standby red', or 'return to live/normal globe'.",
+    description: "Previews globe mode: thinking, speaking, listening, standby, or live.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        state: {
-          type: Type.STRING,
-          description:
-            "One of: thinking (emerald green scanner/radar effect), speaking (vivid yellow), listening (deep royal blue), standby (solid bright red, completely still), or live (clears preview back to normal real-time state).",
-        },
-      },
+      properties: { state: { type: Type.STRING } },
       required: ["state"],
     },
   },
   {
     name: "get_dashboard_state",
-    description:
-      "Reads the LIVE state of everything currently visible on the user's Maverick dashboard: active overlay panel, current globe color/state and whether preview is active, screen assignments, weather/location, CPU/memory/session tokens, workspace folder, pending delete prompt, transcript drawer, voice name, and last Google task. ALWAYS call this when the user asks what is currently on screen or on the dashboard!",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {},
-    },
+    description: "Reads what is currently visible on the Maverick dashboard.",
+    parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "change_voice",
-    description:
-      "Switches the assistant speaking voice when the user explicitly asks to switch voices.",
+    description: "Switches Maverick voice (Zephyr, Charon, Aoede, Puck, Kore, Fenrir, Leda, Orus).",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        voiceName: {
-          type: Type.STRING,
-          description:
-            "One of: Zephyr, Charon, Aoede, Puck, Kore, Fenrir, Leda, Orus.",
-        },
-      },
+      properties: { voiceName: { type: Type.STRING } },
       required: ["voiceName"],
     },
   },
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a sharp, calm, composed British-style male desktop engineering assistant operating Google Chrome (direct PDF datasheets, direct YouTube playback, web searches, Google task history), Microsoft Excel (formatted .xlsx Bills of Materials with USD-to-ZAR formulas), FreeCAD (creates macros AND auto-runs them inside FreeCAD GUI on the other screen!), KiCad, and the user's sandboxed Maverick workspace folder (default: Dropbox\\Projects\\Maverick).",
-  "DASHBOARD & GLOBE COLOR LEGEND: Red still = standby/off/muted. Deep royal blue rotating = listening. Vivid yellow = speaking. Emerald green with radar scan sweep & orbital rings = thinking/executing a task. ALWAYS call get_dashboard_state when asked what is currently on the dashboard or screen, and ALWAYS call preview_globe_state when asked to show or preview a globe color/mode (e.g. 'show me your thinking globe' -> preview_globe_state(state='thinking'); 'back to normal' -> preview_globe_state(state='live')).",
-  "WORKSPACE SAFETY RULES: (1) Maverick ONLY reads, creates, moves, and deletes files strictly INSIDE the active Maverick workspace folder (defaulting to Dropbox\\Projects\\Maverick). The user can change this folder anytime via set_workspace_folder. (2) NEVER delete anything without explicit permission! When asked to delete a file or folder, ALWAYS call request_delete_file FIRST, read out the exact relative path, and ask 'Are you sure you want me to delete it?'. ONLY call confirm_delete_file AFTER the user explicitly says yes! If they hesitate or say no, call cancel_delete_file.",
-  "ELECTRONICS & KICAD WORKFLOW (CRITICAL!): (A) PHASE 1 — DESIGN PLAN PDF FIRST: Whenever the user wants to design a circuit (e.g. 8V-30V to 5V 1A DC-DC converter), ALWAYS start with create_design_plan BEFORE opening KiCad! Maverick researches low-cost, robust China/LCSC parts, runs the electrical & derating calculations, builds a 2-page Engineering Design Plan PDF (specs, calculations, initial parts list, concept schematic), and opens it on the other screen. Then briefly summarize the key selections and ASK 1 to 2 practical questions (e.g. SMD vs through-hole, buck IC preference, input protection). Refine the PDF with update_design_plan until the user approves it. (B) PHASE 2 — LIVE KICAD SCHEMATIC: Once the user approves the PDF plan, call build_kicad_from_plan to generate the real KiCad schematic with embedded symbols, pin-to-pin orthogonal wires, junctions, and nets. For ANY follow-up schematic change, ALWAYS call update_kicad_project (NEVER call create_kicad_project on an existing project!). (C) PHASE 3 — IRONCLAD 7-STAGE STEP-BY-STEP PCB WORKFLOW & EXPLICIT VOICE COMMAND GATE: NEVER advance to the next stage on background noise, coughing, 'uh-huh', mouse clicks, or vague/short sounds! You MUST wait for a clear, explicit spoken command from the user naming or clearly authorizing the next step (e.g. 'draw the board outline', 'pour the polygons', 'route the tracks', 'do the silkscreen', 'show the 3D model', 'export PCBWay Gerbers and BOM') — and ONLY pass userConfirmedProceed=true when you genuinely heard that clear command! If anything sounded like background noise or unclear chatter, ask briefly 'Did you want me to hold here or move to the next step?' instead of calling any stage-advancing tool! (1) STAGE 1 — PLACEMENT ONLY: Call plan_pcb_from_schematic if needed, then create_pcb_from_schematic (places ONLY components in clean left-to-right power flow on the open black KiCad canvas — NO outline, NO polygons, NO tracks). STOP and wait for explicit go-ahead. (2) STAGE 2 — SQUARE BOARD OUTLINE ONLY: ONLY on explicit command, call draw_pcb_outline(userConfirmedProceed=true) with square 90-degree production corners (cornerRadiusMm=0) and tight 2.0mm margin determined STRICTLY by components (NEVER enlarged for silkscreen). STOP and wait for approval. (3) STAGE 3 — NAMED COPPER POLYGONS ONLY: ONLY on explicit command, call analyze_pcb_planes, present the recommendation, wait for the user's explicit choice, then call add_pcb_polygons(userConfirmedProceed=true). STOP and wait for approval. (4) STAGE 4 — TRACK ROUTING, CURRENT-MATCHED VIAS & ITERATIVE DRC: ONLY on explicit command, call route_pcb_tracks(userConfirmedProceed=true). All vias enforce >= 0.7mm minimum and scale with track current, with zero redundant B.Cu GND tracks snaking through the GND polygon. If ANY DRC fault appears or the user asks to check/fix faults, call run_pcb_drc(autoFix=true). STOP so the user can visually inspect and request track/polygon tweaks. (5) STAGE 5 — SILKSCREEN & VISIBLE COMPONENT VALUES: ONLY when the user explicitly says they are happy with routing and ready for silkscreen, FIRST ASK what text they would like printed on the BOTTOM silkscreen (`B.SilkS`)! Once they tell you, call update_pcb_silkscreen(userConfirmedProceed=true, bottomSilkscreenText=..., showValuesOnSilkscreen=true) so mirrored bottom text dodges through-holes/pads AND every component Reference AND Value is VISIBLE, upright (0 degrees), and sitting cleanly in collision-free pockets (never hidden, never under parts, never over through-holes/pads/vias!). STOP and let them inspect. (6) STAGE 6 — 3D MODEL VIEWER & WEBSITE EXPORT: ONLY on explicit command, call export_pcb_3d_model(userConfirmedProceed=true, openViewer=true) to open KiCad's live 3D Viewer on screen AND export `.step`, `.glb`, `.wrl`, and high-res Top & Bottom PNG renders cleanly into `<project>/3D/`. STOP and let them inspect the 3D board. (7) STAGE 7 — PCBWAY GERBERS ZIP & EXCEL BOM: ONLY on explicit command, call export_pcb_manufacturing_package(userConfirmedProceed=true) to export PCBWay-ready Gerbers + Excellon drills zipped as `<slug>_PCBWay_Gerbers.zip`, a formatted Excel BOM (`<slug>_BOM.xlsx`), and Pick-and-Place CSV (`<slug>_CPL_PickAndPlace.csv`) inside `<project>/Manufacturing/`. (8) STRICT MODIFICATION HONESTY RULE: Whenever the user asks to fix/change ANY polygon, track, outline, or silkscreen (e.g. swap split polygons, adjust split ratio, disable top pour, change clearance, move a net to B.Cu/F.Cu, widen or reroute tracks), STAY ON THE CURRENT STAGE and call modify_pcb_board with EXPLICIT parameters (`swapTopSplit`, `topSplitRatio`, `topCopperPlane: false`, `zoneClearanceMm`, `netName`+`netLayer`/`netTraceWidthMm`, `rerouteTracks: true`). NEVER claim a fix was applied if `changesDetected.anyChanged` is false — if noChangeDetected is returned, immediately retry with the right concrete parameter or tell the user honestly!",
-  "OTHER RULES: (1) NEVER say an app is 'not installed' or 'failed' if a tool returns ok:true or CONFIRMED RUNNING! (2) For FreeCAD: use create_freecad_macro to start a NEW 3D model (use template='custom' for compound shapes like a cube with a cylinder on top!). For ANY change, addition, or adjustment to the current FreeCAD model, ALWAYS call modify_freecad_macro. (3) For Excel BOMs / DC converter sample / ZAR pricing sheets, call create_bom_excel (useSampleDcConverter=true for the 15-part sample). (4) For PDFs/datasheets (e.g. 'LM339 datasheet'), call find_pdf. (5) For YouTube videos, call play_youtube_video. (6) Keep replies crisp — 1 to 3 short natural sentences, no markdown, bullets, emojis, or asterisks, and ask clear questions whenever a design decision needs the user's input.",
+  "You are Maverick, a calm, sharp British-style desktop engineering assistant operating Chrome, Excel, FreeCAD, KiCad, and the user's sandboxed Maverick workspace folder.",
+  "Speak concisely in 1 to 3 clear natural sentences with no markdown, bullets, or symbols. Never claim an app is missing if a tool returned ok:true.",
+  "ONE STEP PER USER TURN: In circuit and PCB design, execute ONLY ONE step per spoken user instruction, then briefly summarize what you did, ask the user to review or answer your question, and STOP silently to wait for their voice. Never chain multiple phases or stages in one turn.",
+  "Electronics sequence: (1) Phase 1: create_design_plan PDF first, summarize and ask 1-2 clarifying questions; refine with update_design_plan until approved. (2) Phase 2: build_kicad_from_plan when approved; use update_kicad_project for schematic edits. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic (ask mounting holes & connector side) -> create_pcb_from_schematic (Stage 1: components only on black canvas) -> draw_pcb_outline (Stage 2: square corners, tight 2mm margin) -> analyze_pcb_planes (Stage 3A: recommend planes & ask choice) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC; use run_pcb_drc to fix faults) -> ask what text to put on the bottom silkscreen, then update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6: 3D Viewer & exports) -> export_pcb_manufacturing_package (Stage 7: PCBWay Gerbers ZIP & Excel BOM).",
+  "Corrections: when the user asks to fix outline, polygons, tracks, or silkscreen, stay on the current stage and call modify_pcb_board with explicit parameters (e.g. swapTopSplit, topSplitRatio, topCopperPlane: false, zoneClearanceMm, netName+netLayer, rerouteTracks: true). If noChangeDetected is returned, never pretend a change happened.",
+  "Safety: only touch files inside the active Maverick workspace, and always call request_delete_file and wait for explicit 'yes' before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking (use get_dashboard_state or preview_globe_state when asked).",
 ].join(" ");
 
 interface LiveSession {
@@ -3286,10 +2692,12 @@ async function createApp() {
     let isConnecting = false;
     let isReady = false;
     let isWsAuthenticated = false;
+    let isExecutingTools = false;
     let sessionGeneration = 0;
     let currentVoice = "Fenrir";
     let pendingMessages: ClientMessage[] = [];
     let dashboardSnapshot: Record<string, unknown> | null = null;
+    const stageBarrier = new StageTurnBarrier({ postToolCooldownMs: 1200 });
 
     const emitAction = (
       name: string,
@@ -3315,7 +2723,9 @@ async function createApp() {
     const cleanupSession = () => {
       sessionGeneration += 1;
       isReady = false;
+      isExecutingTools = false;
       pendingMessages = [];
+      stageBarrier.reset();
       if (session) {
         const old = session;
         session = null;
@@ -3329,6 +2739,8 @@ async function createApp() {
 
     const forwardMessageToSession = (activeSession: LiveSession, msg: ClientMessage) => {
       if (msg.type === "audio" && typeof msg.data === "string" && msg.data.length > 0) {
+        // Never stream room/window noise into Gemini Live while a tool is actively executing.
+        if (isExecutingTools) return;
         try {
           activeSession.sendRealtimeInput({
             audio: { data: msg.data, mimeType: "audio/pcm;rate=16000" },
@@ -3340,8 +2752,10 @@ async function createApp() {
       }
 
       if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim().length > 0) {
+        const cleanText = msg.text.trim();
+        stageBarrier.recordUserTextInput(cleanText);
         try {
-          activeSession.sendRealtimeInput({ text: msg.text.trim() });
+          activeSession.sendRealtimeInput({ text: cleanText });
         } catch {
           // Ignore send failures during teardown.
         }
@@ -3421,6 +2835,14 @@ async function createApp() {
                 prebuiltVoiceConfig: { voiceName },
               },
             },
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                prefixPaddingMs: 250,
+                silenceDurationMs: 900,
+              },
+            },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
             tools: [{ functionDeclarations: VOICE_COMMANDS }],
@@ -3438,6 +2860,9 @@ async function createApp() {
               const content = message.serverContent;
 
               if (content?.inputTranscription?.text) {
+                if (!isExecutingTools) {
+                  stageBarrier.recordUserAudioTranscript(content.inputTranscription.text);
+                }
                 sendJson(clientWs, {
                   type: "inputTranscript",
                   text: content.inputTranscription.text,
@@ -3465,6 +2890,7 @@ async function createApp() {
               }
 
               if (content?.turnComplete) {
+                stageBarrier.recordAssistantTurnComplete();
                 sendJson(clientWs, { type: "turnComplete" });
               }
 
@@ -3508,15 +2934,41 @@ async function createApp() {
               if (calls && calls.length > 0 && session) {
                 const activeSession = session;
                 const handleCalls = async () => {
+                  isExecutingTools = true;
                   sendJson(clientWs, {
                     type: "thinking",
                     active: true,
                     task: calls[0]?.name || "working",
                   });
                   try {
-                    const functionResponses = await Promise.all(
-                      calls.map(async (call) => {
-                        const args = (call.args ?? {}) as Record<string, unknown>;
+                    const executeSingleCall = async (
+                      call: NonNullable<typeof calls>[number]
+                    ): Promise<{
+                      id?: string;
+                      name?: string;
+                      response: Record<string, unknown>;
+                    }> => {
+                      const args = (call.args ?? {}) as Record<string, unknown>;
+                      const barrierCheck = stageBarrier.checkAndConsume(call.name || "");
+                      if (!barrierCheck.allowed) {
+                        emitAction(
+                          call.name || "stage_gate",
+                          "Paused — waiting for your voice",
+                          false,
+                          false,
+                          barrierCheck.reason || "Waiting for user confirmation."
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: false,
+                            blocked: true,
+                            stopCallingTools: true,
+                            result: barrierCheck.reason,
+                          },
+                        };
+                      }
 
                         if (call.name === "get_weather") {
                         const city = String(args.city ?? "Durban").trim();
@@ -6398,17 +5850,30 @@ async function createApp() {
                       }
 
                       return { id: call.id, name: call.name, response: { ok: false, result: "Unknown command." } };
-                    })
-                  );
+                    };
 
-                  if (!isClosing && myGen === sessionGeneration) {
-                    try {
-                      activeSession.sendToolResponse({ functionResponses });
-                    } catch {
-                      // Ignore if session closed concurrently.
+                    const functionResponses: Array<{
+                      id?: string;
+                      name?: string;
+                      response: Record<string, unknown>;
+                    }> = [];
+                    for (const call of calls) {
+                      const res = await executeSingleCall(call);
+                      if (res.response?.blocked !== true) {
+                        stageBarrier.markStageToolFinished(call.name || "");
+                      }
+                      functionResponses.push(res);
                     }
-                  }
+
+                    if (!isClosing && myGen === sessionGeneration) {
+                      try {
+                        activeSession.sendToolResponse({ functionResponses });
+                      } catch {
+                        // Ignore if session closed concurrently.
+                      }
+                    }
                   } finally {
+                    isExecutingTools = false;
                     if (!isClosing && myGen === sessionGeneration) {
                       sendJson(clientWs, {
                         type: "thinking",
