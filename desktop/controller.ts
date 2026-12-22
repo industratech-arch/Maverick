@@ -3501,3 +3501,456 @@ export async function openFolderInExplorer(folderPath: string): Promise<DesktopA
     };
   }
 }
+
+/**
+ * Resolves the local `kicad-cli` executable (Windows `kicad-cli.exe` beside `kicad.exe`, or PATH on Linux/macOS).
+ */
+export async function findKicadCliExecutable(): Promise<string | null> {
+  if (process.platform === "win32") {
+    const scanned = await scanCoreApps();
+    const kicadInfo = scanned.kicad;
+    const candidateDirs = [
+      kicadInfo?.exePath ? path.dirname(kicadInfo.exePath) : null,
+      kicadInfo?.secondaryExePath ? path.dirname(kicadInfo.secondaryExePath) : null,
+    ].filter((d): d is string => Boolean(d));
+    for (const dir of candidateDirs) {
+      const cand = path.join(dir, "kicad-cli.exe");
+      if (safeExistsSync(cand)) return cand;
+    }
+    const found = scanWindowsExecutable(["kicad"], ["kicad-cli.exe"], ["bin", ""]);
+    return found && safeExistsSync(found) ? found : null;
+  }
+  return "kicad-cli";
+}
+
+export interface Kicad3dExportResult {
+  ok: boolean;
+  outputDir: string;
+  stepPath?: string;
+  glbPath?: string;
+  vrmlPath?: string;
+  topRenderPath?: string;
+  bottomRenderPath?: string;
+  generatedFiles: string[];
+  usedKicadCli: boolean;
+  viewerOpened: boolean;
+  message: string;
+}
+
+/**
+ * Opens KiCad PCB Editor's built-in 3D Viewer (`View -> 3D Viewer` / `Alt+3`) LIVE on screen
+ * using zero-focus native Win32 `WM_COMMAND` (with `SwitchToThisWindow` + `SendInput Alt+3` fallback).
+ */
+export async function openKicad3dViewer(pcbPath: string): Promise<{ opened: boolean; message: string }> {
+  if (process.platform !== "win32" || !isDesktopModeEnabled()) {
+    return {
+      opened: false,
+      message: "KiCad 3D Viewer opens automatically on Maverick Desktop.",
+    };
+  }
+
+  const workspaceRoot = path.resolve(getWorkspaceRoot());
+  const resolvedPcb = path.resolve(pcbPath);
+  if (!resolvedPcb.startsWith(workspaceRoot + path.sep) || !safeExistsSync(resolvedPcb)) {
+    return { opened: false, message: "PCB file not found inside the active workspace." };
+  }
+
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    "using System;",
+    "using System.Text;",
+    "using System.Runtime.InteropServices;",
+    "public class Mav3dOpen {",
+    "  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+    "  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }",
+    "  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }",
+    "  [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }",
+    "  [StructLayout(LayoutKind.Explicit)] public struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public HARDWAREINPUT hi; }",
+    "  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public INPUTUNION u; }",
+    '  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetSubMenu(IntPtr hMenu, int nPos);',
+    '  [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr hMenu);',
+    '  [DllImport("user32.dll")] public static extern uint GetMenuItemID(IntPtr hMenu, int nPos);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMenuString(IntPtr hMenu, uint uIDItem, StringBuilder lpString, int nMaxCount, uint uFlag);',
+    '  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);',
+    '  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);',
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
+    '  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);',
+    '  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+    "  public static string GetTitle(IntPtr hWnd) { var sb = new StringBuilder(512); GetWindowText(hWnd, sb, sb.Capacity); return sb.ToString(); }",
+    "  public static IntPtr FindByToken(string tok1, string tok2) {",
+    "    IntPtr found = IntPtr.Zero;",
+    "    EnumWindows((hWnd, lParam) => {",
+    "      if (!IsWindowVisible(hWnd)) return true;",
+    "      string t = GetTitle(hWnd);",
+    "      if ((!string.IsNullOrEmpty(tok1) && t.IndexOf(tok1, StringComparison.OrdinalIgnoreCase) >= 0) || (!string.IsNullOrEmpty(tok2) && t.IndexOf(tok2, StringComparison.OrdinalIgnoreCase) >= 0)) {",
+    "        found = hWnd; return false;",
+    "      }",
+    "      return true;",
+    "    }, IntPtr.Zero);",
+    "    return found;",
+    "  }",
+    "  public static uint GetPid(IntPtr hWnd) { uint pid = 0; GetWindowThreadProcessId(hWnd, out pid); return pid; }",
+    "  public static uint Find3dViewerCmdId(IntPtr hWnd) {",
+    "    IntPtr menu = GetMenu(hWnd);",
+    "    if (menu == IntPtr.Zero) return 0;",
+    "    int topCount = GetMenuItemCount(menu);",
+    "    int limit = topCount > 6 ? 6 : topCount;",
+    "    for (int m = 0; m < limit; m++) {",
+    "      IntPtr sub = GetSubMenu(menu, m);",
+    "      if (sub == IntPtr.Zero) continue;",
+    "      int count = GetMenuItemCount(sub);",
+    "      for (int i = 0; i < count; i++) {",
+    "        var sb = new StringBuilder(256);",
+    "        GetMenuString(sub, (uint)i, sb, sb.Capacity, 0x0400);",
+    "        string raw = sb.ToString();",
+    "        if (string.IsNullOrWhiteSpace(raw)) continue;",
+    '        string[] parts = raw.Split(new char[] { \'\\t\' });',
+    '        string label = parts[0].Replace("&", "").Trim().ToLowerInvariant();',
+    '        string accel = parts.Length > 1 ? parts[1].Trim().ToLowerInvariant() : "";',
+    '        if (label.Contains("3d viewer") || accel == "alt+3") {',
+    "          uint id = GetMenuItemID(sub, i);",
+    "          if (id != 0 && id != 0xFFFFFFFF) return id;",
+    "        }",
+    "      }",
+    "    }",
+    "    return 0;",
+    "  }",
+    "  public static bool Post3dCommand(IntPtr hWnd) {",
+    "    uint id = Find3dViewerCmdId(hWnd);",
+    "    if (id == 0) return false;",
+    "    return PostMessage(hWnd, 0x0111, new IntPtr((long)id), IntPtr.Zero);",
+    "  }",
+    "  public static uint SendAlt3() {",
+    "    INPUT[] inp = new INPUT[4];",
+    "    inp[0].type = 1; inp[0].u.ki.wVk = 0x12; inp[0].u.ki.dwFlags = 0;",
+    "    inp[1].type = 1; inp[1].u.ki.wVk = 0x33; inp[1].u.ki.dwFlags = 0;",
+    "    inp[2].type = 1; inp[2].u.ki.wVk = 0x33; inp[2].u.ki.dwFlags = 0x0002;",
+    "    inp[3].type = 1; inp[3].u.ki.wVk = 0x12; inp[3].u.ki.dwFlags = 0x0002;",
+    "    return SendInput(4, inp, Marshal.SizeOf(typeof(INPUT)));",
+    "  }",
+    "}",
+    '"@',
+    '$v3d = [Mav3dOpen]::FindByToken("3D Viewer", "")',
+    "if ($v3d -ne [IntPtr]::Zero) {",
+    "  if ([Mav3dOpen]::IsIconic($v3d)) { [Mav3dOpen]::ShowWindow($v3d, 9) | Out-Null }",
+    "  [Mav3dOpen]::AllowSetForegroundWindow(-1) | Out-Null",
+    "  [Mav3dOpen]::SwitchToThisWindow($v3d, $true)",
+    "  [Mav3dOpen]::BringWindowToTop($v3d) | Out-Null",
+    "  [Mav3dOpen]::SetForegroundWindow($v3d) | Out-Null",
+    '  Write-Output "OPENED_EXISTING"',
+    "  exit 0",
+    "}",
+    '$h = [Mav3dOpen]::FindByToken("PCB Editor", ".kicad_pcb")',
+    "if ($h -eq [IntPtr]::Zero) {",
+    '  Write-Output "PCB_NOT_OPEN"',
+    "  exit 0",
+    "}",
+    "$triggered = [Mav3dOpen]::Post3dCommand($h)",
+    "if (!$triggered) {",
+    "  if ([Mav3dOpen]::IsIconic($h)) { [Mav3dOpen]::ShowWindow($h, 9) | Out-Null }",
+    "  [Mav3dOpen]::AllowSetForegroundWindow(-1) | Out-Null",
+    "  [Mav3dOpen]::SwitchToThisWindow($h, $true)",
+    "  Start-Sleep -Milliseconds 180",
+    "  $fg = [Mav3dOpen]::GetForegroundWindow()",
+    "  if ($fg -eq $h -or ([Mav3dOpen]::GetPid($fg) -eq [Mav3dOpen]::GetPid($h))) {",
+    "    [Mav3dOpen]::SendAlt3() | Out-Null",
+    "    $triggered = $true",
+    "  }",
+    "}",
+    "if ($triggered) {",
+    "  for ($i = 0; $i -lt 16; $i++) {",
+    "    Start-Sleep -Milliseconds 160",
+    '    $w3d = [Mav3dOpen]::FindByToken("3D Viewer", "")',
+    "    if ($w3d -ne [IntPtr]::Zero) {",
+    "      [Mav3dOpen]::AllowSetForegroundWindow(-1) | Out-Null",
+    "      [Mav3dOpen]::SwitchToThisWindow($w3d, $true)",
+    "      [Mav3dOpen]::BringWindowToTop($w3d) | Out-Null",
+    "      [Mav3dOpen]::SetForegroundWindow($w3d) | Out-Null",
+    '      Write-Output "OPENED_3D"',
+    "      exit 0",
+    "    }",
+    "  }",
+    '  Write-Output "TRIGGERED_3D"',
+    "} else {",
+    '  Write-Output "FAILED"',
+    "}",
+  ].join("\n");
+
+  try {
+    let out = await execFileStdout(
+      getPowerShellExe(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+      7000
+    );
+    if (out.includes("PCB_NOT_OPEN")) {
+      await openOrReloadKicadPcb(resolvedPcb);
+      await new Promise((r) => setTimeout(r, 2200));
+      out = await execFileStdout(
+        getPowerShellExe(),
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+        7000
+      );
+    }
+    const opened =
+      out.includes("OPENED_3D") ||
+      out.includes("OPENED_EXISTING") ||
+      out.includes("TRIGGERED_3D");
+    return {
+      opened,
+      message: opened
+        ? "Opened KiCad 3D Viewer live on screen."
+        : "Could not trigger KiCad 3D Viewer automatically — press Alt+3 inside KiCad PCB Editor to open it.",
+    };
+  } catch (err) {
+    return {
+      opened: false,
+      message: `3D Viewer trigger error: ${err instanceof Error ? err.message : "unknown"}`,
+    };
+  }
+}
+
+/**
+ * Exports production & website-ready 3D models (STEP, GLB, VRML, plus high-res Top & Bottom PNG renders)
+ * into `<projectDir>/3D/` using `kicad-cli`, and optionally launches KiCad's built-in 3D Viewer on screen.
+ */
+export async function exportKicad3dModels(
+  pcbPath: string,
+  options?: { openViewer?: boolean }
+): Promise<Kicad3dExportResult> {
+  const workspaceRoot = path.resolve(getWorkspaceRoot());
+  const resolvedPcb = path.resolve(pcbPath);
+  if (!resolvedPcb.startsWith(workspaceRoot + path.sep) || !safeExistsSync(resolvedPcb)) {
+    return {
+      ok: false,
+      outputDir: path.dirname(resolvedPcb),
+      generatedFiles: [],
+      usedKicadCli: false,
+      viewerOpened: false,
+      message: "KiCad PCB file not found inside the active Maverick workspace.",
+    };
+  }
+
+  const projectDir = path.dirname(resolvedPcb);
+  const slug = path.basename(resolvedPcb, ".kicad_pcb");
+  const outDir = path.join(projectDir, "3D");
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const stepPath = path.join(outDir, `${slug}.step`);
+  const glbPath = path.join(outDir, `${slug}.glb`);
+  const vrmlPath = path.join(outDir, `${slug}.wrl`);
+  const topRenderPath = path.join(outDir, `${slug}_3d_top.png`);
+  const bottomRenderPath = path.join(outDir, `${slug}_3d_bottom.png`);
+
+  const generatedFiles: string[] = [];
+  let usedKicadCli = false;
+  const cliExe = isDesktopModeEnabled() ? await findKicadCliExecutable() : null;
+
+  if (cliExe) {
+    const runCli = async (args: string[], timeoutMs = 45_000): Promise<boolean> => {
+      try {
+        await runExecFile(cliExe, args, timeoutMs);
+        usedKicadCli = true;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    // 1. STEP (3D CAD assembly)
+    if (
+      (await runCli(["pcb", "export", "step", "--subst-models", "--force", "-o", stepPath, resolvedPcb])) &&
+      safeExistsSync(stepPath)
+    ) {
+      generatedFiles.push(stepPath);
+    }
+    // 2. GLB (interactive website 3D model — KiCad 8.0.5+ / 9.0)
+    if (
+      (await runCli(["pcb", "export", "glb", "--subst-models", "--force", "-o", glbPath, resolvedPcb])) &&
+      safeExistsSync(glbPath)
+    ) {
+      generatedFiles.push(glbPath);
+    }
+    // 3. VRML (.wrl universal 3D fallback)
+    if (
+      (await runCli(["pcb", "export", "vrml", "--force", "-o", vrmlPath, resolvedPcb])) &&
+      safeExistsSync(vrmlPath)
+    ) {
+      generatedFiles.push(vrmlPath);
+    }
+    // 4. High-res Top & Bottom 3D renders for website product showcase
+    if (
+      (await runCli([
+        "pcb",
+        "render",
+        "--side",
+        "top",
+        "--width",
+        "1920",
+        "--height",
+        "1080",
+        "--perspective",
+        "--quality",
+        "high",
+        "-o",
+        topRenderPath,
+        resolvedPcb,
+      ])) &&
+      safeExistsSync(topRenderPath)
+    ) {
+      generatedFiles.push(topRenderPath);
+    }
+    if (
+      (await runCli([
+        "pcb",
+        "render",
+        "--side",
+        "bottom",
+        "--width",
+        "1920",
+        "--height",
+        "1080",
+        "--perspective",
+        "--quality",
+        "high",
+        "-o",
+        bottomRenderPath,
+        resolvedPcb,
+      ])) &&
+      safeExistsSync(bottomRenderPath)
+    ) {
+      generatedFiles.push(bottomRenderPath);
+    }
+  }
+
+  let viewerOpened = false;
+  let viewerMsg = "";
+  if (options?.openViewer !== false && isDesktopModeEnabled()) {
+    const vRes = await openKicad3dViewer(resolvedPcb);
+    viewerOpened = vRes.opened;
+    viewerMsg = vRes.message;
+  }
+
+  const fileNames = generatedFiles.map((f) => path.basename(f));
+  return {
+    ok: generatedFiles.length > 0 || viewerOpened,
+    outputDir: outDir,
+    ...(safeExistsSync(stepPath) ? { stepPath } : {}),
+    ...(safeExistsSync(glbPath) ? { glbPath } : {}),
+    ...(safeExistsSync(vrmlPath) ? { vrmlPath } : {}),
+    ...(safeExistsSync(topRenderPath) ? { topRenderPath } : {}),
+    ...(safeExistsSync(bottomRenderPath) ? { bottomRenderPath } : {}),
+    generatedFiles,
+    usedKicadCli,
+    viewerOpened,
+    message:
+      generatedFiles.length > 0
+        ? `Exported ${generatedFiles.length} 3D asset(s) (${fileNames.join(", ")}) to ${path.relative(workspaceRoot, outDir)}. ${viewerMsg}`.trim()
+        : viewerOpened
+        ? `Opened KiCad 3D Viewer live on screen. (kicad-cli 3D export unavailable — use File -> Export inside KiCad 3D Viewer or install KiCad 8/9 CLI).`
+        : `3D export requires KiCad 8/9 CLI on Maverick Desktop (destination folder prepared: ${path.relative(workspaceRoot, outDir)}).`,
+  };
+}
+
+/**
+ * Exports PCBWay-ready RS-274X Gerber layers (Protel extensions) + Excellon drill files
+ * using `kicad-cli` directly into `gerberDir`.
+ */
+export async function exportKicadGerbersAndDrill(
+  pcbPath: string,
+  gerberDir: string
+): Promise<{ ok: boolean; usedKicadCli: boolean; files: string[]; message: string }> {
+  const workspaceRoot = path.resolve(getWorkspaceRoot());
+  const resolvedPcb = path.resolve(pcbPath);
+  const resolvedOut = path.resolve(gerberDir);
+  if (
+    !resolvedPcb.startsWith(workspaceRoot + path.sep) ||
+    !resolvedOut.startsWith(workspaceRoot + path.sep) ||
+    !safeExistsSync(resolvedPcb)
+  ) {
+    return {
+      ok: false,
+      usedKicadCli: false,
+      files: [],
+      message: "PCB file or Gerber output folder is outside the active Maverick workspace.",
+    };
+  }
+
+  fs.mkdirSync(resolvedOut, { recursive: true });
+  const cliExe = isDesktopModeEnabled() ? await findKicadCliExecutable() : null;
+  if (!cliExe) {
+    return {
+      ok: false,
+      usedKicadCli: false,
+      files: [],
+      message: "KiCad CLI not available in this environment.",
+    };
+  }
+
+  const outDirWithSep = resolvedOut.endsWith(path.sep) ? resolvedOut : resolvedOut + path.sep;
+  try {
+    await runExecFile(
+      cliExe,
+      [
+        "pcb",
+        "export",
+        "gerbers",
+        "--layers",
+        "F.Cu,B.Cu,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,F.Mask,B.Mask,Edge.Cuts",
+        "--use-drill-file-origin",
+        "--protel-extensions",
+        "--subtract-soldermask",
+        "-o",
+        outDirWithSep,
+        resolvedPcb,
+      ],
+      35_000
+    );
+    await runExecFile(
+      cliExe,
+      [
+        "pcb",
+        "export",
+        "drill",
+        "--format",
+        "excellon",
+        "--excellon-units",
+        "mm",
+        "--excellon-separate-th",
+        "--generate-map",
+        "--map-format",
+        "gerberx2",
+        "-o",
+        outDirWithSep,
+        resolvedPcb,
+      ],
+      25_000
+    );
+    const files = fs
+      .readdirSync(resolvedOut)
+      .filter((f) => !f.startsWith("."))
+      .map((f) => path.join(resolvedOut, f));
+    return {
+      ok: files.length > 0,
+      usedKicadCli: true,
+      files,
+      message: `Exported ${files.length} native KiCad Gerber & Excellon drill file(s) for PCBWay.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      usedKicadCli: false,
+      files: [],
+      message: `kicad-cli Gerber export failed: ${err instanceof Error ? err.message : "unknown"}`,
+    };
+  }
+}
+

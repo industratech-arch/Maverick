@@ -75,6 +75,14 @@ export interface PcbBoardOptions {
   /** Preserved exact user-edited Edge.Cuts outline read from KiCad on disk */
   customOutline?: PcbCustomOutline | null;
   silkscreenTitle?: string;
+  /** Custom bottom silkscreen text (B.SilkS, mirrored automatically, multi-line supported with \n or |) */
+  bottomSilkscreenText?: string;
+  /** Show visible, collision-free component Values on F.SilkS/B.SilkS alongside References (default true!) */
+  showValuesOnSilkscreen?: boolean;
+  /** Optional copper polygon clearance override in mm */
+  zoneClearanceMm?: number;
+  /** Optional routing seed offset so user-requested track revisions produce a genuinely alternate route */
+  rerouteSeed?: number;
   clearanceMm?: number;
   componentSpacingMm?: number;
   netLayerPreferences?: Record<string, "F.Cu" | "B.Cu" | "auto">;
@@ -215,8 +223,16 @@ export interface PcbModifyRequest {
   boardMarginMm?: number;
   customOutline?: PcbCustomOutline | null;
   clearanceMm?: number;
+  zoneClearanceMm?: number;
   componentSpacingMm?: number;
   silkscreenTitle?: string;
+  bottomSilkscreenText?: string;
+  showValuesOnSilkscreen?: boolean;
+  swapTopSplit?: boolean;
+  swapBottomSplit?: boolean;
+  topSplitRatio?: number;
+  bottomSplitRatio?: number;
+  rerouteSeed?: number;
   moveComponents?: Array<{
     ref: string;
     xFromLeftMm?: number;
@@ -230,6 +246,16 @@ export interface PcbModifyRequest {
   netTraceWidthsMm?: Record<string, number>;
   priorityNetsFirst?: string[];
   resetOverrides?: boolean;
+}
+
+export interface PcbModifyDiff {
+  anyChanged: boolean;
+  outlineChanged: boolean;
+  zonesChanged: boolean;
+  tracksChanged: boolean;
+  footprintsChanged: boolean;
+  silkscreenChanged: boolean;
+  details: string[];
 }
 
 /** Hard production rule: NO via (through-hole) pad may ever be smaller than 0.7mm! */
@@ -3110,12 +3136,414 @@ export function runInternalPcbDrc(
 }
 
 // ---------------------------------------------------------------------------
-// KICAD 8/9 S-EXPRESSION SERIALIZER
+// KICAD 8/9 3D MODEL RESOLVER & COLLISION-FREE SILKSCREEN OPTIMIZER
 // ---------------------------------------------------------------------------
+
+let cachedKicad3dDir: string | null | undefined = undefined;
+let cachedKicad3dEnvVar = "${KICAD8_3DMODEL_DIR}";
+
+function detectLocalKicad3dModelsDir(): { dir: string | null; envVar: string } {
+  if (cachedKicad3dDir !== undefined) {
+    return { dir: cachedKicad3dDir, envVar: cachedKicad3dEnvVar };
+  }
+  const candidates: Array<{ dir: string; envVar: string }> = [
+    { dir: "C:\\Program Files\\KiCad\\9.0\\share\\kicad\\3dmodels", envVar: "${KICAD9_3DMODEL_DIR}" },
+    { dir: "C:\\Program Files\\KiCad\\8.0\\share\\kicad\\3dmodels", envVar: "${KICAD8_3DMODEL_DIR}" },
+    { dir: "C:\\Program Files\\KiCad\\7.0\\share\\kicad\\3dmodels", envVar: "${KICAD7_3DMODEL_DIR}" },
+    { dir: "/usr/share/kicad/3dmodels", envVar: "${KICAD8_3DMODEL_DIR}" },
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c.dir)) {
+        cachedKicad3dDir = c.dir;
+        cachedKicad3dEnvVar = c.envVar;
+        return { dir: cachedKicad3dDir, envVar: cachedKicad3dEnvVar };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  cachedKicad3dDir = null;
+  cachedKicad3dEnvVar = "${KICAD8_3DMODEL_DIR}";
+  return { dir: null, envVar: cachedKicad3dEnvVar };
+}
+
+function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
+  modelPath: string;
+  rotateZ?: number;
+} | null {
+  if (fp.role === "mounting_hole") return null;
+  const colonIdx = fp.footprintName.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const lib = fp.footprintName.slice(0, colonIdx).trim();
+  const name = fp.footprintName.slice(colonIdx + 1).trim();
+  if (!lib || !name) return null;
+
+  const { dir, envVar } = detectLocalKicad3dModelsDir();
+
+  // Build ordered list of candidate relative model paths (exact footprint name + common KiCad library aliases)
+  const relCandidates: string[] = [
+    `${lib}.3dshapes/${name}.step`,
+    `${lib}.3dshapes/${name}.wrl`,
+  ];
+  if (fp.role === "inductor" && /12x12/i.test(name)) {
+    relCandidates.push(
+      "Inductor_SMD.3dshapes/L_Bourns_SRR1260.step",
+      "Inductor_SMD.3dshapes/L_Bourns_SRR1260.wrl",
+      "Inductor_SMD.3dshapes/L_12x12mm_H4.5mm.step",
+      "Inductor_SMD.3dshapes/L_12x12mm_H4.5mm.wrl"
+    );
+  } else if (fp.role === "input_cap_bulk" || fp.role === "output_cap_bulk") {
+    if (/8x10/i.test(name)) {
+      relCandidates.push(
+        "Capacitor_SMD.3dshapes/CP_Elec_8x10.5.step",
+        "Capacitor_SMD.3dshapes/CP_Elec_8x10.5.wrl",
+        "Capacitor_SMD.3dshapes/CP_Elec_8x10.step",
+        "Capacitor_SMD.3dshapes/CP_Elec_8x10.wrl"
+      );
+    } else if (/6\.3x7\.7/i.test(name)) {
+      relCandidates.push(
+        "Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.step",
+        "Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.wrl"
+      );
+    }
+  } else if (fp.role === "input_conn" || fp.role === "output_conn") {
+    relCandidates.push(
+      "TerminalBlock_Phoenix.3dshapes/TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal.step",
+      "TerminalBlock_Phoenix.3dshapes/TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal.wrl"
+    );
+  }
+
+  if (dir) {
+    for (const rel of relCandidates) {
+      const full = path.join(dir, rel);
+      try {
+        if (fs.existsSync(full)) {
+          return { modelPath: `${envVar}/${rel}` };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return { modelPath: `${envVar}/${lib}.3dshapes/${name}.wrl` };
+}
+
+function formatCompactSilkValue(rawValue: string): string {
+  const s = (rawValue || "").trim();
+  if (!s) return "";
+  // Keep readable, concise silkscreen values (e.g. "100uF 50V" -> "100uF", "XL1509-5.0E1" -> "XL1509-5V")
+  const compact = s
+    .replace(/\s*\([^)]*\)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (compact.length <= 10) return compact;
+  const firstTok = compact.split(" ")[0];
+  if (firstTok && firstTok.length >= 2 && firstTok.length <= 10) return firstTok;
+  return compact.slice(0, 10);
+}
+
+interface PlacedSilkLabel {
+  localDx: number;
+  localDy: number;
+  worldX: number;
+  worldY: number;
+  fontSize: number;
+  layer: "F.SilkS" | "B.SilkS";
+  visible: boolean;
+  text: string;
+}
+
+interface SilkLabelRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  layer: "F.SilkS" | "B.SilkS";
+}
+
+function worldToFootprintLocal(
+  fp: PcbPlacedFootprint,
+  wx: number,
+  wy: number
+): { dx: number; dy: number } {
+  const dx = wx - fp.x;
+  const dy = wy - fp.y;
+  const invRad = (fp.rotation * Math.PI) / 180;
+  const lx = dx * Math.cos(invRad) - dy * Math.sin(invRad);
+  const ly = dx * Math.sin(invRad) + dy * Math.cos(invRad);
+  return {
+    dx: rMm(fp.side === "B.Cu" ? -lx : lx),
+    dy: rMm(ly),
+  };
+}
+
+/**
+ * Computes collision-free, ALWAYS-UPRIGHT (0 deg), visible Reference AND Value
+ * silkscreen positions for every component so NO label sits over a through-hole,
+ * via, SMD pad, component body, or another silkscreen label!
+ */
+function computeCleanSilkscreenLabels(
+  state: PcbBoardState
+): {
+  refLabels: Map<string, PlacedSilkLabel>;
+  valLabels: Map<string, PlacedSilkLabel>;
+  occupiedRects: SilkLabelRect[];
+} {
+  const refLabels = new Map<string, PlacedSilkLabel>();
+  const valLabels = new Map<string, PlacedSilkLabel>();
+  const occupiedRects: SilkLabelRect[] = [];
+
+  const x0 = state.originX;
+  const y0 = state.originY;
+  const x1 = rMm(x0 + state.widthMm);
+  const y1 = rMm(y0 + state.heightMm);
+  const hasOutline = state.stage !== "placement";
+  const showValues = state.options.showValuesOnSilkscreen !== false;
+
+  // Precompute all pads (THT pads block BOTH F.SilkS and B.SilkS; SMD pads block their own side!)
+  const padBoxes: Array<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    bothSides: boolean;
+    side: "F.SilkS" | "B.SilkS";
+  }> = [];
+  const bodyBoxes: Array<{
+    ref: string;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    side: "F.SilkS" | "B.SilkS";
+    bothSides: boolean;
+  }> = [];
+
+  for (const fp of state.footprints) {
+    const isBack = fp.side === "B.Cu";
+    const silk: "F.SilkS" | "B.SilkS" = isBack ? "B.SilkS" : "F.SilkS";
+    const isTht = fp.role === "mounting_hole" || fp.pads.some((p) => p.type !== "smd");
+    const b = getWorldCourtyardBox(fp, 0.12);
+    bodyBoxes.push({
+      ref: fp.ref,
+      x1: b.x1,
+      y1: b.y1,
+      x2: b.x2,
+      y2: b.y2,
+      side: silk,
+      bothSides: fp.role === "mounting_hole",
+    });
+    for (const pad of fp.pads) {
+      const wp = getWorldPadPos(fp, pad);
+      const wd = getWorldPadDims(fp, pad);
+      const margin = pad.type !== "smd" ? 0.45 : 0.25;
+      padBoxes.push({
+        x1: wp.x - wd.w / 2 - margin,
+        y1: wp.y - wd.h / 2 - margin,
+        x2: wp.x + wd.w / 2 + margin,
+        y2: wp.y + wd.h / 2 + margin,
+        bothSides: pad.type !== "smd",
+        side: silk,
+      });
+    }
+  }
+
+  // Vias block BOTH silkscreen layers (no text printed over a through-hole/via!)
+  const viaBoxes = state.vias.map((v) => ({
+    x1: v.x - v.size / 2 - 0.3,
+    y1: v.y - v.size / 2 - 0.3,
+    x2: v.x + v.size / 2 + 0.3,
+    y2: v.y + v.size / 2 + 0.3,
+  }));
+
+  const rectHits = (
+    ax1: number,
+    ay1: number,
+    ax2: number,
+    ay2: number,
+    bx1: number,
+    by1: number,
+    bx2: number,
+    by2: number
+  ) => ax2 > bx1 && ax1 < bx2 && ay2 > by1 && ay1 < by2;
+
+  const isSpotFree = (
+    cx: number,
+    cy: number,
+    halfW: number,
+    halfH: number,
+    layer: "F.SilkS" | "B.SilkS",
+    allowBoardOutside: boolean
+  ): boolean => {
+    const rx1 = cx - halfW;
+    const ry1 = cy - halfH;
+    const rx2 = cx + halfW;
+    const ry2 = cy + halfH;
+    if (hasOutline && !allowBoardOutside) {
+      if (rx1 < x0 + 0.35 || rx2 > x1 - 0.35 || ry1 < y0 + 0.35 || ry2 > y1 - 0.35) {
+        return false;
+      }
+    }
+    for (const pb of padBoxes) {
+      if (!pb.bothSides && pb.side !== layer) continue;
+      if (rectHits(rx1, ry1, rx2, ry2, pb.x1, pb.y1, pb.x2, pb.y2)) return false;
+    }
+    for (const vb of viaBoxes) {
+      if (rectHits(rx1, ry1, rx2, ry2, vb.x1, vb.y1, vb.x2, vb.y2)) return false;
+    }
+    for (const bb of bodyBoxes) {
+      if (!bb.bothSides && bb.side !== layer) continue;
+      if (rectHits(rx1, ry1, rx2, ry2, bb.x1, bb.y1, bb.x2, bb.y2)) return false;
+    }
+    for (const occ of occupiedRects) {
+      if (occ.layer !== layer) continue;
+      if (rectHits(rx1, ry1, rx2, ry2, occ.x1 - 0.15, occ.y1 - 0.15, occ.x2 + 0.15, occ.y2 + 0.15)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const placeLabelForFootprint = (
+    fp: PcbPlacedFootprint,
+    text: string,
+    preferredFontSize: number,
+    minFontSize: number,
+    preferOrder: Array<"top" | "bottom" | "left" | "right" | "tr" | "tl" | "br" | "bl">
+  ): PlacedSilkLabel => {
+    const silk: "F.SilkS" | "B.SilkS" = fp.side === "B.Cu" ? "B.SilkS" : "F.SilkS";
+    const box = getWorldCourtyardBox(fp, 0.2);
+    const fontSizes = [preferredFontSize, Math.max(minFontSize, rMm(preferredFontSize - 0.12)), minFontSize];
+    const radialSteps = [0.65, 1.15, 1.75, 2.5, 3.4];
+
+    for (const allowOutside of [false, true]) {
+      for (const fs of fontSizes) {
+        const halfW = Math.max(0.7, (text.length * fs * 0.62) / 2);
+        const halfH = Math.max(0.42, fs * 0.65);
+        for (const step of radialSteps) {
+          for (const dir of preferOrder) {
+            let cx = fp.x;
+            let cy = fp.y;
+            if (dir === "top") {
+              cy = box.y1 - halfH - step;
+            } else if (dir === "bottom") {
+              cy = box.y2 + halfH + step;
+            } else if (dir === "left") {
+              cx = box.x1 - halfW - step;
+            } else if (dir === "right") {
+              cx = box.x2 + halfW + step;
+            } else if (dir === "tr") {
+              cx = box.x2 + halfW * 0.55;
+              cy = box.y1 - halfH - step;
+            } else if (dir === "tl") {
+              cx = box.x1 - halfW * 0.55;
+              cy = box.y1 - halfH - step;
+            } else if (dir === "br") {
+              cx = box.x2 + halfW * 0.55;
+              cy = box.y2 + halfH + step;
+            } else if (dir === "bl") {
+              cx = box.x1 - halfW * 0.55;
+              cy = box.y2 + halfH + step;
+            }
+            if (isSpotFree(cx, cy, halfW, halfH, silk, allowOutside)) {
+              occupiedRects.push({
+                x1: cx - halfW,
+                y1: cy - halfH,
+                x2: cx + halfW,
+                y2: cy + halfH,
+                layer: silk,
+              });
+              const loc = worldToFootprintLocal(fp, cx, cy);
+              return {
+                localDx: loc.dx,
+                localDy: loc.dy,
+                worldX: rMm(cx),
+                worldY: rMm(cy),
+                fontSize: fs,
+                layer: silk,
+                visible: true,
+                text,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    // Last-resort clear offset above/below courtyard
+    const fallbackY = preferOrder[0] === "bottom" ? box.y2 + 1.2 : box.y1 - 1.2;
+    const loc = worldToFootprintLocal(fp, fp.x, fallbackY);
+    const halfW = Math.max(0.7, (text.length * minFontSize * 0.6) / 2);
+    const halfH = Math.max(0.4, minFontSize * 0.65);
+    occupiedRects.push({
+      x1: fp.x - halfW,
+      y1: fallbackY - halfH,
+      x2: fp.x + halfW,
+      y2: fallbackY + halfH,
+      layer: silk,
+    });
+    return {
+      localDx: loc.dx,
+      localDy: loc.dy,
+      worldX: rMm(fp.x),
+      worldY: rMm(fallbackY),
+      fontSize: minFontSize,
+      layer: silk,
+      visible: true,
+      text,
+    };
+  };
+
+  // First pass: place all References cleanly
+  for (const fp of state.footprints) {
+    if (fp.role === "mounting_hole") continue;
+    const placed = placeLabelForFootprint(
+      fp,
+      fp.ref,
+      0.8,
+      0.62,
+      ["top", "left", "right", "bottom", "tl", "tr", "bl", "br"]
+    );
+    refLabels.set(fp.ref.toUpperCase(), placed);
+  }
+
+  // Second pass: place all visible, upright, non-overlapping Values cleanly!
+  for (const fp of state.footprints) {
+    if (fp.role === "mounting_hole") continue;
+    const valStr = formatCompactSilkValue(fp.value);
+    if (!showValues || !valStr) {
+      valLabels.set(fp.ref.toUpperCase(), {
+        localDx: 0,
+        localDy: rMm(fp.bodyH / 2 + 1.25),
+        worldX: fp.x,
+        worldY: rMm(fp.y + fp.bodyH / 2 + 1.25),
+        fontSize: 0.65,
+        layer: fp.side === "B.Cu" ? "B.SilkS" : "F.SilkS",
+        visible: false,
+        text: valStr || fp.value,
+      });
+      continue;
+    }
+    const placed = placeLabelForFootprint(
+      fp,
+      valStr,
+      0.66,
+      0.55,
+      ["bottom", "right", "left", "top", "br", "bl", "tr", "tl"]
+    );
+    valLabels.set(fp.ref.toUpperCase(), placed);
+  }
+
+  return { refLabels, valLabels, occupiedRects };
+}
 
 function renderKicadFootprintSexpr(
   fp: PcbPlacedFootprint,
-  netIds: Map<string, number>
+  netIds: Map<string, number>,
+  refPlacement?: PlacedSilkLabel,
+  valPlacement?: PlacedSilkLabel
 ): string {
   const isBack = fp.side === "B.Cu";
   const silk = isBack ? "B.SilkS" : "F.SilkS";
@@ -3138,13 +3566,22 @@ function renderKicadFootprintSexpr(
     `    (at ${fp.x} ${fp.y}${fp.rotation ? ` ${fp.rotation}` : ""})`,
   ];
 
-  const refY = rMm(-hh - 1.25);
+  const refDx = refPlacement ? refPlacement.localDx : 0;
+  const refDy = refPlacement ? refPlacement.localDy : rMm(-hh - 1.25);
+  const refFs = refPlacement ? refPlacement.fontSize : 0.8;
   const hideRef = fp.role === "mounting_hole";
   lines.push(
-    `    (property "Reference" "${escapeSexpr(fp.ref)}" (at 0 ${refY} 0) (layer "${silk}")${hideRef ? " (hide yes)" : ""} (uuid "${crypto.randomUUID()}") (effects (font (size 0.85 0.85) (thickness 0.14))${mirrorStr}))`
+    `    (property "Reference" "${escapeSexpr(fp.ref)}" (at ${refDx} ${refDy} 0) (layer "${silk}")${hideRef ? " (hide yes)" : ""} (uuid "${crypto.randomUUID()}") (effects (font (size ${refFs} ${refFs}) (thickness 0.13))${mirrorStr}))`
   );
+
+  const valDx = valPlacement ? valPlacement.localDx : 0;
+  const valDy = valPlacement ? valPlacement.localDy : rMm(hh + 1.25);
+  const valFs = valPlacement ? valPlacement.fontSize : 0.65;
+  const valVisible = fp.role !== "mounting_hole" && Boolean(valPlacement?.visible);
+  const valLayer = valVisible ? silk : fab;
+  const valDisplay = valVisible && valPlacement?.text ? valPlacement.text : fp.value;
   lines.push(
-    `    (property "Value" "${escapeSexpr(fp.value)}" (at 0 ${rMm(hh + 1.25)} 0) (layer "${fab}") (hide yes) (uuid "${crypto.randomUUID()}") (effects (font (size 0.8 0.8) (thickness 0.12))${mirrorStr}))`
+    `    (property "Value" "${escapeSexpr(valDisplay)}" (at ${valDx} ${valDy} 0) (layer "${valLayer}")${valVisible ? "" : " (hide yes)"} (uuid "${crypto.randomUUID()}") (effects (font (size ${valFs} ${valFs}) (thickness 0.11))${mirrorStr}))`
   );
   if (fp.mpn) {
     lines.push(
@@ -3197,6 +3634,18 @@ function renderKicadFootprintSexpr(
       pad.type === "smd" ? `"${copper}" "${paste}" "${mask}"` : `"*.Cu" "*.Mask"`;
     lines.push(
       `    (pad "${escapeSexpr(pad.num)}" ${pad.type} ${pad.shape} (at ${pad.x} ${pad.y}) (size ${pad.w} ${pad.h})${drillToken} (layers ${padLayers})${rrToken}${netToken} (uuid "${crypto.randomUUID()}"))`
+    );
+  }
+
+  // Attach KiCad standard 3D model so KiCad 3D Viewer & STEP/GLB/PNG website exports show populated components!
+  const modelSpec = resolveKicad3dModelForFootprint(fp);
+  if (modelSpec) {
+    lines.push(
+      `    (model "${escapeSexpr(modelSpec.modelPath)}"`,
+      `      (offset (xyz 0 0 0))`,
+      `      (scale (xyz 1 1 1))`,
+      `      (rotate (xyz 0 0 ${modelSpec.rotateZ ?? 0}))`,
+      `    )`
     );
   }
 
@@ -3345,8 +3794,18 @@ function renderKicadPcbFile(state: PcbBoardState): string {
     lines.push(`  (net ${n.id} "${escapeSexpr(n.name)}")`);
   }
 
+  // Compute collision-free, ALWAYS-UPRIGHT, visible Reference & Value silkscreen labels for every part!
+  const silkLayout = computeCleanSilkscreenLabels(state);
+
   for (const fp of state.footprints) {
-    lines.push(renderKicadFootprintSexpr(fp, netIds));
+    lines.push(
+      renderKicadFootprintSexpr(
+        fp,
+        netIds,
+        silkLayout.refLabels.get(fp.ref.toUpperCase()),
+        silkLayout.valLabels.get(fp.ref.toUpperCase())
+      )
+    );
   }
 
   // Stage 1 ("placement"): PURE clean black canvas — ONLY the placed components + ratsnest nets!
@@ -3368,7 +3827,8 @@ function renderKicadPcbFile(state: PcbBoardState): string {
       `${state.title.slice(0, 24)} R${state.rev}`;
     const findFreeSilkSpot = (
       text: string,
-      preferredLayer: "F.SilkS" | "B.SilkS"
+      preferredLayer: "F.SilkS" | "B.SilkS",
+      strictLayerOnly = false
     ): { x: number; y: number; size: number; layer: "F.SilkS" | "B.SilkS" } | null => {
       const checkFree = (cx: number, cy: number, halfW: number, halfH: number, layer: "F.SilkS" | "B.SilkS"): boolean => {
         if (cx - halfW < x0 + 0.55 || cx + halfW > x1 - 0.55 || cy - halfH < y0 + 0.55 || cy + halfH > y1 - 0.55) {
@@ -3383,24 +3843,52 @@ function renderKicadPcbFile(state: PcbBoardState): string {
             return false;
           }
         }
+        for (const v of state.vias) {
+          if (
+            cx + halfW > v.x - v.size / 2 - 0.25 &&
+            cx - halfW < v.x + v.size / 2 + 0.25 &&
+            cy + halfH > v.y - v.size / 2 - 0.25 &&
+            cy - halfH < v.y + v.size / 2 + 0.25
+          ) {
+            return false;
+          }
+        }
+        for (const occ of silkLayout.occupiedRects) {
+          if (occ.layer !== layer) continue;
+          if (cx + halfW > occ.x1 - 0.2 && cx - halfW < occ.x2 + 0.2 && cy + halfH > occ.y1 - 0.2 && cy - halfH < occ.y2 + 0.2) {
+            return false;
+          }
+        }
         return true;
       };
 
-      const layersToTry: Array<"F.SilkS" | "B.SilkS"> =
-        preferredLayer === "F.SilkS" ? ["F.SilkS", "B.SilkS"] : ["B.SilkS", "F.SilkS"];
-      const fontSizes = [0.75, 0.6];
+      const layersToTry: Array<"F.SilkS" | "B.SilkS"> = strictLayerOnly
+        ? [preferredLayer]
+        : preferredLayer === "F.SilkS"
+        ? ["F.SilkS", "B.SilkS"]
+        : ["B.SilkS", "F.SilkS"];
+      const fontSizes = preferredLayer === "B.SilkS" ? [1.05, 0.85, 0.7] : [0.75, 0.6];
       for (const layer of layersToTry) {
         for (const fs of fontSizes) {
           const halfW = (text.length * fs * 0.62) / 2;
           const halfH = fs * 0.68;
-          // Prefer clean gap near bottom edge, top edge, then interior open gaps
-          const candYs = [rMm(y1 - 0.9 - halfH), rMm(y0 + 0.9 + halfH)];
-          for (let gy = y0 + 2.0; gy <= y1 - 2.0; gy += 2.0) candYs.push(rMm(gy));
+          const candYs =
+            layer === "B.SilkS"
+              ? [rMm((y0 + y1) / 2), rMm(y0 + (y1 - y0) * 0.35), rMm(y0 + (y1 - y0) * 0.65), rMm(y1 - 1.2 - halfH), rMm(y0 + 1.2 + halfH)]
+              : [rMm(y1 - 0.9 - halfH), rMm(y0 + 0.9 + halfH)];
+          for (let gy = y0 + 2.0; gy <= y1 - 2.0; gy += 1.5) candYs.push(rMm(gy));
           const candXs = [rMm((x0 + x1) / 2)];
-          for (let gx = x0 + halfW + 0.8; gx <= x1 - halfW - 0.8; gx += 2.5) candXs.push(rMm(gx));
+          for (let gx = x0 + halfW + 0.8; gx <= x1 - halfW - 0.8; gx += 2.0) candXs.push(rMm(gx));
           for (const cy of candYs) {
             for (const cx of candXs) {
               if (checkFree(cx, cy, halfW, halfH, layer)) {
+                silkLayout.occupiedRects.push({
+                  x1: cx - halfW,
+                  y1: cy - halfH,
+                  x2: cx + halfW,
+                  y2: cy + halfH,
+                  layer,
+                });
                 return { x: cx, y: cy, size: fs, layer };
               }
             }
@@ -3409,6 +3897,22 @@ function renderKicadPcbFile(state: PcbBoardState): string {
       }
       return null;
     };
+
+    // Custom BOTTOM silkscreen text (B.SilkS, mirrored automatically so it reads cleanly on the back!)
+    const bottomSilkLines = (state.options.bottomSilkscreenText || "")
+      .split(/\r?\n|\|/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (bottomSilkLines.length > 0) {
+      for (const lineText of bottomSilkLines) {
+        const spot = findFreeSilkSpot(lineText, "B.SilkS", true);
+        if (spot) {
+          lines.push(
+            `  (gr_text "${escapeSexpr(lineText)}" (at ${spot.x} ${spot.y} 0) (layer "B.SilkS") (uuid "${crypto.randomUUID()}") (effects (font (size ${spot.size} ${spot.size}) (thickness ${rMm(Math.max(0.12, spot.size * 0.16))})) (justify mirror)))`
+          );
+        }
+      }
+    }
 
     const titleSpot = findFreeSilkSpot(silkTitleRaw, "F.SilkS");
     if (titleSpot) {
@@ -3633,6 +4137,12 @@ export function buildKicadPcbFromSchematic(
   for (const name of netNamesSet) nets.push({ id: nextNetId++, name });
 
   const defaultTopPlaneNet = detectTopVccNet(nets);
+  const detectedVinProtNet =
+    nets.find((n) => /VIN_PROT|VIN_FILT/i.test(n.name))?.name ||
+    nets.find((n) => /VIN/i.test(n.name))?.name ||
+    defaultTopPlaneNet;
+  const detectedVinRawNet =
+    nets.find((n) => /VIN_RAW/i.test(n.name))?.name || detectedVinProtNet;
   const netNamesLookup = new Map<string, string>();
   for (const n of nets) {
     if (n.name) netNamesLookup.set(n.name.toUpperCase(), n.name);
@@ -3640,11 +4150,57 @@ export function buildKicadPcbFromSchematic(
   const canonicalizePlaneNet = (raw: string | undefined, fallback: string): string => {
     const t = raw?.trim();
     if (!t) return fallback;
-    if (t.toLowerCase() === "none" || t.toLowerCase() === "off") return "none";
-    if (t.toUpperCase() === "VCC" || t.toUpperCase() === "VOUT" || t.toUpperCase() === "+5V") {
+    const low = t.toLowerCase();
+    if (low === "none" || low === "off" || low === "remove" || low === "disable") return "none";
+    const up = t.toUpperCase();
+    if (netNamesLookup.has(up)) return netNamesLookup.get(up)!;
+    if (netNamesLookup.has(`+${up}`)) return netNamesLookup.get(`+${up}`)!;
+    if (up === "GROUND" || up === "GND" || low.includes("ground")) return "GND";
+    if (
+      up === "VCC" ||
+      up === "VOUT" ||
+      up === "+5V" ||
+      up === "5V" ||
+      up === "5V_OUT" ||
+      up === "OUTPUT" ||
+      low.includes("output") ||
+      low.includes("vout") ||
+      /^\+?5v/i.test(t)
+    ) {
       return defaultTopPlaneNet;
     }
-    return netNamesLookup.get(t.toUpperCase()) || t;
+    if (
+      up === "VIN_RAW" ||
+      up === "+VIN_RAW" ||
+      low.includes("raw")
+    ) {
+      return detectedVinRawNet;
+    }
+    if (
+      up === "VIN" ||
+      up === "+VIN" ||
+      up === "INPUT" ||
+      up === "VIN_PROT" ||
+      low.includes("input") ||
+      low.includes("vin") ||
+      /^\+?(?:12|24|30)v/i.test(t)
+    ) {
+      return detectedVinProtNet;
+    }
+    if (up === "SWITCH" || up === "SW" || low.includes("switch")) {
+      return netNamesLookup.get("SW") || "SW";
+    }
+    if (up === "FEEDBACK" || up === "FB" || low.includes("feedback")) {
+      return netNamesLookup.get("FB") || "FB";
+    }
+    if (low.includes("led")) {
+      return netNamesLookup.get("LED_A") || "LED_A";
+    }
+    // Partial substring fallback against actual board nets
+    for (const [k, v] of netNamesLookup.entries()) {
+      if (k.includes(up) || up.includes(k)) return v;
+    }
+    return t;
   };
 
   const bottomPlaneEnabled =
@@ -3743,9 +4299,45 @@ export function buildKicadPcbFromSchematic(
         ? Math.max(1.2, Math.min(5.0, Number(rawOptions.componentSpacingMm)))
         : prevOpts.componentSpacingMm ?? 1.8,
     silkscreenTitle: rawOptions?.silkscreenTitle ?? prevOpts.silkscreenTitle,
-    netLayerPreferences: rawOptions?.netLayerPreferences ?? prevOpts.netLayerPreferences,
-    netTraceWidthsMm: rawOptions?.netTraceWidthsMm ?? prevOpts.netTraceWidthsMm,
-    priorityNetsFirst: rawOptions?.priorityNetsFirst ?? prevOpts.priorityNetsFirst,
+    bottomSilkscreenText:
+      rawOptions && "bottomSilkscreenText" in rawOptions
+        ? rawOptions.bottomSilkscreenText
+        : prevOpts.bottomSilkscreenText,
+    showValuesOnSilkscreen:
+      rawOptions?.showValuesOnSilkscreen !== undefined
+        ? rawOptions.showValuesOnSilkscreen
+        : prevOpts.showValuesOnSilkscreen ?? true,
+    zoneClearanceMm:
+      rawOptions?.zoneClearanceMm != null && Number.isFinite(rawOptions.zoneClearanceMm)
+        ? Math.max(0.22, Math.min(1.2, Number(rawOptions.zoneClearanceMm)))
+        : prevOpts.zoneClearanceMm,
+    rerouteSeed:
+      rawOptions?.rerouteSeed != null && Number.isFinite(rawOptions.rerouteSeed)
+        ? Math.max(0, Math.trunc(Number(rawOptions.rerouteSeed)))
+        : prevOpts.rerouteSeed ?? 0,
+    netLayerPreferences: (() => {
+      const src = rawOptions?.netLayerPreferences ?? prevOpts.netLayerPreferences;
+      if (!src) return undefined;
+      const out: Record<string, "F.Cu" | "B.Cu" | "auto"> = {};
+      for (const [k, v] of Object.entries(src)) {
+        out[canonicalizePlaneNet(k, k)] = v;
+      }
+      return out;
+    })(),
+    netTraceWidthsMm: (() => {
+      const src = rawOptions?.netTraceWidthsMm ?? prevOpts.netTraceWidthsMm;
+      if (!src) return undefined;
+      const out: Record<string, number> = {};
+      for (const [k, v] of Object.entries(src)) {
+        out[canonicalizePlaneNet(k, k)] = v;
+      }
+      return out;
+    })(),
+    priorityNetsFirst: (() => {
+      const src = rawOptions?.priorityNetsFirst ?? prevOpts.priorityNetsFirst;
+      if (!src) return undefined;
+      return src.map((n) => canonicalizePlaneNet(n, n));
+    })(),
     componentOverrides: rawOptions?.componentOverrides ?? prevOpts.componentOverrides,
   };
 
@@ -3788,14 +4380,17 @@ export function buildKicadPcbFromSchematic(
         placed.footprints,
         passOpts,
         resolvedTopPlaneNet,
-        pass - 1
+        pass - 1 + (passOpts.rerouteSeed ?? 0)
       );
       tracks = routed.tracks;
       vias = routed.vias;
     }
 
     if (passOpts.stage === "polygons" || passOpts.stage === "routed") {
-      const zoneClr = Math.max(0.3, (passOpts.clearanceMm ?? 0.25) + 0.08);
+      const zoneClr =
+        passOpts.zoneClearanceMm != null && Number.isFinite(passOpts.zoneClearanceMm)
+          ? Math.max(0.22, passOpts.zoneClearanceMm)
+          : Math.max(0.3, (passOpts.clearanceMm ?? 0.25) + 0.08);
       const splitGapHalf = 0.45;
       const computeDynamicSplitRatio = (
         leftNetName: string,
@@ -4102,7 +4697,7 @@ export function modifyKicadPcb(
   project: KicadProjectState,
   plan: EngineeringDesignPlan | null,
   req: PcbModifyRequest
-): { board: PcbBoardState; summary: string; svgPreview: string } {
+): { board: PcbBoardState; summary: string; svgPreview: string; changesDetected: PcbModifyDiff } {
   const existing = getActivePcbBoard();
   const baseOpts: PcbBoardOptions =
     existing && existing.slug === project.slug
@@ -4207,7 +4802,82 @@ export function modifyKicadPcb(
     ...(req.netTraceWidthsMm || {}),
   };
 
-  return buildKicadPcbFromSchematic(project, plan, {
+  // Resolve split polygon edits cleanly (supports standalone topSplitRatio, swapTopSplit, or disabling topCopperPlane!)
+  let resolvedTopSplitReq: PcbSplitPlaneConfig | null | undefined =
+    "topSplitPlanes" in req
+      ? req.topSplitPlanes
+      : req.topCopperPlane === false || req.topPlaneNet
+      ? null
+      : baseOpts.topSplitPlanes;
+  if (req.swapTopSplit && resolvedTopSplitReq) {
+    resolvedTopSplitReq = {
+      leftNet: resolvedTopSplitReq.rightNet,
+      rightNet: resolvedTopSplitReq.leftNet,
+      ...(resolvedTopSplitReq.splitRatio !== undefined
+        ? { splitRatio: rMm(1 - resolvedTopSplitReq.splitRatio) }
+        : {}),
+    };
+  }
+  if (req.topSplitRatio !== undefined && Number.isFinite(req.topSplitRatio) && resolvedTopSplitReq) {
+    resolvedTopSplitReq = {
+      ...resolvedTopSplitReq,
+      splitRatio: Math.max(0.22, Math.min(0.78, Number(req.topSplitRatio))),
+    };
+  }
+
+  let resolvedBottomSplitReq: PcbSplitPlaneConfig | null | undefined =
+    "bottomSplitPlanes" in req
+      ? req.bottomSplitPlanes
+      : req.groundPlane === false || req.bottomPlaneNet
+      ? null
+      : baseOpts.bottomSplitPlanes;
+  if (req.swapBottomSplit && resolvedBottomSplitReq) {
+    resolvedBottomSplitReq = {
+      leftNet: resolvedBottomSplitReq.rightNet,
+      rightNet: resolvedBottomSplitReq.leftNet,
+      ...(resolvedBottomSplitReq.splitRatio !== undefined
+        ? { splitRatio: rMm(1 - resolvedBottomSplitReq.splitRatio) }
+        : {}),
+    };
+  }
+  if (req.bottomSplitRatio !== undefined && Number.isFinite(req.bottomSplitRatio) && resolvedBottomSplitReq) {
+    resolvedBottomSplitReq = {
+      ...resolvedBottomSplitReq,
+      splitRatio: Math.max(0.22, Math.min(0.78, Number(req.bottomSplitRatio))),
+    };
+  }
+
+  // Snapshot before-state so we can PROVE whether the modification actually changed the board!
+  const beforeSig = existing
+    ? {
+        w: existing.widthMm,
+        h: existing.heightMm,
+        cr: existing.options.cornerRadiusMm,
+        margin: existing.options.boardMarginMm,
+        holes: existing.options.mountingHoles,
+        zonesSig: JSON.stringify(
+          existing.zones.map((z) => ({
+            l: z.layer,
+            n: z.netName,
+            c: z.clearance,
+            o: z.outline.map((p) => [p.x, p.y]),
+          }))
+        ),
+        tracksSig: JSON.stringify(
+          existing.tracks.map((t) => [t.layer, t.netName, t.x1, t.y1, t.x2, t.y2, t.width])
+        ),
+        fpsSig: JSON.stringify(
+          existing.footprints.map((f) => [f.ref, f.x, f.y, f.rotation, f.side])
+        ),
+        silkSig: JSON.stringify({
+          t: existing.options.silkscreenTitle || "",
+          b: existing.options.bottomSilkscreenText || "",
+          v: existing.options.showValuesOnSilkscreen ?? true,
+        }),
+      }
+    : null;
+
+  const built = buildKicadPcbFromSchematic(project, plan, {
     stage: req.stage ?? baseOpts.stage,
     sizeMode: nextSizeMode,
     widthMm: nextWidth,
@@ -4216,20 +4886,13 @@ export function modifyKicadPcb(
     connectorPlacement: req.connectorPlacement ?? baseOpts.connectorPlacement,
     groundPlane: req.groundPlane ?? baseOpts.groundPlane,
     bottomPlaneNet: req.bottomPlaneNet ?? baseOpts.bottomPlaneNet,
-    topCopperPlane: req.topCopperPlane ?? baseOpts.topCopperPlane,
+    topCopperPlane:
+      resolvedTopSplitReq !== null && resolvedTopSplitReq !== undefined
+        ? req.topCopperPlane ?? true
+        : req.topCopperPlane ?? baseOpts.topCopperPlane,
     topPlaneNet: req.topPlaneNet ?? baseOpts.topPlaneNet,
-    topSplitPlanes:
-      "topSplitPlanes" in req
-        ? req.topSplitPlanes
-        : req.topPlaneNet
-        ? null
-        : baseOpts.topSplitPlanes,
-    bottomSplitPlanes:
-      "bottomSplitPlanes" in req
-        ? req.bottomSplitPlanes
-        : req.bottomPlaneNet
-        ? null
-        : baseOpts.bottomSplitPlanes,
+    topSplitPlanes: resolvedTopSplitReq,
+    bottomSplitPlanes: resolvedBottomSplitReq,
     topGroundPlane: req.topGroundPlane ?? baseOpts.topGroundPlane,
     layers: req.layers ?? baseOpts.layers,
     powerTraceWidthMm: req.powerTraceWidthMm ?? baseOpts.powerTraceWidthMm,
@@ -4243,13 +4906,100 @@ export function modifyKicadPcb(
     boardMarginMm: req.boardMarginMm ?? baseOpts.boardMarginMm ?? 2.0,
     customOutline: nextCustomOutline,
     clearanceMm: req.clearanceMm ?? baseOpts.clearanceMm,
+    zoneClearanceMm: req.zoneClearanceMm ?? baseOpts.zoneClearanceMm,
+    rerouteSeed:
+      req.rerouteSeed !== undefined
+        ? req.rerouteSeed
+        : baseOpts.rerouteSeed ?? 0,
     componentSpacingMm: req.componentSpacingMm ?? baseOpts.componentSpacingMm,
     silkscreenTitle: req.silkscreenTitle ?? baseOpts.silkscreenTitle,
+    bottomSilkscreenText:
+      "bottomSilkscreenText" in req
+        ? req.bottomSilkscreenText
+        : baseOpts.bottomSilkscreenText,
+    showValuesOnSilkscreen:
+      req.showValuesOnSilkscreen !== undefined
+        ? req.showValuesOnSilkscreen
+        : baseOpts.showValuesOnSilkscreen ?? true,
     netLayerPreferences: nextLayerPrefs,
     netTraceWidthsMm: nextTraceWidths,
     priorityNetsFirst: req.priorityNetsFirst ?? baseOpts.priorityNetsFirst,
     componentOverrides: overrides,
   });
+
+  const after = built.board;
+  const details: string[] = [];
+  let outlineChanged = !beforeSig;
+  let zonesChanged = !beforeSig;
+  let tracksChanged = !beforeSig;
+  let footprintsChanged = !beforeSig;
+  let silkscreenChanged = !beforeSig;
+
+  if (beforeSig) {
+    outlineChanged =
+      beforeSig.w !== after.widthMm ||
+      beforeSig.h !== after.heightMm ||
+      beforeSig.cr !== after.options.cornerRadiusMm ||
+      beforeSig.holes !== after.options.mountingHoles;
+    if (outlineChanged) {
+      details.push(`Outline: ${beforeSig.w}x${beforeSig.h}mm -> ${after.widthMm}x${after.heightMm}mm`);
+    }
+    const afterZonesSig = JSON.stringify(
+      after.zones.map((z) => ({
+        l: z.layer,
+        n: z.netName,
+        c: z.clearance,
+        o: z.outline.map((p) => [p.x, p.y]),
+      }))
+    );
+    zonesChanged = beforeSig.zonesSig !== afterZonesSig;
+    if (zonesChanged) {
+      details.push(
+        `Zones updated: ${after.zones.map((z) => `${z.layer}=${z.netName}`).join(", ") || "none"}`
+      );
+    }
+    const afterTracksSig = JSON.stringify(
+      after.tracks.map((t) => [t.layer, t.netName, t.x1, t.y1, t.x2, t.y2, t.width])
+    );
+    tracksChanged = beforeSig.tracksSig !== afterTracksSig;
+    if (tracksChanged) {
+      details.push(`Tracks re-routed (${after.tracks.length} segments, ${after.vias.length} vias)`);
+    }
+    const afterFpsSig = JSON.stringify(
+      after.footprints.map((f) => [f.ref, f.x, f.y, f.rotation, f.side])
+    );
+    footprintsChanged = beforeSig.fpsSig !== afterFpsSig;
+    if (footprintsChanged) {
+      details.push(`Component placement/orientations updated`);
+    }
+    const afterSilkSig = JSON.stringify({
+      t: after.options.silkscreenTitle || "",
+      b: after.options.bottomSilkscreenText || "",
+      v: after.options.showValuesOnSilkscreen ?? true,
+    });
+    silkscreenChanged = beforeSig.silkSig !== afterSilkSig;
+    if (silkscreenChanged) {
+      details.push(`Silkscreen & visible values updated`);
+    }
+  }
+
+  const changesDetected: PcbModifyDiff = {
+    anyChanged:
+      outlineChanged ||
+      zonesChanged ||
+      tracksChanged ||
+      footprintsChanged ||
+      silkscreenChanged ||
+      (req.stage !== undefined && existing?.stage !== after.stage),
+    outlineChanged,
+    zonesChanged,
+    tracksChanged,
+    footprintsChanged,
+    silkscreenChanged,
+    details,
+  };
+
+  return { ...built, changesDetected };
 }
 
 // ---------------------------------------------------------------------------
