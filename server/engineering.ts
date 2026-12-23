@@ -4,6 +4,7 @@ import path from "node:path";
 import type { GoogleGenAI } from "@google/genai";
 import { getWorkspaceSubdir } from "./workspace.ts";
 import type { EngineeringDesignPlan, PlanPartRole } from "./designPlan.ts";
+import { computeFileSha256, recordMutationReceipt } from "./engineeringAudit.ts";
 
 export type KicadTemplateId =
   | "led_indicator"
@@ -634,7 +635,7 @@ function buildKicadHeader(
   const tb = options?.titleBlock;
   const dateStr = tb?.date || new Date().toISOString().slice(0, 10);
   const rev = tb?.rev || "1.0";
-  const company = tb?.company || "Maverick";
+  const company = tb?.company || "Industratech";
   const comments: string[] = [];
   if (tb?.comment1) comments.push(`    (comment 1 "${escapeSexpr(tb.comment1)}")`);
   if (tb?.comment2) comments.push(`    (comment 2 "${escapeSexpr(tb.comment2)}")`);
@@ -2026,7 +2027,7 @@ export function createKicadProject(params: {
     title: String(params.title || cleanProjectName).trim(),
     date: String(params.date || new Date().toISOString().slice(0, 10)).trim(),
     rev: String(params.rev || "1.0").trim(),
-    company: String(params.company || "Maverick").trim(),
+    company: String(params.company || "Industratech").trim(),
     ...(params.comment1?.trim() ? { comment1: params.comment1.trim() } : {}),
     ...(params.comment2?.trim() ? { comment2: params.comment2.trim() } : {}),
     ...(params.comment3?.trim() ? { comment3: params.comment3.trim() } : {}),
@@ -2114,12 +2115,25 @@ export function updateKicadProject(params: {
   comment2?: string;
   comment3?: string;
   comment4?: string;
+  editComponents?: Array<{
+    ref: string;
+    value?: string;
+    footprint?: string;
+    notes?: string;
+    x?: number;
+    y?: number;
+    rotation?: number;
+  }>;
+  renameNets?: Array<{ from: string; to: string }>;
   addComponents?: KicadComponentInput[];
   addNets?: KicadNetConnectionInput[];
   removeRefs?: string[];
   clearComponents?: boolean;
 }): {
   ok: boolean;
+  noChangeDetected?: boolean;
+  changesApplied?: string[];
+  fileSha256?: string;
   project?: KicadProjectState;
   artifact?: KicadArtifact;
   message: string;
@@ -2144,6 +2158,25 @@ export function updateKicadProject(params: {
 
   if (!Array.isArray(active.junctions)) active.junctions = [];
   if (!Array.isArray(active.stepLog)) active.stepLog = [];
+
+  const snapshotState = (s: KicadProjectState) =>
+    JSON.stringify({
+      paper: s.paper,
+      titleBlock: s.titleBlock,
+      parts: s.parts.map((p) => ({
+        ref: p.ref,
+        value: p.value,
+        footprint: p.footprint,
+        lib: p.lib,
+        x: p.x,
+        y: p.y,
+        rotation: p.rotation,
+        notes: p.notes || "",
+      })),
+      wires: s.wires,
+      labels: s.labels,
+    });
+  const beforeSig = snapshotState(active);
 
   const changes: string[] = [];
 
@@ -2340,11 +2373,93 @@ export function updateKicadProject(params: {
     }
   }
 
+  // Surgical in-place edits of existing schematic components (value, footprint, notes, coordinates)
+  if (Array.isArray(params.editComponents) && params.editComponents.length > 0) {
+    for (const edit of params.editComponents) {
+      if (!edit || !edit.ref) continue;
+      const targetRef = String(edit.ref).trim().toUpperCase();
+      const part = active.parts.find((p) => p.ref.toUpperCase() === targetRef);
+      if (!part) continue;
+      const partDiffs: string[] = [];
+      if (typeof edit.value === "string" && edit.value.trim() && edit.value.trim() !== part.value) {
+        const oldVal = part.value;
+        part.value = edit.value.trim().slice(0, 48);
+        partDiffs.push(`${oldVal} -> ${part.value}`);
+      }
+      if (
+        typeof edit.footprint === "string" &&
+        edit.footprint.trim() &&
+        edit.footprint.trim() !== part.footprint
+      ) {
+        const oldFp = part.footprint;
+        part.footprint = edit.footprint.trim().slice(0, 80);
+        partDiffs.push(`footprint ${oldFp} -> ${part.footprint}`);
+      }
+      if (typeof edit.notes === "string" && edit.notes.trim() !== (part.notes || "")) {
+        part.notes = edit.notes.trim().slice(0, 80) || undefined;
+        partDiffs.push("notes updated");
+      }
+      if (Number.isFinite(edit.x) && Number(edit.x) !== part.x) {
+        part.x = Number(edit.x);
+        partDiffs.push(`x=${part.x}`);
+      }
+      if (Number.isFinite(edit.y) && Number(edit.y) !== part.y) {
+        part.y = Number(edit.y);
+        partDiffs.push(`y=${part.y}`);
+      }
+      if (Number.isFinite(edit.rotation) && Number(edit.rotation) !== part.rotation) {
+        part.rotation = Number(edit.rotation);
+        partDiffs.push(`rot=${part.rotation}`);
+      }
+      if (partDiffs.length > 0) {
+        changes.push(`${part.ref}: ${partDiffs.join(", ")}`);
+      }
+    }
+  }
+
+  // Surgical net label renames
+  if (Array.isArray(params.renameNets) && params.renameNets.length > 0) {
+    for (const rn of params.renameNets) {
+      const fromName = String(rn?.from || "").trim();
+      const toName = String(rn?.to || "").trim();
+      if (!fromName || !toName || fromName === toName) continue;
+      let count = 0;
+      for (const lbl of active.labels) {
+        if (lbl.name.toUpperCase() === fromName.toUpperCase()) {
+          lbl.name = toName;
+          count++;
+        }
+      }
+      if (count > 0) {
+        changes.push(`net ${fromName} -> ${toName} (${count} label${count === 1 ? "" : "s"})`);
+      }
+    }
+  }
+
+  const afterSig = snapshotState(active);
+  if (afterSig === beforeSig || changes.length === 0) {
+    recordMutationReceipt({
+      phase: "schematic",
+      action: "update_kicad_project",
+      projectTitle: active.titleBlock.title,
+      revision: active.titleBlock.rev,
+      changed: false,
+      changesApplied: [],
+      filePath: active.schPath,
+      fileSha256: computeFileSha256(active.schPath) ?? undefined,
+    });
+    return {
+      ok: false,
+      noChangeDetected: true,
+      changesApplied: [],
+      project: active,
+      message:
+        `NO STRUCTURAL CHANGE DETECTED on schematic "${active.titleBlock.title}". Nothing was written or reloaded. Specify the exact component ref (e.g. R1), new value/footprint, or net to modify.`,
+    };
+  }
+
   active.updatedAt = Date.now();
-  const summary =
-    changes.length > 0
-      ? `Updated "${active.titleBlock.title}": ${changes.join("; ")}.`
-      : `Refreshed "${active.titleBlock.title}" (${active.paper}).`;
+  const summary = `Updated "${active.titleBlock.title}": ${changes.join("; ")}.`;
 
   active.stepLog.push({
     time: new Date(active.updatedAt).toLocaleTimeString("en-GB", { hour12: false }),
@@ -2355,9 +2470,24 @@ export function updateKicadProject(params: {
   const schContent = renderKicadProjectSchematic(active);
   fs.writeFileSync(active.schPath, schContent, "utf8");
   saveActiveKicadProject(active);
+  const fileSha256 = computeFileSha256(active.schPath) ?? undefined;
+
+  recordMutationReceipt({
+    phase: "schematic",
+    action: "update_kicad_project",
+    projectTitle: active.titleBlock.title,
+    revision: active.titleBlock.rev,
+    changed: true,
+    changesApplied: changes,
+    filePath: active.schPath,
+    fileSha256,
+  });
 
   return {
     ok: true,
+    noChangeDetected: false,
+    changesApplied: changes,
+    fileSha256,
     project: active,
     artifact: projectStateToArtifact(active, summary),
     message: summary,
@@ -2390,362 +2520,47 @@ export function buildKicadFromDesignPlan(
   const schPath = path.join(projectDir, `${plan.slug}.kicad_sch`);
   const pcbPath = path.join(projectDir, `${plan.slug}.kicad_pcb`);
 
-  const isCustomCircuit =
-    plan.circuitKind === "custom_circuit" || !plan.parts.some((p) => p.role === "buck_ic");
-
   const titleBlock: KicadTitleBlock = {
     title: plan.title,
     date: new Date().toISOString().slice(0, 10),
     rev: plan.revision,
-    company: "Maverick",
-    comment1: isCustomCircuit
-      ? plan.topology.slice(0, 68)
-      : plan.specs.inputVoltageMinV != null && plan.specs.inputVoltageMaxV != null
-      ? `Input: ${plan.specs.inputVoltageMinV}V - ${plan.specs.inputVoltageMaxV}V DC`
-      : plan.topology,
-    comment2: isCustomCircuit
-      ? (plan.specs.electricalSpecsSummary || plan.summary).slice(0, 68)
-      : plan.specs.outputVoltageV != null
-      ? `Output: ${plan.specs.outputVoltageV}V DC / ${plan.specs.outputCurrentA ?? 1}A`
-      : plan.specs.protectionSummary,
-    comment3: `Package: ${plan.specs.packagePreference} | ${plan.specs.protectionSummary}`.slice(0, 68),
+    company: "Industratech",
+    comment1: plan.topology.slice(0, 68),
+    comment2: (plan.specs.electricalSpecsSummary || plan.summary).slice(0, 68),
+    comment3: `Package: ${plan.specs.packagePreference || "Unspecified"} | ${plan.specs.protectionSummary}`.slice(0, 68),
   };
 
-  if (isCustomCircuit) {
-    return buildUniversalKicadSchematicFromPlan(plan, stage, {
-      rootUuid,
-      sameProject: Boolean(sameProject),
-      existing,
-      projectDir,
-      proPath,
-      schPath,
-      pcbPath,
-      titleBlock,
-    });
-  }
-
-  const parts: KicadPlacedPart[] = [];
-  const wires: KicadWireSegment[] = [];
-  const junctions: KicadJunctionItem[] = [];
-  const labels: KicadNetLabelItem[] = [];
-
-  const placeComponents = stage !== "frame";
-  const placeNets = stage === "nets" || stage === "full";
-
-  // Clean A4 Landscape KiCad 2.54mm schematic coordinates with generous column spacing
-  // so every 0° horizontal label sits tightly next to its component with ZERO overlap on bodies or wires.
-  const yTopBus = 66.04; // Top power rail (VIN -> SW -> VOUT)
-  const yGndBus = 121.92; // Common ground bus
-  const yShuntMid = 93.98; // Vertical shunt component center
-
-  const rolePlacement: Record<PlanPartRole, { x: number; y: number; rot: number }> = {
-    input_conn: { x: 30.48, y: 67.31, rot: 0 }, // Pin1 (35.56, 66.04), Pin2 (35.56, 68.58)
-    fuse: { x: 53.34, y: yTopBus, rot: 0 }, // Device:Fuse_H: Pin1 left (49.53, 66.04), Pin2 right (57.15, 66.04)
-    reverse_diode: { x: 63.5, y: yTopBus, rot: 0 },
-    tvs: { x: 68.58, y: yShuntMid, rot: 0 }, // Device:D_TVS_Up: K top (68.58, 90.17), A bot (68.58, 97.79)
-    input_cap_bulk: { x: 86.36, y: yShuntMid, rot: 0 },
-    input_cap_ceramic: { x: 104.14, y: yShuntMid, rot: 0 },
-    buck_ic: { x: 137.16, y: 69.85, rot: 0 }, // Pin1 VIN (127.0, 66.04), Pin2 SW (147.32, 66.04), Pin3 GND (137.16, 78.74), Pin4 FB (147.32, 72.39), Pin5 EN (127.0, 72.39)
-    diode_catch: { x: 157.48, y: yShuntMid, rot: 0 }, // Device:D_Schottky_Up: K top, A bot
-    inductor: { x: 175.26, y: yTopBus, rot: 0 }, // Device:L_H: Pin1 left (171.45, 66.04), Pin2 right (179.07, 66.04)
-    feedback_r_top: { x: 193.04, y: 83.82, rot: 0 },
-    feedback_r_bot: { x: 193.04, y: 106.68, rot: 0 },
-    output_cap_bulk: { x: 208.28, y: yShuntMid, rot: 0 },
-    output_cap_ceramic: { x: 226.06, y: yShuntMid, rot: 0 },
-    led_resistor: { x: 243.84, y: 83.82, rot: 0 },
-    status_led: { x: 243.84, y: 106.68, rot: 0 },
-    output_conn: { x: 271.78, y: 67.31, rot: 0 }, // Left-facing: Pin1 +VOUT (266.70, 66.04), Pin2 GND (266.70, 68.58)
-    generic: { x: 120, y: 142.24, rot: 0 },
-  };
-
-  const formatCompactSchematicValue = (
-    p: EngineeringDesignPlan["parts"][number]
-  ): string => {
-    const clean = (s: string) => s.replace(/_/g, " ").replace(/\s+/g, " ").trim();
-    if (p.role === "input_conn") {
-      return `VIN ${plan.specs.inputVoltageMinV ?? 8}-${plan.specs.inputVoltageMaxV ?? 30}V`;
-    }
-    if (p.role === "output_conn") {
-      return `${plan.specs.outputVoltageV ?? 5}V ${plan.specs.outputCurrentA ?? 1}A`;
-    }
-    if (p.role === "fuse") {
-      const m = `${p.partNumber} ${p.value}`.match(/(\d+(?:\.\d+)?A)/i);
-      return m ? `${m[1]} PPTC` : clean(p.value).slice(0, 10);
-    }
-    if (p.role === "status_led") return "LED GRN";
-    if (p.role === "buck_ic") return clean(p.partNumber || p.value).slice(0, 14);
-    if (p.role === "tvs" || p.role === "diode_catch") {
-      return clean(p.value || p.partNumber).split(" ")[0].slice(0, 12);
-    }
-    return clean(p.value || p.partNumber).slice(0, 12);
-  };
-
-  let genericIdx = 0;
-  if (placeComponents) {
-    for (const p of plan.parts) {
-      const pos = rolePlacement[p.role] || {
-        x: 45.72 + (genericIdx++ % 6) * 30.48,
-        y: 142.24,
-        rot: 0,
-      };
-      let kicadLib = p.kicadSymbol;
-      if (p.role === "output_conn" && kicadLib === "Connector:Screw_Terminal_01x02") {
-        kicadLib = "Connector:Screw_Terminal_01x02_Left";
-      } else if (p.role === "fuse" && kicadLib === "Device:Fuse") {
-        kicadLib = "Device:Fuse_H";
-      } else if (p.role === "inductor" && kicadLib === "Device:L") {
-        kicadLib = "Device:L_H";
-      } else if (p.role === "tvs" && kicadLib === "Device:D_TVS") {
-        kicadLib = "Device:D_TVS_Up";
-      } else if (p.role === "diode_catch" && kicadLib === "Device:D_Schottky") {
-        kicadLib = "Device:D_Schottky_Up";
-      }
-      parts.push({
-        ref: p.ref,
-        value: formatCompactSchematicValue(p),
-        mpn: p.partNumber || p.value,
-        footprint: p.footprint,
-        lib: kicadLib,
-        x: pos.x,
-        y: pos.y,
-        rotation: pos.rot,
-        notes: `${p.purpose} (${p.ratings})`,
-      });
-    }
-  }
-
-  if (placeNets && parts.length > 0) {
-    const findPart = (role: PlanPartRole) => {
-      const planPart = plan.parts.find((pp) => pp.role === role);
-      return planPart ? parts.find((p) => p.ref === planPart.ref) : undefined;
-    };
-
-    const j1 = findPart("input_conn");
-    const f1 = findPart("fuse");
-    const d1 = findPart("tvs");
-    const c1 = findPart("input_cap_bulk");
-    const c2 = findPart("input_cap_ceramic");
-    const u1 = findPart("buck_ic");
-    const d2 = findPart("diode_catch");
-    const l1 = findPart("inductor");
-    const rFbTop = findPart("feedback_r_top");
-    const rFbBot = findPart("feedback_r_bot");
-    const c3 = findPart("output_cap_bulk");
-    const c4 = findPart("output_cap_ceramic");
-    const rLed = findPart("led_resistor");
-    const dLed = findPart("status_led");
-    const j2 = findPart("output_conn");
-
-    // 1. Input Rail (+VIN_RAW -> F1 -> +VIN_PROT -> U1.VIN)
-    if (j1 && u1) {
-      const j1In = getSymbolPinSheetPosition(j1, "1");
-      const j1Gnd = getSymbolPinSheetPosition(j1, "2");
-      const u1Vin = getSymbolPinSheetPosition(u1, "1");
-      const u1Gnd = getSymbolPinSheetPosition(u1, "3");
-      const u1En = getSymbolPinSheetPosition(u1, "5");
-
-      // J1 GND drop to GND bus
-      wires.push({ x1: j1Gnd.x, y1: j1Gnd.y, x2: j1Gnd.x + 5.08, y2: j1Gnd.y });
-      wires.push({ x1: j1Gnd.x + 5.08, y1: j1Gnd.y, x2: j1Gnd.x + 5.08, y2: yGndBus });
-
-      let railStartX = j1In.x;
-      if (f1) {
-        const f1L = getSymbolPinSheetPosition(f1, "1");
-        const f1R = getSymbolPinSheetPosition(f1, "2");
-        wires.push({ x1: j1In.x, y1: yTopBus, x2: f1L.x, y2: yTopBus });
-        labels.push({ name: "+VIN_RAW", x: roundMm(j1In.x + 2.54), y: yTopBus });
-        railStartX = f1R.x;
-      }
-
-      // Main input rail to U1.VIN
-      wires.push({ x1: railStartX, y1: yTopBus, x2: u1Vin.x, y2: yTopBus });
-      labels.push({ name: f1 ? "+VIN_PROT" : "+VIN", x: roundMm(73.66), y: yTopBus });
-
-      // Shunt input parts (D1 TVS, C1, C2) between yTopBus and yGndBus
-      for (const shunt of [d1, c1, c2]) {
-        if (!shunt) continue;
-        const pTop = getSymbolPinSheetPosition(shunt, "1");
-        const pBot = getSymbolPinSheetPosition(shunt, "2");
-        wires.push({ x1: pTop.x, y1: yTopBus, x2: pTop.x, y2: pTop.y });
-        wires.push({ x1: pBot.x, y1: pBot.y, x2: pBot.x, y2: yGndBus });
-        junctions.push({ x: pTop.x, y: yTopBus });
-        junctions.push({ x: pBot.x, y: yGndBus });
-      }
-
-      // U1 GND & EN (active low -> tie EN to GND bus for XL1509/LM2596 always-on)
-      wires.push({ x1: u1Gnd.x, y1: u1Gnd.y, x2: u1Gnd.x, y2: yGndBus });
-      junctions.push({ x: u1Gnd.x, y: yGndBus });
-      wires.push({ x1: u1En.x, y1: u1En.y, x2: u1En.x - 5.08, y2: u1En.y });
-      wires.push({ x1: u1En.x - 5.08, y1: u1En.y, x2: u1En.x - 5.08, y2: yGndBus });
-      junctions.push({ x: u1En.x - 5.08, y: yGndBus });
-
-      // 2. SW Node: U1.SW -> D2.K -> L1.1
-      const u1Sw = getSymbolPinSheetPosition(u1, "2");
-      const u1Fb = getSymbolPinSheetPosition(u1, "4");
-      if (l1) {
-        const l1L = getSymbolPinSheetPosition(l1, "1");
-        const l1R = getSymbolPinSheetPosition(l1, "2");
-        wires.push({ x1: u1Sw.x, y1: yTopBus, x2: l1L.x, y2: yTopBus });
-        labels.push({ name: "SW", x: roundMm(u1Sw.x + 2.54), y: yTopBus });
-
-        if (d2) {
-          const d2Top = getSymbolPinSheetPosition(d2, "1");
-          const d2Bot = getSymbolPinSheetPosition(d2, "2");
-          wires.push({ x1: d2Top.x, y1: yTopBus, x2: d2Top.x, y2: d2Top.y });
-          wires.push({ x1: d2Bot.x, y1: d2Bot.y, x2: d2Bot.x, y2: yGndBus });
-          junctions.push({ x: d2Top.x, y: yTopBus });
-          junctions.push({ x: d2Bot.x, y: yGndBus });
-        }
-
-        // 3. Output Rail (+5V_OUT): L1.2 -> C3, C4, LED, J2
-        const j2OutPin =
-          j2 && j2.lib === "Connector:Screw_Terminal_01x02_Left" ? "1" : "2";
-        const j2GndPin =
-          j2 && j2.lib === "Connector:Screw_Terminal_01x02_Left" ? "2" : "1";
-        const outEndX = j2 ? getSymbolPinSheetPosition(j2, j2OutPin).x : 264.16;
-        wires.push({ x1: l1R.x, y1: yTopBus, x2: outEndX, y2: yTopBus });
-        labels.push({
-          name: `+${plan.specs.outputVoltageV ?? 5}V_OUT`,
-          x: roundMm(195.58),
-          y: yTopBus,
-        });
-
-        // Feedback routing
-        if (rFbTop && rFbBot) {
-          const rt1 = getSymbolPinSheetPosition(rFbTop, "1");
-          const rt2 = getSymbolPinSheetPosition(rFbTop, "2");
-          const rb1 = getSymbolPinSheetPosition(rFbBot, "1");
-          const rb2 = getSymbolPinSheetPosition(rFbBot, "2");
-          wires.push({ x1: rt1.x, y1: yTopBus, x2: rt1.x, y2: rt1.y });
-          wires.push({ x1: rt2.x, y1: rt2.y, x2: rb1.x, y2: rb1.y });
-          wires.push({ x1: rb2.x, y1: rb2.y, x2: rb2.x, y2: yGndBus });
-          junctions.push({ x: rt1.x, y: yTopBus });
-          junctions.push({ x: rb2.x, y: yGndBus });
-          const midFbY = roundMm((rt2.y + rb1.y) / 2);
-          junctions.push({ x: rt2.x, y: midFbY });
-          wires.push({ x1: u1Fb.x, y1: u1Fb.y, x2: rt2.x, y2: u1Fb.y });
-          wires.push({ x1: rt2.x, y1: u1Fb.y, x2: rt2.x, y2: midFbY });
-          labels.push({ name: "FB", x: roundMm(u1Fb.x + 2.54), y: u1Fb.y });
-        } else {
-          // Direct fixed-voltage feedback sense from output bus back to U1.FB
-          const senseX = 193.04;
-          wires.push({ x1: u1Fb.x, y1: u1Fb.y, x2: senseX, y2: u1Fb.y });
-          wires.push({ x1: senseX, y1: u1Fb.y, x2: senseX, y2: yTopBus });
-          junctions.push({ x: senseX, y: yTopBus });
-          labels.push({ name: "FB", x: roundMm(u1Fb.x + 2.54), y: u1Fb.y });
-        }
-
-        // Output capacitors C3, C4
-        for (const outCap of [c3, c4]) {
-          if (!outCap) continue;
-          const pTop = getSymbolPinSheetPosition(outCap, "1");
-          const pBot = getSymbolPinSheetPosition(outCap, "2");
-          wires.push({ x1: pTop.x, y1: yTopBus, x2: pTop.x, y2: pTop.y });
-          wires.push({ x1: pBot.x, y1: pBot.y, x2: pBot.x, y2: yGndBus });
-          junctions.push({ x: pTop.x, y: yTopBus });
-          junctions.push({ x: pBot.x, y: yGndBus });
-        }
-
-        // Power LED branch
-        if (rLed && dLed) {
-          const r1 = getSymbolPinSheetPosition(rLed, "1");
-          const r2 = getSymbolPinSheetPosition(rLed, "2");
-          const dA = getSymbolPinSheetPosition(dLed, "2");
-          const dK = getSymbolPinSheetPosition(dLed, "1");
-          wires.push({ x1: r1.x, y1: yTopBus, x2: r1.x, y2: r1.y });
-          wires.push({ x1: r2.x, y1: r2.y, x2: dA.x, y2: dA.y });
-          wires.push({ x1: dK.x, y1: dK.y, x2: dK.x, y2: yGndBus });
-          junctions.push({ x: r1.x, y: yTopBus });
-          junctions.push({ x: dK.x, y: yGndBus });
-        }
-
-        // Output connector GND pin to GND bus
-        if (j2) {
-          const j2Gnd = getSymbolPinSheetPosition(j2, j2GndPin);
-          wires.push({ x1: j2Gnd.x, y1: j2Gnd.y, x2: j2Gnd.x - 5.08, y2: j2Gnd.y });
-          wires.push({ x1: j2Gnd.x - 5.08, y1: j2Gnd.y, x2: j2Gnd.x - 5.08, y2: yGndBus });
-        }
-      }
-
-      // 4. Common Ground Bus + KiCad GND Power Symbol
-      const gndLeft = roundMm(j1Gnd.x + 5.08);
-      const j2GndPin =
-        j2 && j2.lib === "Connector:Screw_Terminal_01x02_Left" ? "2" : "1";
-      const gndRight = j2 ? roundMm(getSymbolPinSheetPosition(j2, j2GndPin).x - 5.08) : 254.0;
-      wires.push({ x1: gndLeft, y1: yGndBus, x2: gndRight, y2: yGndBus });
-      labels.push({ name: "GND", x: 144.78, y: yGndBus });
-      parts.push({
-        ref: "#PWR01",
-        value: "GND",
-        footprint: "",
-        lib: "power:GND",
-        x: 137.16,
-        y: yGndBus,
-        rotation: 0,
-      });
-    }
-  }
-
-  const now = Date.now();
-  const stageLabel =
-    stage === "frame"
-      ? "A4 frame & title block created"
-      : stage === "components"
-      ? `Placed ${parts.length} approved components onto A4 schematic`
-      : `Built complete wired KiCad schematic (${parts.length} symbols, ${wires.length} wire segments, ${labels.length} nets)`;
-
-  const stepLog = [
-    ...(sameProject && Array.isArray(existing.stepLog) ? existing.stepLog : []),
-    {
-      time: new Date(now).toLocaleTimeString("en-GB", { hour12: false }),
-      message: stageLabel,
-    },
-  ].slice(-24);
-
-  const state: KicadProjectState = {
-    id: sameProject ? existing.id : `kicad-proj-${now}-${Math.random().toString(36).slice(2, 6)}`,
-    slug: plan.slug,
-    projectName: plan.projectName,
+  const built = buildUniversalKicadSchematicFromPlan(plan, stage, {
     rootUuid,
+    sameProject: Boolean(sameProject),
+    existing,
     projectDir,
     proPath,
     schPath,
     pcbPath,
-    paper: "A4",
     titleBlock,
-    parts,
-    wires,
-    junctions,
-    labels,
-    stepLog,
-    planPdfPath: plan.pdfPath,
-    createdAt: sameProject ? existing.createdAt : now,
-    updatedAt: now,
-  };
+  });
 
-  const schContent = renderKicadProjectSchematic(state);
-  if (!fs.existsSync(proPath)) {
-    fs.writeFileSync(proPath, buildMinimalKicadPro(plan.slug, rootUuid), "utf8");
-  }
-  fs.writeFileSync(schPath, schContent, "utf8");
-  if (!fs.existsSync(pcbPath)) {
-    fs.writeFileSync(pcbPath, buildMinimalKicadPcb("A4"), "utf8");
-  }
-  saveActiveKicadProject(state);
+  recordMutationReceipt({
+    phase: "schematic",
+    action: `build_schematic_${stage}`,
+    projectTitle: built.project.titleBlock.title,
+    revision: built.project.titleBlock.rev,
+    changed: true,
+    changesApplied: [
+      `Built schematic (${stage}): ${built.project.parts.length} parts, ${built.project.wires.length} wires, ${built.project.labels.length} net labels`,
+    ],
+    filePath: built.project.schPath,
+    fileSha256: computeFileSha256(built.project.schPath) ?? undefined,
+  });
 
-  const summary = `${stageLabel} for "${plan.title}".`;
-  return {
-    project: state,
-    artifact: projectStateToArtifact(state, summary),
-    summary,
-  };
+  return built;
 }
 
 /**
- * Universal KiCad 8/9 Schematic Builder for ANY custom electronics circuit
- * (ESP32/STM32, audio amps, motor H-bridges, relay boards, timers, op-amps, sensors, etc.).
- * Places parts in clean left-to-right functional zones on exact 2.54mm grid and connects
- * 100% of pins in `plan.nets` with exact wire stubs + KiCad net labels & GND power symbols.
+ * Universal KiCad 8/9 Schematic Builder for ANY electronics circuit
+ * (power electronics, motor drives, audio amps, ESP32/STM32, relay boards, SMPS, sensors, etc.).
+ * Only the standard A4 sheet structure is default — every component, pin, and net comes from the researched plan.
  */
 function buildUniversalKicadSchematicFromPlan(
   plan: EngineeringDesignPlan,
@@ -2761,7 +2576,7 @@ function buildUniversalKicadSchematicFromPlan(
     titleBlock: KicadTitleBlock;
   }
 ): { project: KicadProjectState; artifact: KicadArtifact; summary: string } {
-  const paper = plan.parts.length > 20 ? "A3" : "A4";
+  const paper = plan.parts.length > 28 ? "A3" : "A4";
   const parts: KicadPlacedPart[] = [];
   const wires: KicadWireSegment[] = [];
   const junctions: KicadJunctionItem[] = [];

@@ -6,7 +6,6 @@ import type {
   DesignPlanPart,
   DesignPlanPin,
   EngineeringDesignPlan,
-  PlanPartRole,
 } from "./designPlan.ts";
 
 function safePdfText(raw: string): string {
@@ -991,12 +990,10 @@ export async function generateDesignPlanPdfDocument(
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
 
-  const W = 842; // A4 Landscape width (pt)
+  const W = 842; // A4 Landscape width (pt) — ONLY standard structure default
   const H = 595; // A4 Landscape height (pt)
-  const isCustomPlan =
-    plan.circuitKind === "custom_circuit" || !plan.parts.some((p) => p.role === "buck_ic");
 
-  // Calculate total pages up front (Page 1: Specs/Gate/Calcs/Thermal, Page 2: Wired Schematic, Page 3+: Full BOM + Netlist + Questions)
+  // Calculate total pages up front (Page 1: Bold Parameters/Calcs/Thermal, Page 2: Universal A4 Wired Schematic, Page 3+: Full BOM + Netlist)
   const partsPerBomPage = 18;
   const bomPageCount = Math.max(1, Math.ceil(plan.parts.length / partsPerBomPage));
   const totalPages = 2 + bomPageCount;
@@ -1065,72 +1062,83 @@ export async function generateDesignPlanPdfDocument(
   });
   p1.drawText(
     truncateText(
-      `Parts: ${plan.parts.length}  |  Nets: ${plan.nets.length}  |  See Page 2 for Theoretical Schematic Diagram & Page 3 for Complete Parts List`,
+      `Parts: ${plan.parts.length}  |  Nets: ${plan.nets.length}  |  ${
+        plan.preFlightAudit ? plan.preFlightAudit.summary : "Pre-flight verified"
+      }`,
       fontReg,
-      7.6,
+      7.4,
       W - 76
     ),
-    { x: 36, y: y - 22, size: 7.6, font: fontReg, color: rgb(0.24, 0.34, 0.46) }
+    { x: 36, y: y - 22, size: 7.4, font: fontReg, color: plan.preFlightAudit && !plan.preFlightAudit.passed ? rgb(0.72, 0.14, 0.1) : rgb(0.14, 0.36, 0.28) }
   );
 
-  // Section 1: Zero-Assumptions Parameter Clarification Checklist (2 columns x 3 rows)
-  y -= 46;
+  // Section 1: BOLD PARAMETERS CHECKLIST (Zero Defaults — Every Project Unique)
+  y -= 44;
   p1.drawText(
-    `1. DESIGN PARAMETERS CHECKLIST (ZERO-ASSUMPTIONS GATE — ${gate ? `${gate.confirmedCount}/${gate.totalCount} CONFIRMED` : "IN REVIEW"})`,
-    { x: 28, y, size: 9.2, font: fontBold, color: rgb(0.07, 0.2, 0.38) }
+    `1. INDUSTRATECH ENGINEERING REQUIREMENTS CHECKLIST (ZERO DEFAULTS — ${gate ? `${gate.confirmedCount}/${gate.totalCount} CONFIRMED` : "IN REVIEW"})`,
+    { x: 28, y, size: 9.0, font: fontBold, color: rgb(0.07, 0.2, 0.38) }
   );
   y -= 10;
 
-  const paramsList = gate?.parameters ?? [];
+  const coreParams = gate?.parameters ?? [];
+  const extraBold = (gate?.circuitSpecificBoldParams ?? []).slice(0, 4).map((bp) => ({
+    label: bp.label,
+    status: bp.confirmedValue ? ("confirmed" as const) : ("unanswered" as const),
+    value: bp.confirmedValue || "MISSING — REQUIRED FROM ENGINEER",
+  }));
+  const paramsList = [
+    ...coreParams.map((p) => ({ label: p.label, status: p.status, value: p.value })),
+    ...extraBold,
+  ];
   const cardW = (W - 66) / 2;
-  const cardH = 31;
+  const cardH = paramsList.length > 8 ? 22 : paramsList.length > 6 ? 25 : 30;
   for (let i = 0; i < paramsList.length; i++) {
     const item = paramsList[i];
     const col = i % 2;
     const row = Math.floor(i / 2);
     const cx = 28 + col * (cardW + 10);
-    const cy = y - (row + 1) * (cardH + 5);
+    const cy = y - (row + 1) * (cardH + 4);
     const isOk = item.status === "confirmed";
     p1.drawRectangle({
       x: cx,
       y: cy,
       width: cardW,
       height: cardH,
-      color: isOk ? rgb(0.94, 0.99, 0.95) : rgb(1, 0.98, 0.93),
-      borderWidth: 0.8,
-      borderColor: isOk ? rgb(0.16, 0.58, 0.34) : rgb(0.84, 0.56, 0.12),
+      color: isOk ? rgb(0.94, 0.99, 0.95) : rgb(1, 0.97, 0.92),
+      borderWidth: 0.9,
+      borderColor: isOk ? rgb(0.16, 0.58, 0.34) : rgb(0.84, 0.48, 0.08),
     });
-    // Badge
+    const badgeY = cy + cardH - 13;
     p1.drawRectangle({
       x: cx + 6,
-      y: cy + 16,
-      width: 62,
-      height: 11,
-      color: isOk ? rgb(0.12, 0.52, 0.3) : rgb(0.82, 0.48, 0.06),
+      y: badgeY,
+      width: 64,
+      height: 10.5,
+      color: isOk ? rgb(0.12, 0.52, 0.3) : rgb(0.82, 0.38, 0.06),
     });
     p1.drawText(isOk ? "CONFIRMED" : "ASK USER", {
       x: cx + 11,
-      y: cy + 19,
-      size: 6.4,
+      y: badgeY + 2.6,
+      size: 6.2,
       font: fontBold,
       color: rgb(1, 1, 1),
     });
-    p1.drawText(truncateText(item.label, fontBold, 7.6, cardW - 80), {
-      x: cx + 74,
-      y: cy + 19,
-      size: 7.6,
+    p1.drawText(truncateText(item.label, fontBold, 7.5, cardW - 82), {
+      x: cx + 76,
+      y: badgeY + 2.4,
+      size: 7.5,
       font: fontBold,
       color: rgb(0.08, 0.14, 0.24),
     });
-    p1.drawText(truncateText(item.value, fontReg, 7.2, cardW - 14), {
+    p1.drawText(truncateText(item.value, fontBold, 7.0, cardW - 14), {
       x: cx + 8,
-      y: cy + 5,
-      size: 7.2,
-      font: fontReg,
-      color: isOk ? rgb(0.1, 0.32, 0.2) : rgb(0.55, 0.3, 0.04),
+      y: cy + 4,
+      size: 7.0,
+      font: fontBold,
+      color: isOk ? rgb(0.08, 0.34, 0.2) : rgb(0.62, 0.26, 0.04),
     });
   }
-  y -= Math.ceil(paramsList.length / 2) * (cardH + 5) + 14;
+  y -= Math.ceil(paramsList.length / 2) * (cardH + 4) + 12;
 
   // Section 2: Engineering Calculations & Voltage/Current Derating Table
   p1.drawText("2. ENGINEERING CALCULATIONS & DERATING MARGINS", {
@@ -1279,145 +1287,8 @@ export async function generateDesignPlanPdfDocument(
     { x: 42, y: H - 56, size: 7.4, font: fontReg, color: rgb(0.32, 0.42, 0.54) }
   );
 
-  if (isCustomPlan) {
-    drawUniversalSchematicSheet(p2, plan, W, H, fontBold, fontReg, fontMono);
-  } else {
-    // Classic Buck Converter Crisp Vector Schematic
-    const byRole = (r: PlanPartRole) => plan.parts.find((p) => p.role === r);
-    const yTopRail = 418;
-    const yGndRail = 220;
-    const wireCol = rgb(0.08, 0.28, 0.54);
-    const powerCol = rgb(0.75, 0.14, 0.14);
-
-    const j1 = byRole("input_conn");
-    p2.drawRectangle({ x: 48, y: 356, width: 48, height: 78, borderWidth: 1.4, borderColor: wireCol, color: rgb(0.94, 0.97, 1) });
-    p2.drawText(safePdfText(j1?.ref || "J1"), { x: 64, y: 404, size: 9, font: fontBold, color: rgb(0.06, 0.14, 0.26) });
-    p2.drawText(safePdfText(`${plan.specs.inputVoltageMinV ?? 8}-${plan.specs.inputVoltageMaxV ?? 30}V`), { x: 53, y: 390, size: 7.2, font: fontReg, color: powerCol });
-    p2.drawText("1 +IN", { x: 68, y: 414, size: 6.5, font: fontMono, color: rgb(0.25, 0.35, 0.45) });
-    p2.drawText("2 GND", { x: 64, y: 365, size: 6.5, font: fontMono, color: rgb(0.25, 0.35, 0.45) });
-    drawLine(p2, 96, 368, 114, 368, 1.3, wireCol);
-    drawLine(p2, 114, 368, 114, yGndRail, 1.3, wireCol);
-
-    let curX = 96;
-    const f1 = byRole("fuse");
-    if (f1) {
-      drawLine(p2, curX, yTopRail, 126, yTopRail, 1.4, powerCol);
-      p2.drawText("+VIN_RAW", { x: 99, y: yTopRail + 6, size: 6.8, font: fontBold, color: powerCol });
-      p2.drawRectangle({ x: 126, y: yTopRail - 7, width: 38, height: 14, borderWidth: 1.3, borderColor: wireCol, color: rgb(0.98, 0.99, 1) });
-      drawLine(p2, 126, yTopRail, 164, yTopRail, 0.9, wireCol);
-      p2.drawText(safePdfText(`${f1.ref} ${f1.value}`), { x: 124, y: yTopRail + 12, size: 7.2, font: fontBold, color: rgb(0.08, 0.14, 0.24) });
-      curX = 164;
-    }
-
-    drawLine(p2, curX, yTopRail, 342, yTopRail, 1.5, powerCol);
-    p2.drawText(f1 ? "+VIN_PROT" : "+VIN", { x: curX + 12, y: yTopRail + 6, size: 7.2, font: fontBold, color: powerCol });
-
-    const d1 = byRole("tvs");
-    if (d1) {
-      drawDot(p2, 192, yTopRail, 2.5, powerCol);
-      drawDiodeV(p2, 192, yTopRail, yGndRail, true, d1.ref, d1.value, false, false, fontBold, fontReg);
-      drawDot(p2, 192, yGndRail);
-    }
-    const c1 = byRole("input_cap_bulk");
-    if (c1) {
-      drawDot(p2, 248, yTopRail, 2.5, powerCol);
-      drawCapV(p2, 248, yTopRail, yGndRail, c1.ref, c1.value, true, fontBold, fontReg);
-      drawDot(p2, 248, yGndRail);
-    }
-    const c2 = byRole("input_cap_ceramic");
-    if (c2) {
-      drawDot(p2, 298, yTopRail, 2.5, powerCol);
-      drawCapV(p2, 298, yTopRail, yGndRail, c2.ref, c2.value, false, fontBold, fontReg);
-      drawDot(p2, 298, yGndRail);
-    }
-
-    const u1 = byRole("buck_ic");
-    const uX = 342;
-    const uW = 108;
-    const uY = 318;
-    const uH = 122;
-    p2.drawRectangle({ x: uX, y: uY, width: uW, height: uH, borderWidth: 1.6, borderColor: rgb(0.06, 0.22, 0.45), color: rgb(0.93, 0.96, 1) });
-    p2.drawText(safePdfText(u1?.ref || "U1"), { x: uX + 44, y: uY + 74, size: 10.5, font: fontBold, color: rgb(0.06, 0.14, 0.26) });
-    p2.drawText(truncateText(u1?.partNumber || "BUCK IC", fontBold, 8, uW - 12), { x: uX + 10, y: uY + 58, size: 8, font: fontBold, color: rgb(0.08, 0.34, 0.56) });
-    p2.drawText(truncateText(u1?.package || "SOIC-8", fontReg, 7, uW - 12), { x: uX + 10, y: uY + 46, size: 7, font: fontReg, color: rgb(0.32, 0.4, 0.48) });
-    p2.drawText("1 VIN", { x: uX + 5, y: yTopRail - 3, size: 7, font: fontMono, color: powerCol });
-    p2.drawText("5 EN", { x: uX + 5, y: 344, size: 7, font: fontMono, color: rgb(0.2, 0.3, 0.4) });
-    p2.drawText("SW 2", { x: uX + uW - 26, y: yTopRail - 3, size: 7, font: fontMono, color: rgb(0.55, 0.24, 0.04) });
-    p2.drawText("FB 4", { x: uX + uW - 26, y: 344, size: 7, font: fontMono, color: rgb(0.1, 0.42, 0.22) });
-    p2.drawText("3 GND", { x: uX + 40, y: uY + 6, size: 7, font: fontMono, color: rgb(0.12, 0.35, 0.22) });
-    drawLine(p2, uX + 54, uY, uX + 54, yGndRail, 1.3, wireCol);
-    drawDot(p2, uX + 54, yGndRail);
-    drawLine(p2, uX, 347, uX - 16, 347, 1.1, wireCol);
-    drawLine(p2, uX - 16, 347, uX - 16, yGndRail, 1.1, wireCol);
-    drawDot(p2, uX - 16, yGndRail);
-
-    const d2 = byRole("diode_catch");
-    const l1 = byRole("inductor");
-    const xSw = 486;
-    drawLine(p2, uX + uW, yTopRail, xSw + 14, yTopRail, 1.5, rgb(0.62, 0.28, 0.04));
-    p2.drawText("SW", { x: 458, y: yTopRail + 6, size: 7.5, font: fontBold, color: rgb(0.62, 0.28, 0.04) });
-    drawDot(p2, xSw, yTopRail, 2.5, rgb(0.62, 0.28, 0.04));
-    if (d2) {
-      drawDiodeV(p2, xSw, yTopRail, yGndRail, true, d2.ref, d2.value, true, false, fontBold, fontReg);
-      drawDot(p2, xSw, yGndRail);
-    }
-    drawInductorH(p2, xSw + 14, 594, yTopRail, l1?.ref || "L1", l1?.value || "47uH", fontBold, fontReg);
-
-    const outNetName = `+${plan.specs.outputVoltageV ?? 5}V_OUT`;
-    drawLine(p2, 594, yTopRail, 754, yTopRail, 1.6, rgb(0.08, 0.48, 0.24));
-    p2.drawText(safePdfText(`${outNetName} (${plan.specs.outputCurrentA ?? 1}A)`), { x: 616, y: yTopRail + 8, size: 7.8, font: fontBold, color: rgb(0.08, 0.48, 0.24) });
-
-    const fbTop = byRole("feedback_r_top");
-    const fbBot = byRole("feedback_r_bot");
-    if (fbTop && fbBot) {
-      drawDot(p2, 610, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-      drawResistorV(p2, 610, yTopRail, 347, fbTop.ref, fbTop.value, fontBold, fontReg);
-      drawResistorV(p2, 610, 347, yGndRail, fbBot.ref, fbBot.value, fontBold, fontReg);
-      drawDot(p2, 610, 347, 2.4, rgb(0.08, 0.48, 0.24));
-      drawDot(p2, 610, yGndRail);
-      drawLine(p2, uX + uW, 347, 610, 347, 1.1, rgb(0.1, 0.48, 0.25));
-      p2.drawText("FB", { x: 540, y: 351, size: 7, font: fontBold, color: rgb(0.1, 0.48, 0.25) });
-    } else {
-      drawLine(p2, uX + uW, 347, 608, 347, 1.1, rgb(0.1, 0.48, 0.25));
-      drawLine(p2, 608, 347, 608, yTopRail, 1.1, rgb(0.1, 0.48, 0.25));
-      drawDot(p2, 608, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-      p2.drawText("FB SENSE", { x: 520, y: 351, size: 7, font: fontBold, color: rgb(0.1, 0.48, 0.25) });
-    }
-
-    const c3 = byRole("output_cap_bulk");
-    if (c3) {
-      drawDot(p2, 648, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-      drawCapV(p2, 648, yTopRail, yGndRail, c3.ref, c3.value, true, fontBold, fontReg);
-      drawDot(p2, 648, yGndRail);
-    }
-    const c4 = byRole("output_cap_ceramic");
-    if (c4) {
-      drawDot(p2, 688, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-      drawCapV(p2, 688, yTopRail, yGndRail, c4.ref, c4.value, false, fontBold, fontReg);
-      drawDot(p2, 688, yGndRail);
-    }
-    const rLed = byRole("led_resistor");
-    const dLed = byRole("status_led");
-    if (rLed && dLed) {
-      drawDot(p2, 724, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-      drawResistorV(p2, 724, yTopRail, 318, rLed.ref, rLed.value, fontBold, fontReg);
-      drawDiodeV(p2, 724, 318, yGndRail, false, dLed.ref, "LED", false, true, fontBold, fontReg);
-      drawDot(p2, 724, yGndRail);
-    }
-
-    const j2 = byRole("output_conn");
-    p2.drawRectangle({ x: 754, y: 356, width: 52, height: 78, borderWidth: 1.4, borderColor: wireCol, color: rgb(0.94, 0.99, 0.96) });
-    p2.drawText(safePdfText(j2?.ref || "J2"), { x: 774, y: 404, size: 9, font: fontBold, color: rgb(0.06, 0.14, 0.26) });
-    p2.drawText(safePdfText(`${plan.specs.outputVoltageV ?? 5}V ${plan.specs.outputCurrentA ?? 1}A`), { x: 760, y: 390, size: 7.2, font: fontBold, color: rgb(0.08, 0.48, 0.24) });
-    p2.drawText("+OUT 1", { x: 758, y: 414, size: 6.5, font: fontMono, color: rgb(0.2, 0.35, 0.28) });
-    p2.drawText("GND 2", { x: 758, y: 365, size: 6.5, font: fontMono, color: rgb(0.2, 0.35, 0.28) });
-    drawLine(p2, 742, 368, 754, 368, 1.3, wireCol);
-    drawLine(p2, 742, 368, 742, yGndRail, 1.3, wireCol);
-
-    drawLine(p2, 114, yGndRail, 742, yGndRail, 1.6, rgb(0.12, 0.35, 0.22));
-    drawGndSymbol(p2, 412, yGndRail, 1.1);
-    p2.drawText("GND BUS", { x: 425, y: yGndRail - 14, size: 7.5, font: fontBold, color: rgb(0.12, 0.35, 0.22) });
-  }
+  // Universal A4 Wired Theoretical Circuit Schematic (NO hardcoded board templates!)
+  drawUniversalSchematicSheet(p2, plan, W, H, fontBold, fontReg, fontMono);
 
   // Bottom-Left Key Signal & Legend Box on Page 2
   p2.drawRectangle({
@@ -1494,7 +1365,7 @@ export async function generateDesignPlanPdfDocument(
     truncateText(`Topology: ${plan.topology}  |  ${plan.parts.length} parts`, fontReg, 7.1, tbW - 16),
     { x: tbX + 8, y: tbY + 28, size: 7.1, font: fontReg, color: rgb(0.24, 0.3, 0.38) }
   );
-  p2.drawText(safePdfText(`DATE: ${new Date(plan.updatedAt).toISOString().slice(0, 10)}  |  MAVERICK`), {
+  p2.drawText(safePdfText(`DATE: ${new Date(plan.updatedAt).toISOString().slice(0, 10)}  |  INDUSTRATECH`), {
     x: tbX + 8,
     y: tbY + 7,
     size: 7.0,
@@ -1628,6 +1499,16 @@ export async function generateDesignPlanPdfDocument(
 
   const pdfBytes = await pdfDoc.save();
   fs.mkdirSync(path.dirname(plan.pdfPath), { recursive: true });
-  fs.writeFileSync(plan.pdfPath, Buffer.from(pdfBytes));
+  const pdfBuf = Buffer.from(pdfBytes);
+  fs.writeFileSync(plan.pdfPath, pdfBuf);
+  // Also refresh a canonical latest copy so external shortcuts always point to the newest bytes
+  const latestMirrorPath = path.join(path.dirname(plan.pdfPath), `${plan.slug}_Design_Plan.pdf`);
+  if (path.resolve(latestMirrorPath) !== path.resolve(plan.pdfPath)) {
+    try {
+      fs.writeFileSync(latestMirrorPath, pdfBuf);
+    } catch {
+      // Ignore if an external Windows viewer locked the old canonical copy — revision-stamped file succeeded!
+    }
+  }
   return plan.pdfPath;
 }

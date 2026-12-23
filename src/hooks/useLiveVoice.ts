@@ -7,6 +7,7 @@ import {
 } from "../audio/pcmAudio";
 import type {
   DesktopActionLog,
+  EngineeringWorkspaceSnapshot,
   FreecadArtifact,
   GoogleTaskRecord,
   KicadArtifact,
@@ -67,6 +68,7 @@ interface ServerEvent {
     | "workspaceUpdate"
     | "pendingDeleteUpdate"
     | "engineeringArtifact"
+    | "engineeringState"
     | "authenticated"
     | "authRequired"
     | "closed"
@@ -88,6 +90,7 @@ interface ServerEvent {
   pendingDelete?: PendingDeleteRequest | null;
   kind?: "kicad" | "freecad";
   artifact?: KicadArtifact | FreecadArtifact;
+  engineeringState?: EngineeringWorkspaceSnapshot;
 }
 
 interface UseLiveVoiceOptions {
@@ -108,6 +111,7 @@ interface UseLiveVoiceOptions {
     kind: "kicad" | "freecad",
     artifact: KicadArtifact | FreecadArtifact
   ) => void;
+  onEngineeringStateUpdate?: (snapshot: EngineeringWorkspaceSnapshot) => void;
 }
 
 export function useLiveVoice({
@@ -125,6 +129,7 @@ export function useLiveVoice({
   onWorkspaceUpdate,
   onPendingDeleteUpdate,
   onEngineeringArtifact,
+  onEngineeringStateUpdate,
 }: UseLiveVoiceOptions) {
   const [state, setState] = useState<VoiceState>("idle");
   const [muted, setMuted] = useState(false);
@@ -135,6 +140,7 @@ export function useLiveVoice({
   const [isConnected, setIsConnected] = useState(false);
   const [desktopActions, setDesktopActions] = useState<DesktopActionLog[]>([]);
   const [latestDesktopAction, setLatestDesktopAction] = useState<DesktopActionLog | null>(null);
+  const [isThinking, setIsThinking] = useState(false);
   const [thinkingTask, setThinkingTask] = useState<string | null>(null);
 
   // Refs for low-latency audio callbacks and 60fps canvas rendering without re-renders.
@@ -157,6 +163,9 @@ export function useLiveVoice({
   const nextStartTimeRef = useRef(0);
   const speakingTimerRef = useRef<number | null>(null);
   const thinkingWatchdogRef = useRef<number | null>(null);
+  const thinkingClearTimerRef = useRef<number | null>(null);
+  const thinkingStartedAtRef = useRef<number>(0);
+  const speechEndedAtRef = useRef<number>(0);
   const workletUrlRef = useRef<string | null>(null);
   const isUserEndingRef = useRef(false);
   const onUsageRef = useRef(onUsage);
@@ -166,6 +175,7 @@ export function useLiveVoice({
   const onWorkspaceUpdateRef = useRef(onWorkspaceUpdate);
   const onPendingDeleteUpdateRef = useRef(onPendingDeleteUpdate);
   const onEngineeringArtifactRef = useRef(onEngineeringArtifact);
+  const onEngineeringStateUpdateRef = useRef(onEngineeringStateUpdate);
   const onHudModeCommandRef = useRef(onHudModeCommand);
   const onPreviewGlobeCommandRef = useRef(onPreviewGlobeCommand);
   const onCheckUpdatesCommandRef = useRef(onCheckUpdatesCommand);
@@ -192,6 +202,9 @@ export function useLiveVoice({
   useEffect(() => {
     onEngineeringArtifactRef.current = onEngineeringArtifact;
   }, [onEngineeringArtifact]);
+  useEffect(() => {
+    onEngineeringStateUpdateRef.current = onEngineeringStateUpdate;
+  }, [onEngineeringStateUpdate]);
   useEffect(() => {
     onHudModeCommandRef.current = onHudModeCommand;
   }, [onHudModeCommand]);
@@ -291,7 +304,12 @@ export function useLiveVoice({
 
   const clearThinkingState = useCallback(() => {
     isThinkingRef.current = false;
+    setIsThinking(false);
     setThinkingTask(null);
+    if (thinkingClearTimerRef.current !== null) {
+      window.clearTimeout(thinkingClearTimerRef.current);
+      thinkingClearTimerRef.current = null;
+    }
     if (thinkingWatchdogRef.current !== null) {
       window.clearTimeout(thinkingWatchdogRef.current);
       thinkingWatchdogRef.current = null;
@@ -359,7 +377,7 @@ export function useLiveVoice({
     nextStartTimeRef.current = startAt + buffer.duration;
 
     activeSourcesRef.current.add(source);
-    if (stateRef.current !== "speaking") {
+    if (!isThinkingRef.current && stateRef.current !== "speaking") {
       setState("speaking");
     }
 
@@ -370,6 +388,7 @@ export function useLiveVoice({
     source.onended = () => {
       activeSourcesRef.current.delete(source);
       if (activeSourcesRef.current.size === 0 && outputCtxRef.current) {
+        speechEndedAtRef.current = Date.now();
         speakingTimerRef.current = window.setTimeout(() => {
           if (activeSourcesRef.current.size === 0 && wsRef.current?.readyState === WebSocket.OPEN) {
             setState(isThinkingRef.current ? "thinking" : "listening");
@@ -434,11 +453,20 @@ export function useLiveVoice({
       return;
     }
 
-    // While Maverick is actively speaking, suppress low-level speaker echo so it doesn't
-    // stutter or interrupt itself, while still allowing clear close-mic human barge-in.
+    // While Maverick is actively speaking, suppress desktop speaker echo so it never
+    // triggers false barge-ins or repeats itself, while still allowing clear close-mic human barge-in.
     const isAssistantSpeaking =
       activeSourcesRef.current.size > 0 || stateRef.current === "speaking";
-    if (isAssistantSpeaking && rms < 0.045) {
+    if (isAssistantSpeaking && rms < 0.095) {
+      return;
+    }
+
+    // 450ms post-speech acoustic reverb tail guard so room speaker decay is not transcribed as user speech.
+    if (
+      speechEndedAtRef.current > 0 &&
+      Date.now() - speechEndedAtRef.current < 450 &&
+      rms < 0.065
+    ) {
       return;
     }
 
@@ -640,29 +668,51 @@ export function useLiveVoice({
 
         if (msg.type === "thinking") {
           const active = Boolean(msg.active);
+          if (thinkingClearTimerRef.current !== null) {
+            window.clearTimeout(thinkingClearTimerRef.current);
+            thinkingClearTimerRef.current = null;
+          }
           if (thinkingWatchdogRef.current !== null) {
             window.clearTimeout(thinkingWatchdogRef.current);
             thinkingWatchdogRef.current = null;
           }
-          isThinkingRef.current = active;
-          setThinkingTask(active ? msg.task || "working" : null);
           if (active) {
-            if (activeSourcesRef.current.size === 0 && stateRef.current !== "speaking") {
-              setState("thinking");
-            }
-            // Safety watchdog: never allow mic capture to stay deadlocked if a tool stalls or drops.
+            isThinkingRef.current = true;
+            thinkingStartedAtRef.current = Date.now();
+            setIsThinking(true);
+            setThinkingTask(msg.task || "working");
+            // ALWAYS transition globe to emerald green immediately — even if trailing audio is still draining!
+            setState("thinking");
+            // Safety watchdog: never allow mic capture or green globe to stay deadlocked if a tool stalls.
             thinkingWatchdogRef.current = window.setTimeout(() => {
               thinkingWatchdogRef.current = null;
               if (isThinkingRef.current) {
                 isThinkingRef.current = false;
+                setIsThinking(false);
                 setThinkingTask(null);
-                if (stateRef.current === "thinking" && wsRef.current?.readyState === WebSocket.OPEN) {
-                  setState("listening");
+                if (wsRef.current?.readyState === WebSocket.OPEN) {
+                  setState(activeSourcesRef.current.size > 0 ? "speaking" : "listening");
                 }
               }
-            }, 26000);
-          } else if (stateRef.current === "thinking") {
-            setState("listening");
+            }, 28000);
+          } else {
+            // Enforce a 650ms minimum visible emerald dwell so even ultra-fast surgical edits visibly flash green!
+            const elapsed = Date.now() - thinkingStartedAtRef.current;
+            const remaining = Math.max(0, 650 - elapsed);
+            const finishThinking = () => {
+              thinkingClearTimerRef.current = null;
+              isThinkingRef.current = false;
+              setIsThinking(false);
+              setThinkingTask(null);
+              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                setState(activeSourcesRef.current.size > 0 ? "speaking" : "listening");
+              }
+            };
+            if (remaining > 20) {
+              thinkingClearTimerRef.current = window.setTimeout(finishThinking, remaining);
+            } else {
+              finishThinking();
+            }
           }
           return;
         }
@@ -711,6 +761,11 @@ export function useLiveVoice({
 
         if (msg.type === "engineeringArtifact" && msg.kind && msg.artifact) {
           onEngineeringArtifactRef.current?.(msg.kind, msg.artifact);
+          return;
+        }
+
+        if (msg.type === "engineeringState" && msg.engineeringState) {
+          onEngineeringStateUpdateRef.current?.(msg.engineeringState);
           return;
         }
 
@@ -905,6 +960,7 @@ export function useLiveVoice({
     liveAssistantCaption,
     desktopActions,
     latestDesktopAction,
+    isThinking,
     thinkingTask,
     inputLevelRef,
     outputLevelRef,

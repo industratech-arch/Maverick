@@ -4,6 +4,7 @@ import path from "node:path";
 import type { EngineeringDesignPlan, PlanPartRole } from "./designPlan.ts";
 import type { KicadPlacedPart, KicadProjectState } from "./engineering.ts";
 import { getWorkspaceSubdir } from "./workspace.ts";
+import { computeFileSha256, recordMutationReceipt } from "./engineeringAudit.ts";
 import {
   ensureBoard3dModelsInstalled,
   getCachedInstalled3dModel,
@@ -5121,7 +5122,7 @@ function renderKicadPcbFile(state: PcbBoardState): string {
     `    (title "${escapeSexpr(state.title)}")`,
     `    (date "${new Date(state.updatedAt).toISOString().slice(0, 10)}")`,
     `    (rev "${escapeSexpr(state.rev)}")`,
-    `    (company "Maverick")`,
+    `    (company "Industratech")`,
     `    (comment 1 "Stage: ${state.stage.toUpperCase()} | Size: ${state.widthMm} x ${state.heightMm} mm")`,
     `    (comment 2 "DRC: ${state.drc.errorCount} errors, ${state.drc.unroutedCount} unrouted | Holes: ${state.options.mountingHoles.toUpperCase()}")`,
     `  )`,
@@ -6064,7 +6065,13 @@ export function modifyKicadPcb(
   project: KicadProjectState,
   plan: EngineeringDesignPlan | null,
   req: PcbModifyRequest
-): { board: PcbBoardState; summary: string; svgPreview: string; changesDetected: PcbModifyDiff } {
+): {
+  board: PcbBoardState;
+  summary: string;
+  svgPreview: string;
+  changesDetected: PcbModifyDiff;
+  fileSha256?: string;
+} {
   const existing = getActivePcbBoard();
   const baseOpts: PcbBoardOptions =
     existing && existing.slug === project.slug
@@ -6386,7 +6393,24 @@ export function modifyKicadPcb(
     details,
   };
 
-  return { ...built, changesDetected };
+  const fileSha256 = computeFileSha256(after.pcbPath) ?? undefined;
+  recordMutationReceipt({
+    phase: "pcb",
+    action: req.stage ? `pcb_${req.stage}` : "modify_pcb",
+    projectTitle: after.title,
+    revision: after.rev,
+    changed: changesDetected.anyChanged,
+    changesApplied:
+      changesDetected.details.length > 0
+        ? changesDetected.details
+        : changesDetected.anyChanged
+        ? [`Stage -> ${after.stage.toUpperCase()}`]
+        : [],
+    filePath: after.pcbPath,
+    fileSha256,
+  });
+
+  return { ...built, changesDetected, fileSha256 };
 }
 
 // ---------------------------------------------------------------------------

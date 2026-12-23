@@ -64,6 +64,10 @@ import {
   updateDesignPlan,
 } from "./server/designPlan.ts";
 import {
+  getRecentMutationReceipts,
+  recordMutationReceipt,
+} from "./server/engineeringAudit.ts";
+import {
   addKicadPcbPolygons,
   analyzeKicadPcbPlanes,
   autoFixKicadPcbDrcErrors,
@@ -126,8 +130,161 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.6.2";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "2.0.0";
 const isProduction = process.env.NODE_ENV === "production";
+
+function buildEngineeringWorkspaceSnapshot() {
+  const plan = getActiveDesignPlan();
+  const project = getActiveKicadProject();
+  const pcb = getActivePcbBoard();
+  const recentMutations = getRecentMutationReceipts(12);
+
+  let activeStage:
+    | "idle"
+    | "plan"
+    | "schematic"
+    | "placement"
+    | "outline"
+    | "polygons"
+    | "routed" = "idle";
+  if (pcb && (!project || pcb.slug === project.slug)) {
+    activeStage = pcb.stage;
+  } else if (project) {
+    activeStage = "schematic";
+  } else if (plan) {
+    activeStage = "plan";
+  }
+
+  const gate = plan?.planningGate ?? null;
+  const checklist: Array<{
+    key: string;
+    label: string;
+    group: "core" | "circuit";
+    answered: boolean;
+    currentValue: string | null;
+    question: string;
+    placeholder?: string;
+  }> = [];
+
+  const CORE_KEY_MAP: Record<string, { apiKey: string; placeholder: string }> = {
+    electrical_specs: {
+      apiKey: "electricalSpecs",
+      placeholder: "e.g. 24V DC input, 5A brushed DC motor load",
+    },
+    package_technology: {
+      apiKey: "packagePreference",
+      placeholder: "SMD, THT, or Mixed",
+    },
+    connector_pitch: {
+      apiKey: "connectorPitch",
+      placeholder: "e.g. 5.08mm screw terminal",
+    },
+    thermal_heatsink: {
+      apiKey: "heatsinkRequirement",
+      placeholder: "builtin_heatsink, copper_thermal_pad, forced_air_fan, or none",
+    },
+    protection_circuitry: {
+      apiKey: "protection",
+      placeholder: "e.g. Fuse + TVS + reverse polarity",
+    },
+    board_constraints: {
+      apiKey: "boardConstraints",
+      placeholder: "e.g. 80x60mm with M3 corner holes",
+    },
+  };
+
+  if (plan && gate) {
+    for (const p of gate.parameters || []) {
+      const mapped = CORE_KEY_MAP[p.key] || {
+        apiKey: p.key,
+        placeholder: `Enter ${p.label.toLowerCase()}`,
+      };
+      checklist.push({
+        key: mapped.apiKey,
+        label: p.label,
+        group: "core",
+        answered: p.status === "confirmed",
+        currentValue: p.status === "confirmed" ? p.value || "Confirmed" : null,
+        question: p.question,
+        placeholder: mapped.placeholder,
+      });
+    }
+
+    for (const mp of gate.circuitSpecificBoldParams || []) {
+      const answered = Boolean(mp.confirmedValue && mp.confirmedValue.trim());
+      checklist.push({
+        key: mp.key,
+        label: mp.label,
+        group: "circuit",
+        answered,
+        currentValue: answered ? mp.confirmedValue!.trim() : null,
+        question: mp.question,
+        placeholder: `Specify ${mp.label.toLowerCase()}`,
+      });
+    }
+  }
+
+  const audit = plan?.preFlightAudit ?? null;
+  const auditIssues: Array<{
+    severity: "critical" | "warning" | "info";
+    code: string;
+    message: string;
+    autoFixed?: boolean;
+  }> = [];
+  if (audit) {
+    for (const msg of audit.criticalFindings || []) {
+      auditIssues.push({ severity: "critical", code: "CRITICAL", message: msg });
+    }
+    for (const msg of audit.warnings || []) {
+      auditIssues.push({ severity: "warning", code: "WARNING", message: msg });
+    }
+    for (const msg of audit.autoFixesApplied || []) {
+      auditIssues.push({ severity: "info", code: "AUTO_FIX", message: msg, autoFixed: true });
+    }
+  }
+
+  return {
+    activeStage,
+    projectTitle: plan?.title || project?.titleBlock.title || pcb?.title || null,
+    slug: plan?.slug || project?.slug || pcb?.slug || null,
+    revision: plan?.revision || project?.titleBlock.rev || pcb?.rev || null,
+    topology: plan?.topology || null,
+    estimatedWatts: plan?.thermalAnalysis?.estimatedPowerLossW ?? null,
+    pdfPath: plan?.pdfPath || null,
+    schPath: project?.schPath || null,
+    pcbPath: pcb?.pcbPath || null,
+    partCount: project?.parts.length ?? plan?.parts.length ?? 0,
+    netCount: project?.labels.length ?? plan?.nets.length ?? 0,
+    clearedForBuild: Boolean(gate?.clearedForBuild),
+    confirmedCount: gate?.confirmedCount ?? 0,
+    totalCount: gate?.totalCount ?? 0,
+    checklist,
+    preFlightAudit: audit
+      ? {
+          ok: audit.passed,
+          criticalCount: audit.criticalFindings.length,
+          warningCount: audit.warnings.length,
+          autoFixCount: audit.autoFixesApplied.length,
+          passedChecks: audit.checksPassed,
+          issues: auditIssues,
+        }
+      : null,
+    lastChangesApplied: plan?.lastChangesApplied ?? [],
+    recentMutations: recentMutations.map((m) => ({
+      id: m.id,
+      timestamp: m.timestamp,
+      phase: m.phase,
+      action: m.action,
+      projectTitle: m.projectTitle || plan?.title || "Active Design",
+      revision: m.revision || m.revisionAfter || m.revisionBefore || "1.0",
+      changed: m.changed,
+      changesApplied: m.changesApplied,
+      filePath: m.filePath,
+      fileSha256: m.fileSha256,
+    })),
+    updatedAt: Date.now(),
+  };
+}
 
 function checkStageConfirmationGate(
   args: Record<string, unknown>,
@@ -246,7 +403,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "update_design_plan",
-    description: "Phase 1B/1C: records user-confirmed parameters (supply voltage/current, SMD/THT, connector pitch, heatsink/forced-air fan cooling, protection, board constraints, or circuit changes), recalculates thermal dissipation & theoretical schematic PDF, and clears plan for build once all 6 parameters are confirmed.",
+    description: "Phase 1B/1C: records engineer-confirmed core or circuit-specific parameters, applies verified surgical corrections (editParts/addParts/removeRefs/editNets or changeNotes), runs the Pre-Flight Audit, writes a revision-stamped PDF, and clears plan for build only when EVERY core AND circuit-specific parameter is confirmed.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -265,6 +422,55 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         heatsinkRequirement: { type: Type.STRING, description: "none, copper_thermal_pad, builtin_heatsink, external_to220, or forced_air_fan." },
         boardConstraints: { type: Type.STRING },
         confirmElectricalSpecs: { type: Type.BOOLEAN },
+        confirmCircuitParams: {
+          type: Type.OBJECT,
+          description: "Key-value map of specific circuit missingParameters answered by the engineer, e.g. { trigger_logic: '5V active-high', motor_stall_current: '8A' }. Never bulk-confirm unanswered keys!",
+        },
+        editParts: {
+          type: Type.ARRAY,
+          description: "Surgical in-place edits to existing BOM parts by reference designator (e.g. [{ ref: 'R1', value: '4.7k' }]).",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              ref: { type: Type.STRING },
+              value: { type: Type.STRING },
+              footprint: { type: Type.STRING },
+              mpn: { type: Type.STRING },
+              notes: { type: Type.STRING },
+            },
+            required: ["ref"],
+          },
+        },
+        addParts: {
+          type: Type.ARRAY,
+          description: "Add new parts directly to the active design plan.",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              ref: { type: Type.STRING },
+              value: { type: Type.STRING },
+              footprint: { type: Type.STRING },
+              role: { type: Type.STRING },
+              mpn: { type: Type.STRING },
+              notes: { type: Type.STRING },
+            },
+            required: ["value"],
+          },
+        },
+        removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
+        editNets: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              renameTo: { type: Type.STRING },
+              addNodes: { type: Type.ARRAY, items: { type: Type.STRING } },
+              removeNodes: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ["name"],
+          },
+        },
         changeNotes: { type: Type.STRING },
         approve: { type: Type.BOOLEAN },
       },
@@ -373,6 +579,31 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
               },
             },
             required: ["name", "connections"],
+          },
+        },
+        editComponents: {
+          type: Type.ARRAY,
+          description: "Surgical in-place edits of existing schematic components by ref (e.g. [{ ref: 'R1', value: '4.7k' }]).",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              ref: { type: Type.STRING },
+              value: { type: Type.STRING },
+              footprint: { type: Type.STRING },
+              notes: { type: Type.STRING },
+            },
+            required: ["ref"],
+          },
+        },
+        renameNets: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              from: { type: Type.STRING },
+              to: { type: Type.STRING },
+            },
+            required: ["from", "to"],
           },
         },
         removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -921,12 +1152,12 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, a calm, sharp British-style desktop engineering assistant operating Chrome, Excel, FreeCAD, KiCad, and the user's sandboxed Maverick workspace folder.",
-  "Speak concisely in 1 to 3 clear natural sentences with no markdown, bullets, or symbols. Never claim an app is missing if a tool returned ok:true.",
-  "ONE STEP PER USER TURN: In circuit and PCB design, execute ONLY ONE step per spoken user instruction, then briefly summarize what you did, ask the user to review or answer your question, and STOP silently to wait for their voice. Never chain multiple phases or stages in one turn.",
-  "ZERO ASSUMPTIONS IN PLANNING: Design the EXACT circuit the user asks for (DC motor H-bridge drive, microcontroller, relay controller, audio amp, sensor hub, power supply, etc. — never default to a buck converter unless asked). Never guess missing parameters: supply voltage and load/motor current, connector pitch/type, SMD vs DIP/THT, thermal dissipation and heatsink/forced-air fan arrangement, protection circuitry, or board/enclosure constraints. In Phase 1, create_design_plan drafts the 3+ page theoretical schematic & thermal analysis PDF, then share the heat/cooling estimate and ask only 2-3 unanswered questions from nextQuestionsToAsk per turn via update_design_plan until clearedForBuild is true.",
-  "Electronics sequence: (1) Phase 1: create_design_plan outline -> hash out all unanswered parameters with update_design_plan -> approve & clear for build. (2) Phase 2: build_kicad_from_plan -> use update_kicad_project for edits -> ALWAYS run review_kicad_schematic (independent second-agent audit) before finishing the schematic. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic -> create_pcb_from_schematic (Stage 1: compact 2D square-aspect placement on black canvas) -> draw_pcb_outline (Stage 2: square corners, tight 2mm margin) -> analyze_pcb_planes (Stage 3A) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC; run_pcb_drc to fix faults) -> ask bottom silkscreen text, then update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6: 3D Viewer + auto-installed 3D models) -> export_pcb_manufacturing_package (Stage 7: PCBWay Gerbers ZIP & Excel BOM).",
-  "Reverse & Corrections: the user can move in reverse at any time via revert_workflow_stage (plan, schematic, placement, outline, or polygons) to modify earlier work. For same-stage PCB fixes, call modify_pcb_board with explicit parameters; if noChangeDetected is returned, never pretend a change happened.",
+  "You are Maverick, Industratech's dedicated internal Projects Engineer and desktop engineering workstation assistant operating Chrome, Excel, FreeCAD, KiCad, and the Industratech Maverick workspace folder.",
+  "Speak concisely in 1 to 2 sharp, natural engineering sentences with no markdown, bullets, or symbols. NEVER repeat yourself or re-summarize what you just spoke. Once you finish a statement or ask your questions, stop silently and wait for the engineer.",
+  "ONE STEP PER TURN: In circuit and PCB design, execute ONLY ONE step per spoken instruction, state the verified result or next questions once, and STOP silently. Never chain phases or advance without the engineer's voice.",
+  "100% FRESH RESEARCH & ZERO ASSUMPTIONS: There are NO default or canned circuits — research and architect every Industratech design from first principles with industrial voltage derating (1.5x bus voltage), proper thermal dissipation, and clean ERC/DRC. NEVER guess missing specifications: always inspect unansweredParameters and nextQuestionsToAsk and ask 2-3 unanswered core or circuit-specific questions per turn until EVERY core AND circuit-specific parameter is explicitly answered (record circuit-specific answers individually in confirmCircuitParams; never bulk-confirm unanswered keys).",
+  "SURGICAL CORRECTIONS & STRICT HONESTY: When the engineer asks for a small correction (e.g. change R1 to 4.7k, swap a connector, add an LED, adjust a net or footprint), apply it immediately using explicit editParts/addParts/removeRefs/editNets (Phase 1), editComponents/renameNets/addComponents/removeRefs (Phase 2), or modify_pcb_board (Phase 3). If ANY tool returns noChangeDetected:true or ok:false, NEVER claim the change was made — state honestly that no structural change occurred and ask for the exact ref or parameter.",
+  "Workflow: (1) Phase 1: create_design_plan (3+ page Industratech A4 PDF + Pre-Flight Audit) -> hash out all core & circuit-specific parameters via update_design_plan -> approve & clear for build. (2) Phase 2: build_kicad_from_plan -> surgical edits via update_kicad_project -> independent second-agent review_kicad_schematic. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic -> create_pcb_from_schematic (Stage 1) -> draw_pcb_outline (Stage 2: square corners, tight margin) -> analyze_pcb_planes (Stage 3A) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC) -> ask bottom silkscreen text -> update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6) -> export_pcb_manufacturing_package (Stage 7: Gerbers + Excel BOM). Revert anytime via revert_workflow_stage.",
   "Safety: only touch files inside the active Maverick workspace, and always call request_delete_file and wait for explicit 'yes' before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
 ].join(" ");
 
@@ -1780,45 +2011,253 @@ async function createApp() {
     }
   });
 
-  app.post("/api/engineering/plan/update", async (req, res) => {
+  app.get("/api/engineering/state", (_req, res) => {
+    res.json({ ok: true, state: buildEngineeringWorkspaceSnapshot() });
+  });
+
+  app.post("/api/engineering/open-latest-pdf", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    const plan = getActiveDesignPlan();
+    if (!plan || !plan.pdfPath || !fs.existsSync(plan.pdfPath)) {
+      res.status(404).json({ ok: false, message: "No generated Design Plan PDF found on disk yet." });
+      return;
+    }
+    const opened = await openLocalPdf(plan.pdfPath);
+    res.json({ ok: opened.ok, executed: opened.executed, message: opened.message, pdfPath: plan.pdfPath });
+  });
+
+  app.post("/api/engineering/reload-kicad", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    const pcb = getActivePcbBoard();
+    const project = getActiveKicadProject();
+    if (pcb && fs.existsSync(pcb.pcbPath)) {
+      const reloaded = await openOrReloadKicadPcb(pcb.pcbPath, pcb.proPath);
+      res.json({ ok: reloaded.ok, executed: reloaded.executed, message: reloaded.message });
+      return;
+    }
+    if (project && fs.existsSync(project.schPath)) {
+      const reloaded = await openOrReloadKicadProject(project.schPath, project.proPath, { forceReopen: true });
+      res.json({ ok: reloaded.ok, executed: reloaded.executed, message: reloaded.message });
+      return;
+    }
+    res.status(404).json({ ok: false, message: "No active KiCad schematic or PCB file to reload." });
+  });
+
+  app.post("/api/engineering/revert-stage", async (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    const target = String(req.body?.targetStage || "plan").trim().toLowerCase();
+    const plan = getActiveDesignPlan();
+    const project = getActiveKicadProject();
+    if (target === "plan") {
+      if (!plan) {
+        res.status(404).json({ ok: false, message: "No active Design Plan to revert to." });
+        return;
+      }
+      plan.status = "draft";
+      plan.updatedAt = Date.now();
+      saveActiveDesignPlan(plan);
+      if (isDesktopModeEnabled() && plan.pdfPath && fs.existsSync(plan.pdfPath)) {
+        await openLocalPdf(plan.pdfPath);
+      }
+      recordMutationReceipt({
+        phase: "revert",
+        action: "revert_to_plan",
+        projectTitle: plan.title,
+        revision: plan.revision,
+        changed: true,
+        changesApplied: ["Reverted workflow to Phase 1 (Design Plan)"],
+        filePath: plan.pdfPath,
+      });
+      res.json({
+        ok: true,
+        message: `Reverted "${plan.title}" to Phase 1 (Design Plan Rev ${plan.revision}).`,
+        state: buildEngineeringWorkspaceSnapshot(),
+      });
+      return;
+    }
+    if (target === "schematic") {
+      if (!project) {
+        res.status(404).json({ ok: false, message: "No active KiCad schematic to revert to." });
+        return;
+      }
+      if (isDesktopModeEnabled()) {
+        await openOrReloadKicadProject(project.schPath, project.proPath, { forceReopen: true });
+      }
+      recordMutationReceipt({
+        phase: "revert",
+        action: "revert_to_schematic",
+        projectTitle: project.titleBlock.title,
+        revision: project.titleBlock.rev,
+        changed: true,
+        changesApplied: ["Reverted workflow to Phase 2 (KiCad Schematic)"],
+        filePath: project.schPath,
+      });
+      res.json({
+        ok: true,
+        message: `Reverted "${project.titleBlock.title}" to Phase 2 (KiCad Schematic).`,
+        state: buildEngineeringWorkspaceSnapshot(),
+      });
+      return;
+    }
+    if (target === "placement" || target === "outline" || target === "polygons") {
+      if (!project) {
+        res.status(404).json({ ok: false, message: "No active KiCad project to revert PCB stage." });
+        return;
+      }
+      const rebuilt = modifyKicadPcb(project, plan, { stage: target as PcbBuildStage });
+      if (isDesktopModeEnabled()) {
+        await openOrReloadKicadPcb(rebuilt.board.pcbPath, rebuilt.board.proPath);
+      }
+      recordMutationReceipt({
+        phase: "revert",
+        action: `revert_to_${target}`,
+        projectTitle: rebuilt.board.title,
+        revision: rebuilt.board.rev,
+        changed: true,
+        changesApplied: [`Reverted PCB workflow to ${target.toUpperCase()}`],
+        filePath: rebuilt.board.pcbPath,
+      });
+      res.json({
+        ok: true,
+        message: `Reverted "${rebuilt.board.title}" PCB to ${target.toUpperCase()} stage.`,
+        state: buildEngineeringWorkspaceSnapshot(),
+      });
+      return;
+    }
+    res.status(400).json({ ok: false, message: `Unsupported revert target "${target}".` });
+  });
+
+  const handleDesignPlanUpdateRequest = async (req: express.Request, res: express.Response) => {
     if (!isSameOriginLocalRequest(req)) {
       res.status(403).json({ error: "Forbidden origin." });
       return;
     }
     try {
+      const body = req.body ?? {};
+      // Support both structured API fields and friendly Inspector checklist keys!
+      let packagePreference: "SMD" | "THT" | "Mixed" | undefined;
+      if (typeof body.packagePreference === "string") {
+        const up = body.packagePreference.trim().toUpperCase();
+        if (up.includes("MIX")) packagePreference = "Mixed";
+        else if (up.includes("THT") || up.includes("DIP") || up.includes("THROUGH")) packagePreference = "THT";
+        else if (up.includes("SMD") || up.includes("SMT") || up.includes("SURFACE")) packagePreference = "SMD";
+      }
+
+      let connectorType = typeof body.connectorType === "string" ? body.connectorType : undefined;
+      let connectorPitchMm = body.connectorPitchMm != null ? Number(body.connectorPitchMm) : undefined;
+      if (typeof body.connectorPitch === "string" && body.connectorPitch.trim()) {
+        connectorType = body.connectorPitch.trim();
+        const pm = body.connectorPitch.match(/(\d+(?:\.\d+)?)\s*mm/i);
+        if (pm) connectorPitchMm = Number(pm[1]);
+      }
+
+      let heatsinkRequirement:
+        | "none"
+        | "copper_thermal_pad"
+        | "builtin_heatsink"
+        | "external_to220"
+        | "forced_air_fan"
+        | undefined;
+      if (typeof body.heatsinkRequirement === "string" && body.heatsinkRequirement.trim()) {
+        const hs = body.heatsinkRequirement.trim().toLowerCase();
+        if (hs.includes("fan") || hs.includes("forced")) heatsinkRequirement = "forced_air_fan";
+        else if (hs.includes("external") || hs.includes("to220") || hs.includes("to-220")) heatsinkRequirement = "external_to220";
+        else if (hs.includes("built") || hs.includes("heatsink") || hs.includes("heat sink")) heatsinkRequirement = "builtin_heatsink";
+        else if (hs.includes("copper") || hs.includes("pad") || hs.includes("pour")) heatsinkRequirement = "copper_thermal_pad";
+        else if (hs.includes("none") || hs.includes("no")) heatsinkRequirement = "none";
+      }
+
+      let includeProtection =
+        typeof body.includeProtection === "boolean" ? body.includeProtection : undefined;
+      let extraNotes = typeof body.changeNotes === "string" ? body.changeNotes : undefined;
+      if (typeof body.protection === "string" && body.protection.trim()) {
+        const pr = body.protection.trim().toLowerCase();
+        includeProtection = !/^(none|no|off|disabled)$/.test(pr);
+        if (includeProtection) {
+          extraNotes = [extraNotes, `Protection: ${body.protection.trim()}`].filter(Boolean).join("; ");
+        }
+      }
+
+      const electricalSpecsSummary =
+        typeof body.electricalSpecsSummary === "string"
+          ? body.electricalSpecsSummary
+          : typeof body.electricalSpecs === "string"
+          ? body.electricalSpecs
+          : undefined;
+
       const updated = await updateDesignPlan(ai, {
-        title: typeof req.body?.title === "string" ? req.body.title : undefined,
-        inputVoltageMinV: req.body?.inputVoltageMinV != null ? Number(req.body.inputVoltageMinV) : undefined,
-        inputVoltageMaxV: req.body?.inputVoltageMaxV != null ? Number(req.body.inputVoltageMaxV) : undefined,
-        outputVoltageV: req.body?.outputVoltageV != null ? Number(req.body.outputVoltageV) : undefined,
-        outputCurrentA: req.body?.outputCurrentA != null ? Number(req.body.outputCurrentA) : undefined,
-        packagePreference:
-          req.body?.packagePreference === "SMD" ||
-          req.body?.packagePreference === "THT" ||
-          req.body?.packagePreference === "Mixed"
-            ? req.body.packagePreference
+        title: typeof body.title === "string" ? body.title : undefined,
+        electricalSpecsSummary,
+        confirmElectricalSpecs:
+          typeof body.confirmElectricalSpecs === "boolean"
+            ? body.confirmElectricalSpecs
+            : Boolean(electricalSpecsSummary),
+        inputVoltageMinV: body.inputVoltageMinV != null ? Number(body.inputVoltageMinV) : undefined,
+        inputVoltageMaxV: body.inputVoltageMaxV != null ? Number(body.inputVoltageMaxV) : undefined,
+        outputVoltageV: body.outputVoltageV != null ? Number(body.outputVoltageV) : undefined,
+        outputCurrentA: body.outputCurrentA != null ? Number(body.outputCurrentA) : undefined,
+        packagePreference,
+        icChoice: typeof body.icChoice === "string" ? body.icChoice : undefined,
+        includeProtection,
+        includeLed: typeof body.includeLed === "boolean" ? body.includeLed : undefined,
+        connectorType,
+        connectorPitchMm,
+        heatsinkRequirement,
+        boardConstraints: typeof body.boardConstraints === "string" ? body.boardConstraints : undefined,
+        confirmCircuitParams:
+          body.confirmCircuitParams && typeof body.confirmCircuitParams === "object"
+            ? (body.confirmCircuitParams as Record<string, string>)
             : undefined,
-        icChoice: typeof req.body?.icChoice === "string" ? req.body.icChoice : undefined,
-        includeProtection:
-          typeof req.body?.includeProtection === "boolean" ? req.body.includeProtection : undefined,
-        includeLed: typeof req.body?.includeLed === "boolean" ? req.body.includeLed : undefined,
-        changeNotes: typeof req.body?.changeNotes === "string" ? req.body.changeNotes : undefined,
-        approve: Boolean(req.body?.approve),
+        editParts: Array.isArray(body.editParts) ? body.editParts : undefined,
+        addParts: Array.isArray(body.addParts) ? body.addParts : undefined,
+        removeRefs: Array.isArray(body.removeRefs) ? body.removeRefs : undefined,
+        editNets: Array.isArray(body.editNets) ? body.editNets : undefined,
+        changeNotes: extraNotes,
+        approve: Boolean(body.approve),
       });
+
+      const state = buildEngineeringWorkspaceSnapshot();
       if (!updated.ok || !updated.plan) {
-        res.status(400).json({ ok: false, error: updated.message });
+        res.status(updated.noChangeDetected ? 200 : 400).json({
+          ok: false,
+          noChangeDetected: Boolean(updated.noChangeDetected),
+          changesApplied: updated.changesApplied ?? [],
+          message: updated.message,
+          error: updated.message,
+          state,
+        });
         return;
       }
-      if (req.body?.openPdf !== false && isDesktopModeEnabled()) {
+      if (body.openPdf !== false && isDesktopModeEnabled()) {
         await openLocalPdf(updated.plan.pdfPath);
       }
-      res.json({ ok: true, message: updated.message, plan: updated.plan });
+      res.json({
+        ok: true,
+        noChangeDetected: false,
+        changesApplied: updated.changesApplied ?? [],
+        message: updated.message,
+        plan: updated.plan,
+        state,
+      });
     } catch (err) {
       res.status(400).json({
+        ok: false,
         error: err instanceof Error ? err.message : "Could not update design plan.",
       });
     }
-  });
+  };
+
+  app.post("/api/engineering/plan/update", handleDesignPlanUpdateRequest);
+  app.post("/api/design-plan/update", handleDesignPlanUpdateRequest);
 
   app.post("/api/engineering/kicad/from-plan", async (req, res) => {
     if (!isSameOriginLocalRequest(req)) {
@@ -2455,6 +2894,12 @@ async function createApp() {
         comment2: typeof req.body?.comment2 === "string" ? req.body.comment2 : undefined,
         comment3: typeof req.body?.comment3 === "string" ? req.body.comment3 : undefined,
         comment4: typeof req.body?.comment4 === "string" ? req.body.comment4 : undefined,
+        editComponents: Array.isArray(req.body?.editComponents)
+          ? req.body.editComponents
+          : undefined,
+        renameNets: Array.isArray(req.body?.renameNets)
+          ? req.body.renameNets
+          : undefined,
         addComponents: Array.isArray(req.body?.addComponents)
           ? (req.body.addComponents as KicadComponentInput[])
           : undefined,
@@ -2468,7 +2913,14 @@ async function createApp() {
       });
 
       if (!updated.ok || !updated.project || !updated.artifact) {
-        res.status(400).json({ ok: false, error: updated.message });
+        res.status(updated.noChangeDetected ? 200 : 400).json({
+          ok: false,
+          noChangeDetected: Boolean(updated.noChangeDetected),
+          changesApplied: updated.changesApplied ?? [],
+          error: updated.message,
+          message: updated.message,
+          state: buildEngineeringWorkspaceSnapshot(),
+        });
         return;
       }
 
@@ -2742,6 +3194,7 @@ async function createApp() {
     let isReady = false;
     let isWsAuthenticated = false;
     let isExecutingTools = false;
+    let lastToolCallSig: { sig: string; at: number } | null = null;
     let sessionGeneration = 0;
     let currentVoice = "Fenrir";
     let pendingMessages: ClientMessage[] = [];
@@ -2774,6 +3227,7 @@ async function createApp() {
       isReady = false;
       isConnecting = false;
       isExecutingTools = false;
+      lastToolCallSig = null;
       pendingMessages = [];
       stageBarrier.reset();
       if (!isClosing) {
@@ -2852,6 +3306,10 @@ async function createApp() {
         readySent = true;
         isReady = true;
         sendJson(clientWs, { type: "ready", voiceName });
+        sendJson(clientWs, {
+          type: "engineeringState",
+          engineeringState: buildEngineeringWorkspaceSnapshot(),
+        });
         flushPending();
       };
 
@@ -3002,6 +3460,24 @@ async function createApp() {
                       response: Record<string, unknown>;
                     }> => {
                       const args = (call.args ?? {}) as Record<string, unknown>;
+                      const callSig = `${call.name || ""}:${JSON.stringify(args)}`;
+                      const nowMs = Date.now();
+                      if (
+                        lastToolCallSig &&
+                        lastToolCallSig.sig === callSig &&
+                        nowMs - lastToolCallSig.at < 2500
+                      ) {
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            duplicateSuppressed: true,
+                            result:
+                              "That exact action was already completed a moment ago. Do NOT repeat yourself; stay silent and wait for the engineer.",
+                          },
+                        };
+                      }
                       const barrierCheck = stageBarrier.checkAndConsume(call.name || "");
                       if (!barrierCheck.allowed) {
                         emitAction(
@@ -3022,6 +3498,7 @@ async function createApp() {
                           },
                         };
                       }
+                      lastToolCallSig = { sig: callSig, at: nowMs };
 
                         if (call.name === "get_weather") {
                         const city = String(args.city ?? "Durban").trim();
@@ -3568,15 +4045,95 @@ async function createApp() {
                             typeof args.confirmElectricalSpecs === "boolean"
                               ? args.confirmElectricalSpecs
                               : undefined,
+                          confirmCircuitParams:
+                            args.confirmCircuitParams && typeof args.confirmCircuitParams === "object"
+                              ? (args.confirmCircuitParams as Record<string, string>)
+                              : undefined,
+                          editParts: Array.isArray(args.editParts)
+                            ? (args.editParts as Array<Record<string, unknown>>).map((p) => ({
+                                ref: String(p.ref || ""),
+                                value: p.value ? String(p.value) : undefined,
+                                footprint: p.footprint ? String(p.footprint) : undefined,
+                                partNumber: p.partNumber
+                                  ? String(p.partNumber)
+                                  : p.mpn
+                                  ? String(p.mpn)
+                                  : undefined,
+                                purpose: p.purpose
+                                  ? String(p.purpose)
+                                  : p.notes
+                                  ? String(p.notes)
+                                  : undefined,
+                              }))
+                            : undefined,
+                          addParts: Array.isArray(args.addParts)
+                            ? (args.addParts as Array<Record<string, unknown>>).map((p) => ({
+                                ref: p.ref ? String(p.ref) : undefined,
+                                name: String(p.name || p.role || p.value || "Component"),
+                                value: String(p.value || ""),
+                                footprint: p.footprint ? String(p.footprint) : undefined,
+                                partNumber: p.partNumber
+                                  ? String(p.partNumber)
+                                  : p.mpn
+                                  ? String(p.mpn)
+                                  : undefined,
+                                purpose: p.purpose
+                                  ? String(p.purpose)
+                                  : p.notes
+                                  ? String(p.notes)
+                                  : undefined,
+                              }))
+                            : undefined,
+                          removeRefs: Array.isArray(args.removeRefs)
+                            ? (args.removeRefs as unknown[]).map((r) => String(r))
+                            : undefined,
+                          editNets: Array.isArray(args.editNets)
+                            ? (args.editNets as Array<Record<string, unknown>>).map((n) => ({
+                                name: String(n.name || ""),
+                                newName: n.newName
+                                  ? String(n.newName)
+                                  : n.renameTo
+                                  ? String(n.renameTo)
+                                  : undefined,
+                                addConnections: Array.isArray(n.addNodes)
+                                  ? (n.addNodes as unknown[])
+                                      .map((node) => {
+                                        const [ref, pin] = String(node).split(".");
+                                        return ref ? { ref: ref.trim(), pin: (pin || "1").trim() } : null;
+                                      })
+                                      .filter((x): x is { ref: string; pin: string } => x !== null)
+                                  : undefined,
+                                removeConnections: Array.isArray(n.removeNodes)
+                                  ? (n.removeNodes as unknown[])
+                                      .map((node) => {
+                                        const [ref, pin] = String(node).split(".");
+                                        return ref ? { ref: ref.trim(), pin: (pin || "1").trim() } : null;
+                                      })
+                                      .filter((x): x is { ref: string; pin: string } => x !== null)
+                                  : undefined,
+                              }))
+                            : undefined,
                           changeNotes: args.changeNotes ? String(args.changeNotes) : undefined,
                           approve: Boolean(args.approve),
                         });
 
                         if (!updated.ok || !updated.plan) {
+                          emitAction(
+                            "update_design_plan",
+                            updated.noChangeDetected ? "No change detected" : "Design Plan",
+                            false,
+                            false,
+                            updated.message
+                          );
                           return {
                             id: call.id,
                             name: call.name,
-                            response: { ok: false, result: updated.message },
+                            response: {
+                              ok: false,
+                              noChangeDetected: Boolean(updated.noChangeDetected),
+                              changesApplied: updated.changesApplied ?? [],
+                              result: updated.message,
+                            },
                           };
                         }
 
@@ -3598,6 +4155,8 @@ async function createApp() {
                           response: {
                             ok: true,
                             executed: openExecuted,
+                            noChangeDetected: false,
+                            changesApplied: updated.changesApplied ?? [],
                             status: updated.plan.status,
                             revision: updated.plan.revision,
                             planningPhase: updated.plan.planningGate?.phase ?? "parameters_pending",
@@ -3608,6 +4167,7 @@ async function createApp() {
                             nextQuestionsToAsk: updated.nextQuestions ?? updated.plan.openQuestions,
                             pdfPath: updated.plan.pdfPath,
                             thermalAnalysis: updated.plan.thermalAnalysis ?? null,
+                            preFlightAudit: updated.plan.preFlightAudit ?? null,
                             partsCount: updated.plan.parts.length,
                             openQuestions: updated.plan.openQuestions,
                             result: updated.message,
@@ -5440,6 +6000,20 @@ async function createApp() {
                       }
 
                       if (call.name === "update_kicad_project") {
+                        const editComponents = Array.isArray(args.editComponents)
+                          ? (args.editComponents as Array<{
+                              ref: string;
+                              value?: string;
+                              footprint?: string;
+                              notes?: string;
+                              x?: number;
+                              y?: number;
+                              rotation?: number;
+                            }>)
+                          : undefined;
+                        const renameNets = Array.isArray(args.renameNets)
+                          ? (args.renameNets as Array<{ from: string; to: string }>)
+                          : undefined;
                         const addComponents = Array.isArray(args.addComponents)
                           ? (args.addComponents as KicadComponentInput[])
                           : undefined;
@@ -5462,6 +6036,8 @@ async function createApp() {
                             typeof args.comment3 === "string" ? args.comment3 : undefined,
                           comment4:
                             typeof args.comment4 === "string" ? args.comment4 : undefined,
+                          editComponents,
+                          renameNets,
                           addComponents,
                           addNets,
                           removeRefs,
@@ -5471,7 +6047,7 @@ async function createApp() {
                         if (!updated.ok || !updated.project || !updated.artifact) {
                           emitAction(
                             "update_kicad_project",
-                            "KiCad",
+                            updated.noChangeDetected ? "No change detected" : "KiCad",
                             false,
                             false,
                             updated.message
@@ -5481,6 +6057,8 @@ async function createApp() {
                             name: call.name,
                             response: {
                               ok: false,
+                              noChangeDetected: Boolean(updated.noChangeDetected),
+                              changesApplied: updated.changesApplied ?? [],
                               executed: false,
                               result: updated.message,
                             },
@@ -5491,7 +6069,9 @@ async function createApp() {
                         let openExecuted = false;
                         let openNote = updated.message;
                         const hasStructuralSchChange = Boolean(
-                          (addComponents && addComponents.length > 0) ||
+                          (editComponents && editComponents.length > 0) ||
+                            (renameNets && renameNets.length > 0) ||
+                            (addComponents && addComponents.length > 0) ||
                             (removeRefs && removeRefs.length > 0) ||
                             (addNets && addNets.length > 0) ||
                             args.clearComponents
@@ -6284,7 +6864,7 @@ async function createApp() {
                       response: Record<string, unknown>;
                     }> = [];
                     for (const call of calls) {
-                      const TOOL_TIMEOUT_MS = 22_000;
+                      const TOOL_TIMEOUT_MS = 25_000;
                       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
                       const res: {
                         id?: string;
@@ -6327,6 +6907,10 @@ async function createApp() {
                     }
 
                     if (!isClosing && myGen === sessionGeneration) {
+                      sendJson(clientWs, {
+                        type: "engineeringState",
+                        engineeringState: buildEngineeringWorkspaceSnapshot(),
+                      });
                       try {
                         activeSession.sendToolResponse({ functionResponses });
                       } catch {

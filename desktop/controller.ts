@@ -1451,10 +1451,17 @@ export async function openLocalPdf(
 
   const fileUrl = localPathToFileUrl(resolved);
   const label = path.basename(resolved);
+  let revStamp = Date.now();
+  try {
+    revStamp = Math.round(fs.statSync(resolved).mtimeMs) || revStamp;
+  } catch {
+    // Ignore stat errors; file exists check already passed.
+  }
+  const cacheBustedFileUrl = `${fileUrl}#rev=${revStamp}`;
 
   if (viewer === "chrome") {
     const chromeSpec = CORE_APPS.find((s) => s.id === "chrome")!;
-    const launched = await launchCoreAppInternal(chromeSpec, fileUrl);
+    const launched = await launchCoreAppInternal(chromeSpec, cacheBustedFileUrl);
     if (launched.ok) {
       return {
         ok: true,

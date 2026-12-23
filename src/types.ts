@@ -235,3 +235,65 @@ export interface DashboardSnapshot {
   updatedAt: number;
 }
 
+export interface EngineeringChecklistItem {
+  key: string;
+  label: string;
+  group: "core" | "circuit";
+  answered: boolean;
+  currentValue: string | null;
+  question: string;
+  placeholder?: string;
+}
+
+export interface PreFlightAuditIssueView {
+  severity: "critical" | "warning" | "info";
+  code: string;
+  message: string;
+  autoFixed?: boolean;
+}
+
+export interface PreFlightAuditView {
+  ok: boolean;
+  criticalCount: number;
+  warningCount: number;
+  autoFixCount: number;
+  passedChecks: string[];
+  issues: PreFlightAuditIssueView[];
+}
+
+export interface MutationReceiptEntry {
+  id: string;
+  timestamp: number;
+  phase: "plan" | "schematic" | "pcb" | "revert";
+  action: string;
+  projectTitle: string;
+  revision: string;
+  changed: boolean;
+  changesApplied: string[];
+  filePath?: string;
+  fileSha256?: string;
+}
+
+export interface EngineeringWorkspaceSnapshot {
+  activeStage: "idle" | "plan" | "schematic" | "placement" | "outline" | "polygons" | "routed";
+  projectTitle: string | null;
+  slug: string | null;
+  revision: string | null;
+  topology: string | null;
+  estimatedWatts: number | null;
+  pdfPath: string | null;
+  schPath: string | null;
+  pcbPath: string | null;
+  partCount: number;
+  netCount: number;
+  clearedForBuild: boolean;
+  confirmedCount: number;
+  totalCount: number;
+  checklist: EngineeringChecklistItem[];
+  preFlightAudit: PreFlightAuditView | null;
+  lastChangesApplied: string[];
+  recentMutations: MutationReceiptEntry[];
+  updatedAt: number;
+}
+
+

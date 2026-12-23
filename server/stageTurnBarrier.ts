@@ -160,8 +160,8 @@ export class StageTurnBarrier {
         return {
           allowed: false,
           reason:
-            `STOP — DO NOT CALL ${toolName} YET! You already finished ${prevLabel} and the user has NOT spoken a reply yet. ` +
-            `Do NOT advance to ${nextLabel} on your own. Briefly summarize ${prevLabel} in 1-2 calm sentences, ask the user to review it or answer your question, and WAIT silently for them to speak.`,
+            `STOP — DO NOT CALL ${toolName} YET! You already finished ${prevLabel} and the engineer has NOT spoken a reply yet. ` +
+            `Do NOT advance to ${nextLabel}, and DO NOT repeat or re-summarize what you already spoke. Stay silent and wait for the engineer to respond.`,
         };
       }
     }

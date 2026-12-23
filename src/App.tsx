@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, FileText, Folder, Lock, Trash2, X } from "lucide-react";
 import { AccessLockScreen } from "./components/AccessLockScreen";
+import { EngineeringInspectorDrawer } from "./components/EngineeringInspectorDrawer";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { TranscriptDrawer } from "./components/TranscriptDrawer";
 import { VoiceField } from "./components/VoiceField";
@@ -16,6 +17,8 @@ import {
 import type {
   DashboardSnapshot,
   DesktopStatus,
+  EngineeringChecklistItem,
+  EngineeringWorkspaceSnapshot,
   FreecadArtifact,
   GoogleTaskRecord,
   KicadArtifact,
@@ -232,6 +235,13 @@ export default function App() {
   const [globePreview, setGlobePreview] = useState<VisualTone | null>(null);
   const [selectedVoice, setSelectedVoice] = useState("Fenrir");
   const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [engineeringOpen, setEngineeringOpen] = useState(false);
+  const [engineeringState, setEngineeringState] = useState<EngineeringWorkspaceSnapshot | null>(null);
+  const [engineeringBusy, setEngineeringBusy] = useState<string | null>(null);
+  const [engineeringFeedback, setEngineeringFeedback] = useState<{
+    tone: "ok" | "warn" | "error";
+    text: string;
+  } | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
@@ -881,6 +891,192 @@ export default function App() {
     [fetchWorkspaceFiles, hudMode, workspacePath]
   );
 
+  const fetchEngineeringState = useCallback(async (silent = false) => {
+    if (!silent) setEngineeringBusy("refresh");
+    try {
+      const res = await authFetch("/api/engineering/state");
+      if (res.ok) {
+        const data = (await res.json()) as { state?: EngineeringWorkspaceSnapshot };
+        if (data.state) {
+          setEngineeringState(data.state);
+        }
+      }
+    } catch {
+      // Ignore transient fetch errors while reconnecting.
+    } finally {
+      if (!silent) setEngineeringBusy(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authPhase === "unlocked") {
+      void fetchEngineeringState(true);
+    }
+  }, [authPhase, fetchEngineeringState]);
+
+  const handleEngineeringStateUpdate = useCallback(
+    (snapshot: EngineeringWorkspaceSnapshot) => {
+      setEngineeringState(snapshot);
+    },
+    []
+  );
+
+  const handleOpenLatestPdf = useCallback(async () => {
+    setEngineeringBusy("pdf");
+    setEngineeringFeedback(null);
+    try {
+      const res = await authFetch("/api/engineering/open-latest-pdf", { method: "POST" });
+      const data = (await res.json()) as { ok?: boolean; message?: string };
+      setEngineeringFeedback({
+        tone: data.ok ? "ok" : "warn",
+        text: data.message || (data.ok ? "Opened latest Design Plan PDF." : "Could not open PDF."),
+      });
+    } catch {
+      setEngineeringFeedback({ tone: "error", text: "Failed to open latest PDF." });
+    } finally {
+      setEngineeringBusy(null);
+    }
+  }, []);
+
+  const handleReloadKicad = useCallback(async () => {
+    setEngineeringBusy("kicad");
+    setEngineeringFeedback(null);
+    try {
+      const res = await authFetch("/api/engineering/reload-kicad", { method: "POST" });
+      const data = (await res.json()) as { ok?: boolean; message?: string };
+      setEngineeringFeedback({
+        tone: data.ok ? "ok" : "warn",
+        text: data.message || (data.ok ? "Reloaded active KiCad file." : "Could not reload KiCad."),
+      });
+    } catch {
+      setEngineeringFeedback({ tone: "error", text: "Failed to reload KiCad." });
+    } finally {
+      setEngineeringBusy(null);
+    }
+  }, []);
+
+  const handleRevertStage = useCallback(
+    async (targetStage: string) => {
+      setEngineeringBusy("revert");
+      setEngineeringFeedback(null);
+      try {
+        const res = await authFetch("/api/engineering/revert-stage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ targetStage }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          message?: string;
+          state?: EngineeringWorkspaceSnapshot;
+        };
+        if (data.state) setEngineeringState(data.state);
+        setEngineeringFeedback({
+          tone: data.ok ? "ok" : "warn",
+          text: data.message || "Reverted stage.",
+        });
+      } catch {
+        setEngineeringFeedback({ tone: "error", text: "Failed to revert workflow stage." });
+      } finally {
+        setEngineeringBusy(null);
+      }
+    },
+    []
+  );
+
+  const handleAnswerRequirement = useCallback(
+    async (item: EngineeringChecklistItem, value: string) => {
+      setEngineeringBusy("answer");
+      setEngineeringFeedback(null);
+      try {
+        const payload: Record<string, unknown> =
+          item.group === "core"
+            ? { [item.key]: value }
+            : { confirmCircuitParams: { [item.key]: value } };
+        const res = await authFetch("/api/design-plan/update", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          noChangeDetected?: boolean;
+          message?: string;
+          changesApplied?: string[];
+          state?: EngineeringWorkspaceSnapshot;
+        };
+        if (data.state) setEngineeringState(data.state);
+        if (data.noChangeDetected) {
+          setEngineeringFeedback({
+            tone: "warn",
+            text: data.message || "No structural change detected.",
+          });
+        } else if (data.ok) {
+          setEngineeringFeedback({
+            tone: "ok",
+            text:
+              data.changesApplied && data.changesApplied.length > 0
+                ? `Applied: ${data.changesApplied.slice(0, 2).join("; ")}`
+                : data.message || `Updated ${item.label}.`,
+          });
+        } else {
+          setEngineeringFeedback({
+            tone: "error",
+            text: data.message || "Could not update requirement.",
+          });
+        }
+      } catch {
+        setEngineeringFeedback({ tone: "error", text: "Failed to save requirement." });
+      } finally {
+        setEngineeringBusy(null);
+      }
+    },
+    []
+  );
+
+  const handleSubmitCorrection = useCallback(async (instruction: string) => {
+    setEngineeringBusy("correct");
+    setEngineeringFeedback(null);
+    try {
+      const res = await authFetch("/api/design-plan/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ changeNotes: instruction }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        noChangeDetected?: boolean;
+        message?: string;
+        changesApplied?: string[];
+        state?: EngineeringWorkspaceSnapshot;
+      };
+      if (data.state) setEngineeringState(data.state);
+      if (data.noChangeDetected) {
+        setEngineeringFeedback({
+          tone: "warn",
+          text: data.message || "No structural change detected — nothing was overwritten.",
+        });
+      } else if (data.ok) {
+        setEngineeringFeedback({
+          tone: "ok",
+          text:
+            data.changesApplied && data.changesApplied.length > 0
+              ? `Verified: ${data.changesApplied.slice(0, 3).join("; ")}`
+              : data.message || "Correction applied and verified.",
+        });
+      } else {
+        setEngineeringFeedback({
+          tone: "error",
+          text: data.message || "Could not apply correction.",
+        });
+      }
+    } catch {
+      setEngineeringFeedback({ tone: "error", text: "Failed to apply correction." });
+    } finally {
+      setEngineeringBusy(null);
+    }
+  }, []);
+
   const voice = useLiveVoice({
     voiceName: selectedVoice,
     onVoiceChange: handleVoiceChange,
@@ -896,6 +1092,7 @@ export default function App() {
     onWorkspaceUpdate: handleWorkspaceUpdate,
     onPendingDeleteUpdate: handlePendingDeleteUpdate,
     onEngineeringArtifact: handleEngineeringArtifact,
+    onEngineeringStateUpdate: handleEngineeringStateUpdate,
   });
 
   useEffect(() => {
@@ -1019,7 +1216,8 @@ export default function App() {
   }, [authPhase, handleOrbActivate, voice]);
 
   const isSpeaking = voice.state === "speaking";
-  const isThinking = voice.state === "thinking" || voice.state === "connecting";
+  const isThinking =
+    voice.isThinking || voice.state === "thinking" || voice.state === "connecting";
   const isStandby =
     voice.state === "idle" ||
     voice.state === "error" ||
@@ -1036,6 +1234,8 @@ export default function App() {
     ? globePreview === "standby"
       ? "idle"
       : globePreview
+    : isThinking
+    ? "thinking"
     : voice.state;
   const effectiveMuted = globePreview ? globePreview === "standby" : voice.muted;
 
@@ -1095,7 +1295,7 @@ export default function App() {
       ? `${globePreview.toUpperCase()}*`
       : voice.state === "connecting"
       ? "CONNECTING"
-      : voice.state === "thinking"
+      : voice.isThinking || voice.state === "thinking"
       ? "THINKING"
       : isSpeaking
       ? "SPEAKING"
@@ -1139,7 +1339,7 @@ export default function App() {
   useEffect(() => {
     if (authPhase !== "unlocked" || !voice.isConnected) return;
     const snapshot: DashboardSnapshot = {
-      appVersion: appVersion || "1.6.2",
+      appVersion: appVersion || "1.7.0",
       hudMode,
       globeVisualState: visualTone,
       globePreview,
@@ -1373,6 +1573,26 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2">
                   <dt className={dimText}>TASKS</dt>
                   <dd className="text-[#D8EEFA]">SCREEN {workIdx}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#4EC6EA]/15">
+                  <dt className={dimText}>INSPECTOR</dt>
+                  <dd>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEngineeringOpen(true);
+                        void fetchEngineeringState(true);
+                      }}
+                      className="text-[#70D9F5] hover:text-[#EAF5FC] transition-colors cursor-pointer uppercase"
+                      title="Open Industratech Engineering Inspector"
+                    >
+                      {engineeringState?.projectTitle
+                        ? engineeringState.totalCount > engineeringState.confirmedCount
+                          ? `${engineeringState.totalCount - engineeringState.confirmedCount} OPEN`
+                          : `REV ${engineeringState.revision || "1.0"}`
+                        : "OPEN"}
+                    </button>
+                  </dd>
                 </div>
               </>
             );
@@ -2260,6 +2480,21 @@ export default function App() {
         onClose={() => setTranscriptOpen(false)}
         onClear={voice.clearTranscript}
         onSendText={voice.sendText}
+      />
+
+      {/* Industratech Engineering Inspector Drawer */}
+      <EngineeringInspectorDrawer
+        open={engineeringOpen}
+        onClose={() => setEngineeringOpen(false)}
+        snapshot={engineeringState}
+        busyAction={engineeringBusy}
+        feedback={engineeringFeedback}
+        onRefresh={() => void fetchEngineeringState(false)}
+        onOpenLatestPdf={() => void handleOpenLatestPdf()}
+        onReloadKicad={() => void handleReloadKicad()}
+        onRevertStage={(stage) => void handleRevertStage(stage)}
+        onAnswerRequirement={handleAnswerRequirement}
+        onSubmitCorrection={handleSubmitCorrection}
       />
 
       <OfflineIndicator />
