@@ -5,7 +5,9 @@ import type {
   DesignPlanPart,
   DesignPlanPin,
   DesignPlanSpecs,
+  DesignPlanThermalAnalysis,
   EngineeringDesignPlan,
+  HeatsinkRequirement,
 } from "./designPlan.ts";
 
 export interface CustomCircuitRequestParams {
@@ -23,7 +25,7 @@ export interface CustomCircuitRequestParams {
   includeLed?: boolean;
   connectorType?: string;
   connectorPitchMm?: number;
-  heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+  heatsinkRequirement?: HeatsinkRequirement;
   boardConstraints?: string;
 }
 
@@ -383,29 +385,44 @@ function normalizeCustomCircuitBaseline(
     }
   }
 
-  // Honor explicit heatsink requirement
+  // Honor explicit heatsink / cooling requirement
   if (
     (params.heatsinkRequirement === "builtin_heatsink" ||
-      params.heatsinkRequirement === "external_to220") &&
+      params.heatsinkRequirement === "external_to220" ||
+      params.heatsinkRequirement === "forced_air_fan") &&
     !parts.some((p) => p.ref.startsWith("HS") || p.kicadSymbol === "Mechanical:Heatsink")
   ) {
     parts.push({
       ref: "HS1",
       name:
-        params.heatsinkRequirement === "external_to220"
-          ? "TO-220 Clip-On Aluminum Heatsink"
+        params.heatsinkRequirement === "forced_air_fan"
+          ? "Extruded Aluminum Heatsink + Fan Cooling"
+          : params.heatsinkRequirement === "external_to220"
+          ? "TO-220 Clip-On / Chassis Aluminum Heatsink"
           : "Board-Mounted Anodized Aluminum Heatsink",
-      partNumber: "HS-TO220-21x15",
-      value: "Heatsink 21x15mm",
-      package: "THT Heatsink 21x15mm",
+      partNumber:
+        params.heatsinkRequirement === "forced_air_fan"
+          ? "HS-ALU-50x40x25"
+          : "HS-TO220-21x15",
+      value:
+        params.heatsinkRequirement === "forced_air_fan"
+          ? "Heatsink 50x40mm"
+          : "Heatsink 21x15mm",
+      package:
+        params.heatsinkRequirement === "forced_air_fan"
+          ? "THT Extruded 50x40mm"
+          : "THT Heatsink 21x15mm",
       footprint: "Heatsink:Heatsink_AAVID_576802B03900G",
       kicadSymbol: "Mechanical:Heatsink",
-      ratings: "Anodized aluminum, Rth ~14 C/W",
+      ratings:
+        params.heatsinkRequirement === "forced_air_fan"
+          ? "Extruded aluminum, Rth ~3.5 C/W with airflow"
+          : "Anodized aluminum, Rth ~14 C/W",
       deratingMargin: "Thermal dissipation margin for continuous load",
       chinaSource: "LCSC / China",
       lcscPart: "C2891704",
-      approxUsd: "$0.18",
-      purpose: "Thermal dissipation for main power semiconductor / IC",
+      approxUsd: params.heatsinkRequirement === "forced_air_fan" ? "$0.85" : "$0.18",
+      purpose: "Thermal dissipation for main power semiconductors",
       role: "generic",
     });
   }
@@ -593,7 +610,8 @@ export async function buildCustomCircuitPlan(
         "   - Connectors: Connector_PinHeader_2.54mm:PinHeader_1xNN_P2.54mm_Vertical, TerminalBlock:TerminalBlock_bornier-N_P5.08mm, TerminalBlock_Phoenix:TerminalBlock_Phoenix_MC-1,5-N-G-3.5_1xNN_P3.50mm_Horizontal, Connector_JST:JST_XH_B_N_B-XH-A_1xNN_P2.50mm_Vertical, Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
         "4. For EVERY part, provide an explicit `pins` array (`[{ num, name, side }]`) with `side` in `left|right|top|bottom` so the schematic renderer draws exact symbols with clean pinouts! Keep IC pin lists concise & functional (all power, GND, control, I/O, and active pins used in the circuit; e.g. 4-16 pins for MCUs/drivers, exact pins for MOSFETs/relays/connectors).",
         "5. Provide a COMPLETE, electrically valid `nets` array where EVERY active component pin connects to a real net (including `GND` and power rails like `+12V`, `+5V`, `+3V3`). Zero floating parts! Use `1` and `2` for 2-pin passives (`R`, `C`, `L`, `F`, `D` where `1`=K and `2`=A for diodes/LEDs).",
-        "6. Aim for a realistic, clean, buildable engineering design (typically 10 to 28 parts for standard boards, or more if user asked for a multi-channel/complex system).",
+        "6. HIGH-VOLTAGE POWER / MOTOR DRIVE RULE: If designing a brushed DC motor H-bridge with supply > 40V (e.g. 48V, 60V, 100V, 120V), NEVER use low-voltage integrated drivers (like DRV8871 or L298N)! Always design a discrete 4x N-Channel Power MOSFET H-Bridge (Q1-Q4 rated >= 1.5x V_max, e.g. 150V/200V TO-220 MOSFETs like IRFB4115/IRF640N for 100V), driven by 2x 600V Half-Bridge Gate Drivers (U1, U2: IR2104/EG2104) with bootstrap diodes/caps, 5V trigger input conditioning (ON/EN, FWD, REV), an auxiliary 12V gate-drive supply, and bus bulk capacitors rated >= 1.5x V_max (160V/200V for 100V)!",
+        "7. Aim for a realistic, clean, buildable engineering design (typically 12 to 26 parts for standard boards). Keep pin names concise and clear.",
       ].join("\n");
 
       const schema = {
@@ -692,11 +710,12 @@ export async function buildCustomCircuitPlan(
         required: ["topology", "summary", "calculations", "parts", "nets"],
       };
 
-      const interaction = await ai.interactions.create({
+      // Low-latency voice-safe timeout (13.5s max) + thinking_level: "low" prevents Gemini Live 30s disconnects!
+      const aiPromise = ai.interactions.create({
         model: "gemini-helium",
         system_instruction: systemInstruction,
         input: promptLines.join("\n"),
-        generation_config: { thinking_level: "high" },
+        generation_config: { thinking_level: "low" },
         response_format: {
           type: "text",
           mime_type: "application/json",
@@ -704,11 +723,26 @@ export async function buildCustomCircuitPlan(
         },
         store: false,
       });
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("AI circuit architect timeout (13.5s)")), 13500)
+      );
+      const interaction = await Promise.race([aiPromise, timeoutPromise]);
 
       const rawText = interaction.output_text?.trim();
       if (rawText) {
         const parsed = JSON.parse(rawText);
         if (parsed && Array.isArray(parsed.parts) && parsed.parts.length >= 3 && Array.isArray(parsed.nets) && parsed.nets.length >= 2) {
+          // Safety guard: if high-voltage motor H-bridge (>40V) accidentally returned DRV8871/L298, enforce discrete HV H-bridge!
+          const reqVmax = Number(params.inputVoltageMaxV ?? parsed.inputVoltageMaxV ?? 0);
+          const isMotorHBridge = /motor|h[-\s]?bridge|armature|dc\s*drive/i.test(
+            `${params.projectName} ${params.title || ""} ${params.description || ""}`
+          );
+          const hasUnderRatedDriver = parsed.parts.some((p: { partNumber?: string; value?: string }) =>
+            /drv8871|drv8833|l298|l293|tb6612/i.test(`${p.partNumber || ""} ${p.value || ""}`)
+          );
+          if (isMotorHBridge && reqVmax > 40 && hasUnderRatedDriver) {
+            return buildHighVoltageHBridgeBaseline(params, reqVmax);
+          }
           return normalizeCustomCircuitBaseline(parsed, params);
         }
       }
@@ -722,7 +756,7 @@ export async function buildCustomCircuitPlan(
 
 /**
  * Revises an existing custom circuit via Gemini when the user asks to add/remove/modify
- * blocks, swap ICs, or change circuit behavior during Phase 1 planning.
+ * blocks, swap ICs, or change circuit behavior/voltage class during Phase 1 planning.
  */
 export async function reviseCustomCircuitWithAi(
   ai: GoogleGenAI | null,
@@ -730,6 +764,32 @@ export async function reviseCustomCircuitWithAi(
   changeNotes: string,
   params: Partial<CustomCircuitRequestParams>
 ): Promise<CustomCircuitBaseline | null> {
+  const targetVmax = Number(params.inputVoltageMaxV ?? active.specs.inputVoltageMaxV ?? 0);
+  const isMotorHBridge = /motor|h[-\s]?bridge|armature|dc\s*drive/i.test(
+    `${active.projectName} ${active.title} ${active.topology} ${changeNotes}`
+  );
+  // Instant, deterministic high-voltage discrete H-bridge upgrade when switching a motor drive to >40V (e.g. 24V -> 100V)
+  if (isMotorHBridge && targetVmax > 40 && (!ai || !process.env.GEMINI_API_KEY)) {
+    return buildHighVoltageHBridgeBaseline(
+      {
+        projectName: active.projectName,
+        title: params.title || active.title,
+        description: `${active.summary} ${changeNotes}`,
+        electricalSpecsSummary: params.electricalSpecsSummary || active.specs.electricalSpecsSummary,
+        inputVoltageMinV: params.inputVoltageMinV ?? active.specs.inputVoltageMinV,
+        inputVoltageMaxV: targetVmax,
+        outputVoltageV: params.outputVoltageV ?? active.specs.outputVoltageV,
+        outputCurrentA: params.outputCurrentA ?? active.specs.outputCurrentA,
+        packagePreference: params.packagePreference || active.specs.packagePreference,
+        includeProtection: params.includeProtection,
+        connectorType: params.connectorType || active.specs.connectorType,
+        connectorPitchMm: params.connectorPitchMm ?? active.specs.connectorPitchMm,
+        heatsinkRequirement: params.heatsinkRequirement || active.specs.heatsinkRequirement,
+        boardConstraints: params.boardConstraints || active.specs.boardConstraints,
+      },
+      targetVmax
+    );
+  }
   if (!ai || !process.env.GEMINI_API_KEY) return null;
   try {
     const req: CustomCircuitRequestParams = {
@@ -757,6 +817,23 @@ export async function reviseCustomCircuitWithAi(
     return await buildCustomCircuitPlan(ai, req);
   } catch (err) {
     console.error("[Maverick] reviseCustomCircuitWithAi failed:", err);
+    if (isMotorHBridge && targetVmax > 40) {
+      return buildHighVoltageHBridgeBaseline(
+        {
+          projectName: active.projectName,
+          title: params.title || active.title,
+          description: `${active.summary} ${changeNotes}`,
+          inputVoltageMaxV: targetVmax,
+          outputCurrentA: params.outputCurrentA ?? active.specs.outputCurrentA,
+          packagePreference: params.packagePreference || active.specs.packagePreference,
+          connectorType: params.connectorType || active.specs.connectorType,
+          connectorPitchMm: params.connectorPitchMm ?? active.specs.connectorPitchMm,
+          heatsinkRequirement: params.heatsinkRequirement || active.specs.heatsinkRequirement,
+          boardConstraints: params.boardConstraints || active.specs.boardConstraints,
+        },
+        targetVmax
+      );
+    }
     return null;
   }
 }
@@ -772,7 +849,7 @@ export function applyParameterUpdatesToCustomPlan(
     packagePreference?: "SMD" | "THT" | "Mixed";
     connectorType?: string;
     connectorPitchMm?: number;
-    heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+    heatsinkRequirement?: HeatsinkRequirement;
     includeProtection?: boolean;
     boardConstraints?: string;
     electricalSpecsSummary?: string;
@@ -863,7 +940,7 @@ export function applyParameterUpdatesToCustomPlan(
     }
   }
 
-  // 3. Heatsink requirement
+  // 3. Heatsink & Cooling requirement
   if (updates.heatsinkRequirement) {
     plan.specs.heatsinkRequirement = updates.heatsinkRequirement;
     const hsIdx = plan.parts.findIndex(
@@ -871,29 +948,87 @@ export function applyParameterUpdatesToCustomPlan(
     );
     const needsPhysicalHs =
       updates.heatsinkRequirement === "builtin_heatsink" ||
-      updates.heatsinkRequirement === "external_to220";
+      updates.heatsinkRequirement === "external_to220" ||
+      updates.heatsinkRequirement === "forced_air_fan";
     if (needsPhysicalHs && hsIdx < 0) {
       plan.parts.push({
         ref: "HS1",
         name:
-          updates.heatsinkRequirement === "external_to220"
-            ? "TO-220 Clip-On Aluminum Heatsink"
+          updates.heatsinkRequirement === "forced_air_fan"
+            ? "Extruded Aluminum Heatsink + Fan Cooling"
+            : updates.heatsinkRequirement === "external_to220"
+            ? "TO-220 Clip-On / Chassis Aluminum Heatsink"
             : "Board-Mounted Anodized Aluminum Heatsink",
-        partNumber: "HS-TO220-21x15",
-        value: "Heatsink 21x15mm",
-        package: "THT Heatsink 21x15mm",
+        partNumber:
+          updates.heatsinkRequirement === "forced_air_fan"
+            ? "HS-ALU-50x40x25"
+            : "HS-TO220-21x15",
+        value:
+          updates.heatsinkRequirement === "forced_air_fan"
+            ? "Heatsink 50x40mm"
+            : "Heatsink 21x15mm",
+        package:
+          updates.heatsinkRequirement === "forced_air_fan"
+            ? "THT Extruded 50x40mm"
+            : "THT Heatsink 21x15mm",
         footprint: "Heatsink:Heatsink_AAVID_576802B03900G",
         kicadSymbol: "Mechanical:Heatsink",
-        ratings: "Anodized aluminum, Rth ~14 C/W",
+        ratings:
+          updates.heatsinkRequirement === "forced_air_fan"
+            ? "Extruded aluminum, Rth ~3.5 C/W with airflow"
+            : "Anodized aluminum, Rth ~14 C/W",
         deratingMargin: "Thermal dissipation margin for continuous load",
         chinaSource: "LCSC / China",
         lcscPart: "C2891704",
-        approxUsd: "$0.18",
+        approxUsd: updates.heatsinkRequirement === "forced_air_fan" ? "$0.85" : "$0.18",
         purpose: "Dedicated thermal dissipation",
         role: "generic",
       });
     } else if (!needsPhysicalHs && hsIdx >= 0) {
       plan.parts.splice(hsIdx, 1);
+    }
+    // Add 2-pin cooling fan header when forced-air fan cooling is requested
+    const hasFanHeader = plan.parts.some(
+      (p) =>
+        p.ref.toUpperCase().startsWith("J") &&
+        /fan/i.test(`${p.ref} ${p.name} ${p.value}`)
+    );
+    if (updates.heatsinkRequirement === "forced_air_fan" && !hasFanHeader) {
+      const usedRefs = new Set(plan.parts.map((p) => p.ref.toUpperCase()));
+      let fanRef = "J4";
+      if (usedRefs.has(fanRef)) {
+        let idx = 5;
+        while (usedRefs.has(`J${idx}`)) idx += 1;
+        fanRef = `J${idx}`;
+      }
+      const fanRail =
+        plan.nets.find((n) => /^\+?12V/i.test(n.name))?.name ||
+        plan.nets.find((n) => /^\+?5V/i.test(n.name))?.name ||
+        "+12V_DRV";
+      plan.parts.push({
+        ref: fanRef,
+        name: "Cooling Fan Power Header (2-Pin 2.54mm)",
+        partNumber: "XH2.54-2P FAN",
+        value: "FAN_12V",
+        package: "THT 1x02 2.54mm",
+        footprint: "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+        kicadSymbol: "Connector:Conn_01x02_Pin",
+        ratings: "12V/5V DC 1A fan header",
+        deratingMargin: "Powers 40mm/50mm forced-air cooling fan",
+        chinaSource: "LCSC",
+        lcscPart: "C157986",
+        approxUsd: "$0.04",
+        purpose: "Forced-air cooling fan power output",
+        role: "generic",
+        pins: [
+          { num: "1", name: "FAN+", side: "left" },
+          { num: "2", name: "GND", side: "left" },
+        ],
+      });
+      const railNet = plan.nets.find((n) => n.name === fanRail);
+      if (railNet) railNet.connections.push({ ref: fanRef, pin: "1" });
+      const gndNet = plan.nets.find((n) => /^gnd$/i.test(n.name));
+      if (gndNet) gndNet.connections.push({ ref: fanRef, pin: "2" });
     }
   }
 
@@ -1244,16 +1379,21 @@ function buildDeterministicDomainFallback(
     );
   }
 
-  // 2) Motor Driver / H-Bridge fallback
-  if (/motor|h[-\s]?bridge|stepper|drv88|l298|servo/i.test(text)) {
+  // 2) Motor Driver / H-Bridge fallback (automatically selects discrete HV MOSFET H-Bridge when V_bus > 40V!)
+  if (/motor|h[-\s]?bridge|stepper|drv88|l298|servo|armature|dc\s*drive/i.test(text)) {
+    const reqVmax = Number(params.inputVoltageMaxV ?? 0);
+    if (reqVmax > 40 || /\b(48|60|72|80|90|100|110|120|150)\s*v/i.test(text)) {
+      const vBus = reqVmax > 40 ? reqVmax : Number(text.match(/\b(48|60|72|80|90|100|110|120|150)\s*v/i)?.[1] || 100);
+      return buildHighVoltageHBridgeBaseline(params, vBus);
+    }
     return normalizeCustomCircuitBaseline(
       {
-        topology: "Dual-Direction DC Motor H-Bridge Driver (DRV8871 / MOSFET Stage)",
-        summary: `Compact bidirectional DC motor driver board for "${params.projectName}" with bulk bus filtering, PWM control header, and motor screw terminal.`,
-        electricalSpecsSummary: params.description || "6.5V-24V motor bus, 3.3V/5V PWM IN1/IN2 control, up to 3.6A peak",
-        inputVoltageMinV: params.inputVoltageMinV ?? 7,
-        inputVoltageMaxV: params.inputVoltageMaxV ?? 24,
-        outputCurrentA: params.outputCurrentA ?? 3,
+        topology: "Brushed DC Motor H-Bridge Drive (5V EN/FWD/REV Triggers)",
+        summary: `Compact bidirectional brushed DC motor H-bridge drive for "${params.projectName}" with 5V logic trigger header, bulk bus filtering, and 5.08mm supply/armature terminals.`,
+        electricalSpecsSummary: params.description || "Supply voltage & load current TBD — provisional 24V / 3A H-bridge draft",
+        inputVoltageMinV: params.inputVoltageMinV,
+        inputVoltageMaxV: params.inputVoltageMaxV,
+        outputCurrentA: params.outputCurrentA,
         calculations: [
           {
             label: "Current Limit Resistor (R_ILIM)",
@@ -1800,3 +1940,908 @@ function buildDeterministicDomainFallback(
     params
   );
 }
+
+/**
+ * High-Voltage Brushed DC Motor H-Bridge Drive (>40V, e.g. 48V, 60V, 100V, 120V):
+ * Discrete 4x N-Channel Power MOSFETs (200V TO-220) + 2x 600V IR2104 Half-Bridge
+ * Gate Drivers with automatic dead-time, bootstrap circuits, 5V ON/FWD/REV triggers,
+ * voltage-derated bus capacitors, and opposite-end 5.08mm supply/armature terminals.
+ */
+export function buildHighVoltageHBridgeBaseline(
+  params: CustomCircuitRequestParams,
+  vBus: number
+): CustomCircuitBaseline {
+  const vMax = Math.max(48, Math.round(vBus || 100));
+  const iLoad = Math.max(1, Number(params.outputCurrentA || 5));
+  const isTht = params.packagePreference === "THT";
+  const rFp = isTht
+    ? "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal"
+    : "Resistor_SMD:R_0805_2012Metric";
+  const cFp = isTht
+    ? "Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm"
+    : "Capacitor_SMD:C_0805_2012Metric";
+  const dFp = isTht
+    ? "Diode_THT:D_DO-41_SOD81_P10.16mm_Horizontal"
+    : "Diode_SMD:D_SMA";
+
+  // Voltage-derated component selection (>= 1.5x V_bus safety margin)
+  const capV = vMax <= 60 ? 100 : vMax <= 100 ? 160 : vMax <= 130 ? 200 : 250;
+  const mosfetPart = vMax <= 100 && iLoad >= 8 ? "IRFB4115PbF" : "IRF640NPbF";
+  const mosfetRating =
+    vMax <= 100 && iLoad >= 8
+      ? "150V / 104A / 9.3mOhm TO-220"
+      : "200V / 18A / 150mOhm TO-220";
+  const mosfetRds = vMax <= 100 && iLoad >= 8 ? 0.011 : 0.15;
+  const mosfetLcsc = vMax <= 100 && iLoad >= 8 ? "C108657" : "C2545";
+  const pCond = 2 * iLoad * iLoad * mosfetRds;
+  const pSw = 0.5 * vMax * iLoad * 120e-9 * 16000 * 2; // 16kHz PWM est. switching loss
+  const pTotalW = Math.max(0.5, Number((pCond + pSw).toFixed(2)));
+  const rthReq = pTotalW > 1 ? Math.max(1.5, Number(((110 - 35) / pTotalW - 2.0).toFixed(1))) : 25;
+  const includeProt = params.includeProtection !== false;
+  const busNetName = `+VMOT_${vMax}V`;
+
+  const parts: DesignPlanPart[] = [
+    {
+      ref: "J1",
+      name: `DC Motor Supply Input (${vMax}V 5.08mm Terminal)`,
+      partNumber: "KF301-2P 5.08mm",
+      value: `VMOT_${vMax}V`,
+      package: "THT 2-Pin 5.08mm",
+      footprint: "TerminalBlock:TerminalBlock_bornier-2_P5.08mm",
+      kicadSymbol: "Connector:Screw_Terminal_01x02",
+      ratings: "300V / 15A screw terminal",
+      deratingMargin: `>=${(300 / vMax).toFixed(1)}x voltage clearance`,
+      chinaSource: "LCSC",
+      lcscPart: "C8465",
+      approxUsd: "$0.09",
+      purpose: `High-voltage ${vMax}V DC bus power input`,
+      role: "input_conn",
+      pins: [
+        { num: "1", name: busNetName, side: "right" },
+        { num: "2", name: "GND", side: "right" },
+      ],
+    },
+    ...(includeProt
+      ? [
+          {
+            ref: "F1",
+            name: "High-Voltage DC Bus Fuse",
+            partNumber: `5x20mm ${Math.ceil(iLoad * 1.6)}A 250V`,
+            value: `${Math.ceil(iLoad * 1.6)}A_250V`,
+            package: "THT 5x20mm Fuse",
+            footprint: "Fuse:Fuse_Bourns_MF-R160",
+            kicadSymbol: "Device:Fuse",
+            ratings: `250V DC / ${Math.ceil(iLoad * 1.6)}A slow-blow`,
+            deratingMargin: "Protects H-bridge & wiring on motor stall/short",
+            chinaSource: "LCSC",
+            lcscPart: "C2891712",
+            approxUsd: "$0.14",
+            purpose: "Main DC bus overcurrent protection",
+            role: "fuse" as const,
+            pins: [
+              { num: "1", name: "IN", side: "left" as const },
+              { num: "2", name: "OUT", side: "right" as const },
+            ],
+          },
+          {
+            ref: "D1",
+            name: "DC Bus TVS Surge Clamp",
+            partNumber: vMax <= 100 ? "SMBJ120A" : "SMBJ150A",
+            value: vMax <= 100 ? "SMBJ120A" : "SMBJ150A",
+            package: "SMB (DO-214AA)",
+            footprint: "Diode_SMD:D_SMB",
+            kicadSymbol: "Device:D_TVS",
+            ratings: `${vMax <= 100 ? 120 : 150}V standoff, 600W peak`,
+            deratingMargin: "Clamps inductive motor regenerative spikes",
+            chinaSource: "LCSC",
+            lcscPart: "C113524",
+            approxUsd: "$0.09",
+            purpose: "DC bus transient voltage clamping",
+            role: "tvs" as const,
+            pins: [
+              { num: "1", name: "K", side: "top" as const },
+              { num: "2", name: "A", side: "bottom" as const },
+            ],
+          },
+        ]
+      : []),
+    {
+      ref: "C1",
+      name: `DC Bus Bulk Electrolytic Cap (${capV}V)`,
+      partNumber: `470uF ${capV}V Low-ESR`,
+      value: `470uF_${capV}V`,
+      package: "THT Radial D16mm",
+      footprint: "Capacitor_THT:CP_Radial_D8.0mm_P3.50mm",
+      kicadSymbol: "Device:C_Polarized",
+      ratings: `${capV}V DC, 105 degC, low ESR`,
+      deratingMargin: `${capV}V vs ${vMax}V bus (+${Math.round((capV / vMax - 1) * 100)}%)`,
+      chinaSource: "LCSC / Nichicon/Lelon",
+      lcscPart: "C176591",
+      approxUsd: "$0.55",
+      purpose: "Absorbs H-bridge ripple & regenerative braking energy",
+      role: "input_cap_bulk",
+      pins: [
+        { num: "1", name: "+", side: "top" },
+        { num: "2", name: "-", side: "bottom" },
+      ],
+    },
+    {
+      ref: "C2",
+      name: "DC Bus High-Frequency Snubber Cap",
+      partNumber: "100nF 250V Film/X7R",
+      value: "100nF_250V",
+      package: isTht ? "THT Film 250V" : "SMD 1206 250V",
+      footprint: cFp,
+      kicadSymbol: "Device:C",
+      ratings: "250V DC X7R",
+      deratingMargin: "2.5x bus voltage rating",
+      chinaSource: "LCSC",
+      lcscPart: "C24497",
+      approxUsd: "$0.04",
+      purpose: "Suppresses high-frequency MOSFET switching spikes",
+      role: "input_cap_ceramic",
+      pins: [
+        { num: "1", name: "1", side: "top" },
+        { num: "2", name: "2", side: "bottom" },
+      ],
+    },
+    {
+      ref: "J2",
+      name: "5V Trigger & 12V Aux Control Header",
+      partNumber: "PinHeader 1x05 2.54mm",
+      value: "CTRL_5V_TRIG",
+      package: "THT 1x05 2.54mm",
+      footprint: "Connector_PinHeader_2.54mm:PinHeader_1x05_P2.54mm_Vertical",
+      kicadSymbol: "Connector:Conn_01x05_Pin",
+      ratings: "5V logic triggers + 12V gate-drive aux",
+      deratingMargin: "Isolated opposite end from HV power",
+      chinaSource: "LCSC",
+      lcscPart: "C2337",
+      approxUsd: "$0.04",
+      purpose: "5V ON/EN, 5V FWD, 5V REV trigger inputs + 12V gate aux",
+      role: "generic",
+      pins: [
+        { num: "1", name: "ON_5V", side: "right" },
+        { num: "2", name: "FWD_5V", side: "right" },
+        { num: "3", name: "REV_5V", side: "right" },
+        { num: "4", name: "+12V_DRV", side: "right" },
+        { num: "5", name: "GND", side: "right" },
+      ],
+    },
+    {
+      ref: "R5",
+      name: "ON_5V Fail-Safe Pull-Down",
+      partNumber: "10k 1%",
+      value: "10k",
+      package: isTht ? "THT 1/4W" : "SMD 0805",
+      footprint: rFp,
+      kicadSymbol: "Device:R",
+      ratings: "1/8W 1%",
+      deratingMargin: "Keeps drive OFF if cable unplugged",
+      chinaSource: "LCSC",
+      lcscPart: "C17414",
+      approxUsd: "$0.01",
+      purpose: "Fail-safe pull-down on 5V enable trigger",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "top" }, { num: "2", name: "2", side: "bottom" }],
+    },
+    {
+      ref: "R6",
+      name: "FWD_5V Fail-Safe Pull-Down",
+      partNumber: "10k 1%",
+      value: "10k",
+      package: isTht ? "THT 1/4W" : "SMD 0805",
+      footprint: rFp,
+      kicadSymbol: "Device:R",
+      ratings: "1/8W 1%",
+      deratingMargin: "Prevents floating forward trigger",
+      chinaSource: "LCSC",
+      lcscPart: "C17414",
+      approxUsd: "$0.01",
+      purpose: "Fail-safe pull-down on 5V forward trigger",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "top" }, { num: "2", name: "2", side: "bottom" }],
+    },
+    {
+      ref: "R7",
+      name: "REV_5V Fail-Safe Pull-Down",
+      partNumber: "10k 1%",
+      value: "10k",
+      package: isTht ? "THT 1/4W" : "SMD 0805",
+      footprint: rFp,
+      kicadSymbol: "Device:R",
+      ratings: "1/8W 1%",
+      deratingMargin: "Prevents floating reverse trigger",
+      chinaSource: "LCSC",
+      lcscPart: "C17414",
+      approxUsd: "$0.01",
+      purpose: "Fail-safe pull-down on 5V reverse trigger",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "top" }, { num: "2", name: "2", side: "bottom" }],
+    },
+    {
+      ref: "U1",
+      name: "600V Half-Bridge Gate Driver (Leg A / FWD)",
+      partNumber: "IR2104S / EG2104",
+      value: "IR2104",
+      package: isTht ? "DIP-8" : "SOIC-8",
+      footprint: isTht ? "Package_DIP:DIP-8_W7.62mm" : "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      kicadSymbol: "Driver_FET:IR2104",
+      ratings: "600V high-side offset, 12V VCC, 520ns internal dead-time",
+      deratingMargin: `${(600 / vMax).toFixed(1)}x bus voltage rating; shoot-through proof`,
+      chinaSource: "LCSC / Infineon/EG",
+      lcscPart: "C2062",
+      approxUsd: "$0.32",
+      purpose: "Drives H-bridge half-bridge A (Q1 high-side, Q2 low-side)",
+      role: "generic",
+      pins: [
+        { num: "1", name: "VCC", side: "top" },
+        { num: "2", name: "IN", side: "left" },
+        { num: "3", name: "SD_N", side: "left" },
+        { num: "4", name: "COM", side: "bottom" },
+        { num: "5", name: "LO", side: "right" },
+        { num: "6", name: "VS", side: "right" },
+        { num: "7", name: "HO", side: "right" },
+        { num: "8", name: "VB", side: "top" },
+      ],
+    },
+    {
+      ref: "U2",
+      name: "600V Half-Bridge Gate Driver (Leg B / REV)",
+      partNumber: "IR2104S / EG2104",
+      value: "IR2104",
+      package: isTht ? "DIP-8" : "SOIC-8",
+      footprint: isTht ? "Package_DIP:DIP-8_W7.62mm" : "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      kicadSymbol: "Driver_FET:IR2104",
+      ratings: "600V high-side offset, 12V VCC, 520ns internal dead-time",
+      deratingMargin: `${(600 / vMax).toFixed(1)}x bus voltage rating; shoot-through proof`,
+      chinaSource: "LCSC / Infineon/EG",
+      lcscPart: "C2062",
+      approxUsd: "$0.32",
+      purpose: "Drives H-bridge half-bridge B (Q3 high-side, Q4 low-side)",
+      role: "generic",
+      pins: [
+        { num: "1", name: "VCC", side: "top" },
+        { num: "2", name: "IN", side: "left" },
+        { num: "3", name: "SD_N", side: "left" },
+        { num: "4", name: "COM", side: "bottom" },
+        { num: "5", name: "LO", side: "right" },
+        { num: "6", name: "VS", side: "right" },
+        { num: "7", name: "HO", side: "right" },
+        { num: "8", name: "VB", side: "top" },
+      ],
+    },
+    {
+      ref: "D2",
+      name: "Bootstrap Fast Diode (Leg A)",
+      partNumber: "US1M 1000V 1A",
+      value: "US1M",
+      package: isTht ? "DO-41" : "SMA",
+      footprint: dFp,
+      kicadSymbol: "Device:D",
+      ratings: "1000V / 1A ultra-fast recovery (75ns)",
+      deratingMargin: "High-voltage bootstrap isolation for U1",
+      chinaSource: "LCSC",
+      lcscPart: "C2480",
+      approxUsd: "$0.02",
+      purpose: "Charges Leg A high-side bootstrap capacitor C3",
+      role: "generic",
+      pins: [{ num: "1", name: "K", side: "right" }, { num: "2", name: "A", side: "left" }],
+    },
+    {
+      ref: "D3",
+      name: "Bootstrap Fast Diode (Leg B)",
+      partNumber: "US1M 1000V 1A",
+      value: "US1M",
+      package: isTht ? "DO-41" : "SMA",
+      footprint: dFp,
+      kicadSymbol: "Device:D",
+      ratings: "1000V / 1A ultra-fast recovery (75ns)",
+      deratingMargin: "High-voltage bootstrap isolation for U2",
+      chinaSource: "LCSC",
+      lcscPart: "C2480",
+      approxUsd: "$0.02",
+      purpose: "Charges Leg B high-side bootstrap capacitor C4",
+      role: "generic",
+      pins: [{ num: "1", name: "K", side: "right" }, { num: "2", name: "A", side: "left" }],
+    },
+    {
+      ref: "C3",
+      name: "Bootstrap Cap (Leg A)",
+      partNumber: "100nF 50V X7R",
+      value: "100nF",
+      package: isTht ? "THT Disc" : "SMD 0805",
+      footprint: cFp,
+      kicadSymbol: "Device:C",
+      ratings: "50V X7R MLCC",
+      deratingMargin: "Floating 12V gate charge reservoir for Q1",
+      chinaSource: "LCSC",
+      lcscPart: "C49678",
+      approxUsd: "$0.01",
+      purpose: "High-side bootstrap reservoir for U1 VB-VS",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "top" }, { num: "2", name: "2", side: "bottom" }],
+    },
+    {
+      ref: "C4",
+      name: "Bootstrap Cap (Leg B)",
+      partNumber: "100nF 50V X7R",
+      value: "100nF",
+      package: isTht ? "THT Disc" : "SMD 0805",
+      footprint: cFp,
+      kicadSymbol: "Device:C",
+      ratings: "50V X7R MLCC",
+      deratingMargin: "Floating 12V gate charge reservoir for Q3",
+      chinaSource: "LCSC",
+      lcscPart: "C49678",
+      approxUsd: "$0.01",
+      purpose: "High-side bootstrap reservoir for U2 VB-VS",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "top" }, { num: "2", name: "2", side: "bottom" }],
+    },
+    {
+      ref: "R1",
+      name: "Gate Resistor Q1 (High-Side A)",
+      partNumber: "22R 1%",
+      value: "22R",
+      package: isTht ? "THT 1/4W" : "SMD 0805",
+      footprint: rFp,
+      kicadSymbol: "Device:R",
+      ratings: "1/4W",
+      deratingMargin: "Damps gate ringing & controls dV/dt",
+      chinaSource: "LCSC",
+      lcscPart: "C17560",
+      approxUsd: "$0.01",
+      purpose: "Series gate damping for Q1",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "left" }, { num: "2", name: "2", side: "right" }],
+    },
+    {
+      ref: "R2",
+      name: "Gate Resistor Q2 (Low-Side A)",
+      partNumber: "22R 1%",
+      value: "22R",
+      package: isTht ? "THT 1/4W" : "SMD 0805",
+      footprint: rFp,
+      kicadSymbol: "Device:R",
+      ratings: "1/4W",
+      deratingMargin: "Damps gate ringing",
+      chinaSource: "LCSC",
+      lcscPart: "C17560",
+      approxUsd: "$0.01",
+      purpose: "Series gate damping for Q2",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "left" }, { num: "2", name: "2", side: "right" }],
+    },
+    {
+      ref: "R3",
+      name: "Gate Resistor Q3 (High-Side B)",
+      partNumber: "22R 1%",
+      value: "22R",
+      package: isTht ? "THT 1/4W" : "SMD 0805",
+      footprint: rFp,
+      kicadSymbol: "Device:R",
+      ratings: "1/4W",
+      deratingMargin: "Damps gate ringing",
+      chinaSource: "LCSC",
+      lcscPart: "C17560",
+      approxUsd: "$0.01",
+      purpose: "Series gate damping for Q3",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "left" }, { num: "2", name: "2", side: "right" }],
+    },
+    {
+      ref: "R4",
+      name: "Gate Resistor Q4 (Low-Side B)",
+      partNumber: "22R 1%",
+      value: "22R",
+      package: isTht ? "THT 1/4W" : "SMD 0805",
+      footprint: rFp,
+      kicadSymbol: "Device:R",
+      ratings: "1/4W",
+      deratingMargin: "Damps gate ringing",
+      chinaSource: "LCSC",
+      lcscPart: "C17560",
+      approxUsd: "$0.01",
+      purpose: "Series gate damping for Q4",
+      role: "generic",
+      pins: [{ num: "1", name: "1", side: "left" }, { num: "2", name: "2", side: "right" }],
+    },
+    {
+      ref: "Q1",
+      name: "H-Bridge High-Side Power MOSFET A",
+      partNumber: mosfetPart,
+      value: mosfetPart,
+      package: "TO-220-3",
+      footprint: "Package_TO_SOT_THT:TO-220-3_Vertical",
+      kicadSymbol: "Transistor_FET:MOSFET_N",
+      ratings: mosfetRating,
+      deratingMargin: `>=1.5x ${vMax}V bus rating; heatsink mountable`,
+      chinaSource: "LCSC / Infineon",
+      lcscPart: mosfetLcsc,
+      approxUsd: "$0.48",
+      purpose: "High-side power switch for Armature A (+)",
+      role: "generic",
+      pins: [
+        { num: "1", name: "G", side: "left" },
+        { num: "2", name: "D", side: "top" },
+        { num: "3", name: "S", side: "bottom" },
+      ],
+    },
+    {
+      ref: "Q2",
+      name: "H-Bridge Low-Side Power MOSFET A",
+      partNumber: mosfetPart,
+      value: mosfetPart,
+      package: "TO-220-3",
+      footprint: "Package_TO_SOT_THT:TO-220-3_Vertical",
+      kicadSymbol: "Transistor_FET:MOSFET_N",
+      ratings: mosfetRating,
+      deratingMargin: `>=1.5x ${vMax}V bus rating; heatsink mountable`,
+      chinaSource: "LCSC / Infineon",
+      lcscPart: mosfetLcsc,
+      approxUsd: "$0.48",
+      purpose: "Low-side power switch for Armature A (+)",
+      role: "generic",
+      pins: [
+        { num: "1", name: "G", side: "left" },
+        { num: "2", name: "D", side: "top" },
+        { num: "3", name: "S", side: "bottom" },
+      ],
+    },
+    {
+      ref: "Q3",
+      name: "H-Bridge High-Side Power MOSFET B",
+      partNumber: mosfetPart,
+      value: mosfetPart,
+      package: "TO-220-3",
+      footprint: "Package_TO_SOT_THT:TO-220-3_Vertical",
+      kicadSymbol: "Transistor_FET:MOSFET_N",
+      ratings: mosfetRating,
+      deratingMargin: `>=1.5x ${vMax}V bus rating; heatsink mountable`,
+      chinaSource: "LCSC / Infineon",
+      lcscPart: mosfetLcsc,
+      approxUsd: "$0.48",
+      purpose: "High-side power switch for Armature B (-)",
+      role: "generic",
+      pins: [
+        { num: "1", name: "G", side: "left" },
+        { num: "2", name: "D", side: "top" },
+        { num: "3", name: "S", side: "bottom" },
+      ],
+    },
+    {
+      ref: "Q4",
+      name: "H-Bridge Low-Side Power MOSFET B",
+      partNumber: mosfetPart,
+      value: mosfetPart,
+      package: "TO-220-3",
+      footprint: "Package_TO_SOT_THT:TO-220-3_Vertical",
+      kicadSymbol: "Transistor_FET:MOSFET_N",
+      ratings: mosfetRating,
+      deratingMargin: `>=1.5x ${vMax}V bus rating; heatsink mountable`,
+      chinaSource: "LCSC / Infineon",
+      lcscPart: mosfetLcsc,
+      approxUsd: "$0.48",
+      purpose: "Low-side power switch for Armature B (-)",
+      role: "generic",
+      pins: [
+        { num: "1", name: "G", side: "left" },
+        { num: "2", name: "D", side: "top" },
+        { num: "3", name: "S", side: "bottom" },
+      ],
+    },
+    {
+      ref: "J3",
+      name: "Motor Armature Output (5.08mm Terminal)",
+      partNumber: "KF301-2P 5.08mm",
+      value: "ARMATURE_OUT",
+      package: "THT 2-Pin 5.08mm",
+      footprint: "TerminalBlock:TerminalBlock_bornier-2_P5.08mm",
+      kicadSymbol: "Connector:Screw_Terminal_01x02",
+      ratings: "300V / 15A screw terminal",
+      deratingMargin: "High-voltage brushed DC motor armature leads",
+      chinaSource: "LCSC",
+      lcscPart: "C8465",
+      approxUsd: "$0.09",
+      purpose: "Bidirectional DC motor armature output (ARM+ / ARM-)",
+      role: "output_conn",
+      pins: [
+        { num: "1", name: "ARM+", side: "left" },
+        { num: "2", name: "ARM-", side: "left" },
+      ],
+    },
+  ];
+
+  const busProtectedNet = includeProt ? `${busNetName}_PROT` : busNetName;
+  const nets: DesignPlanNet[] = [
+    ...(includeProt
+      ? [
+          {
+            name: `${busNetName}_RAW`,
+            description: `Unprotected ${vMax}V DC supply feeding fuse F1`,
+            connections: [
+              { ref: "J1", pin: "1" },
+              { ref: "F1", pin: "1" },
+            ],
+          },
+          {
+            name: busProtectedNet,
+            description: `Protected ${vMax}V DC H-bridge power bus`,
+            connections: [
+              { ref: "F1", pin: "2" },
+              { ref: "D1", pin: "1" },
+              { ref: "C1", pin: "1" },
+              { ref: "C2", pin: "1" },
+              { ref: "Q1", pin: "2" },
+              { ref: "Q3", pin: "2" },
+            ],
+          },
+        ]
+      : [
+          {
+            name: busProtectedNet,
+            description: `${vMax}V DC H-bridge power bus`,
+            connections: [
+              { ref: "J1", pin: "1" },
+              { ref: "C1", pin: "1" },
+              { ref: "C2", pin: "1" },
+              { ref: "Q1", pin: "2" },
+              { ref: "Q3", pin: "2" },
+            ],
+          },
+        ]),
+    {
+      name: "+12V_DRV",
+      description: "12V gate-driver & bootstrap supply rail",
+      connections: [
+        { ref: "J2", pin: "4" },
+        { ref: "U1", pin: "1" },
+        { ref: "U2", pin: "1" },
+        { ref: "D2", pin: "2" },
+        { ref: "D3", pin: "2" },
+      ],
+    },
+    {
+      name: "ON_5V",
+      description: "5V active-high global H-bridge enable trigger (SD_N)",
+      connections: [
+        { ref: "J2", pin: "1" },
+        { ref: "R5", pin: "1" },
+        { ref: "U1", pin: "3" },
+        { ref: "U2", pin: "3" },
+      ],
+    },
+    {
+      name: "FWD_5V",
+      description: "5V forward direction trigger feeding Half-Bridge A",
+      connections: [
+        { ref: "J2", pin: "2" },
+        { ref: "R6", pin: "1" },
+        { ref: "U1", pin: "2" },
+      ],
+    },
+    {
+      name: "REV_5V",
+      description: "5V reverse direction trigger feeding Half-Bridge B",
+      connections: [
+        { ref: "J2", pin: "3" },
+        { ref: "R7", pin: "1" },
+        { ref: "U2", pin: "2" },
+      ],
+    },
+    {
+      name: "VB_A",
+      description: "Bootstrap floating supply for High-Side A",
+      connections: [
+        { ref: "D2", pin: "1" },
+        { ref: "C3", pin: "1" },
+        { ref: "U1", pin: "8" },
+      ],
+    },
+    {
+      name: "VB_B",
+      description: "Bootstrap floating supply for High-Side B",
+      connections: [
+        { ref: "D3", pin: "1" },
+        { ref: "C4", pin: "1" },
+        { ref: "U2", pin: "8" },
+      ],
+    },
+    {
+      name: "HO_A",
+      description: "High-side gate drive output A",
+      connections: [
+        { ref: "U1", pin: "7" },
+        { ref: "R1", pin: "1" },
+      ],
+    },
+    {
+      name: "Q1_G",
+      description: "Damped gate drive to Q1",
+      connections: [
+        { ref: "R1", pin: "2" },
+        { ref: "Q1", pin: "1" },
+      ],
+    },
+    {
+      name: "LO_A",
+      description: "Low-side gate drive output A",
+      connections: [
+        { ref: "U1", pin: "5" },
+        { ref: "R2", pin: "1" },
+      ],
+    },
+    {
+      name: "Q2_G",
+      description: "Damped gate drive to Q2",
+      connections: [
+        { ref: "R2", pin: "2" },
+        { ref: "Q2", pin: "1" },
+      ],
+    },
+    {
+      name: "HO_B",
+      description: "High-side gate drive output B",
+      connections: [
+        { ref: "U2", pin: "7" },
+        { ref: "R3", pin: "1" },
+      ],
+    },
+    {
+      name: "Q3_G",
+      description: "Damped gate drive to Q3",
+      connections: [
+        { ref: "R3", pin: "2" },
+        { ref: "Q3", pin: "1" },
+      ],
+    },
+    {
+      name: "LO_B",
+      description: "Low-side gate drive output B",
+      connections: [
+        { ref: "U2", pin: "5" },
+        { ref: "R4", pin: "1" },
+      ],
+    },
+    {
+      name: "Q4_G",
+      description: "Damped gate drive to Q4",
+      connections: [
+        { ref: "R4", pin: "2" },
+        { ref: "Q4", pin: "1" },
+      ],
+    },
+    {
+      name: "ARM_POS",
+      description: "Half-bridge A output to motor armature (+)",
+      connections: [
+        { ref: "Q1", pin: "3" },
+        { ref: "Q2", pin: "2" },
+        { ref: "U1", pin: "6" },
+        { ref: "C3", pin: "2" },
+        { ref: "J3", pin: "1" },
+      ],
+    },
+    {
+      name: "ARM_NEG",
+      description: "Half-bridge B output to motor armature (-)",
+      connections: [
+        { ref: "Q3", pin: "3" },
+        { ref: "Q4", pin: "2" },
+        { ref: "U2", pin: "6" },
+        { ref: "C4", pin: "2" },
+        { ref: "J3", pin: "2" },
+      ],
+    },
+    {
+      name: "GND",
+      description: "High-current star power ground & logic reference",
+      connections: [
+        { ref: "J1", pin: "2" },
+        ...(includeProt ? [{ ref: "D1", pin: "2" }] : []),
+        { ref: "C1", pin: "2" },
+        { ref: "C2", pin: "2" },
+        { ref: "J2", pin: "5" },
+        { ref: "R5", pin: "2" },
+        { ref: "R6", pin: "2" },
+        { ref: "R7", pin: "2" },
+        { ref: "U1", pin: "4" },
+        { ref: "U2", pin: "4" },
+        { ref: "Q2", pin: "3" },
+        { ref: "Q4", pin: "3" },
+      ],
+    },
+  ];
+
+  return normalizeCustomCircuitBaseline(
+    {
+      topology: `${vMax}V Discrete 4x N-MOSFET H-Bridge DC Drive (2x IR2104 600V Gate Drivers)`,
+      summary: `High-voltage ${vMax}V / ${iLoad}A brushed DC motor H-bridge drive for "${params.projectName}" using 4x ${mosfetPart} TO-220 MOSFETs, 2x 600V IR2104 half-bridge drivers with 520ns dead-time, 5V ON/FWD/REV triggers, ${capV}V bus decoupling, and 5.08mm supply/armature terminals.`,
+      electricalSpecsSummary:
+        params.electricalSpecsSummary ||
+        `${vMax}V DC motor bus, ${iLoad}A continuous load, 5V ON/FWD/REV logic triggers, 12V gate-drive aux`,
+      inputVoltageMinV: params.inputVoltageMinV ?? Math.round(vMax * 0.8),
+      inputVoltageMaxV: vMax,
+      outputVoltageV: vMax,
+      outputCurrentA: iLoad,
+      calculations: [
+        {
+          label: "MOSFET Voltage Derating",
+          formula: `V_DS >= 1.5 x ${vMax}V = ${Math.round(vMax * 1.5)}V`,
+          result: `${mosfetPart} (${mosfetRating})`,
+          marginNote: "Safe margin against inductive motor kickback",
+        },
+        {
+          label: "H-Bridge Power Dissipation",
+          formula: `P_loss = 2*I^2*Rds + P_sw = ${pCond.toFixed(2)}W + ${pSw.toFixed(2)}W`,
+          result: `~${pTotalW.toFixed(2)}W total across active MOSFET pair`,
+          marginNote: `Requires heatsink Rth <= ${rthReq} C/W (use insulated TO-220 pads!)`,
+        },
+        {
+          label: "DC Bus Capacitor Rating",
+          formula: `V_cap >= 1.5 x ${vMax}V = ${Math.round(vMax * 1.5)}V`,
+          result: `470uF / ${capV}V Low-ESR + 100nF 250V snubber`,
+          marginNote: "Absorbs regenerative braking voltage rise",
+        },
+        {
+          label: "Gate Driver Shoot-Through Safety",
+          formula: "IR2104 internal dead-time = 520ns, V_offset = 600V",
+          result: "Hardware cross-conduction interlock built in",
+          marginNote: "22R gate resistors limit dV/dt ringing",
+        },
+        {
+          label: "HV PCB Creepage & Clearance",
+          formula: `IPC-2221 for ${vMax}V DC uncoated/coated copper`,
+          result: ">= 1.5mm clearance between +VMOT and 5V logic",
+          marginNote: "Keep 5.08mm HV terminals on opposite board edge from 5V triggers",
+        },
+      ],
+      parts,
+      nets,
+    },
+    params
+  );
+}
+
+/**
+ * Physics-backed Thermal Dissipation & Cooling Analysis for ANY circuit plan.
+ * Computes estimated heat load (Watts), uncooled junction temp rise, required heatsink Rth (C/W),
+ * recommended physical heatsink dimensions, and whether passive vs forced-air fan cooling is needed.
+ */
+export function computeThermalAnalysis(plan: {
+  topology: string;
+  specs: DesignPlanSpecs;
+  parts: DesignPlanPart[];
+}): DesignPlanThermalAnalysis {
+  const topo = `${plan.topology} ${plan.specs.electricalSpecsSummary || ""}`.toLowerCase();
+  const vMax = Number(plan.specs.inputVoltageMaxV ?? 0);
+  const vOut = Number(plan.specs.outputVoltageV ?? 0);
+  const iLoad = Number(plan.specs.outputCurrentA ?? 0);
+  const ambientTempC = 35;
+  const maxJunctionTempC = 115;
+
+  const isHBridge = /h[-\s]?bridge|motor|armature|dc\s*drive|ir2104|drv88|mosfet/i.test(topo) ||
+    plan.parts.filter((p) => p.ref.toUpperCase().startsWith("Q")).length >= 4;
+  const isBuck = /buck|step[-\s]?down|xl1509|lm2596|tps54|mp1584/i.test(topo);
+  const isLinear = /ldo|linear|ams1117|7805|lm317/i.test(topo) && !isBuck && !isHBridge;
+  const isAudio = /audio|lm386|tpa|pam8|amp/i.test(topo);
+
+  let estimatedPowerLossW = 0.6;
+  const hotComponents: string[] = [];
+  const notes: string[] = [];
+
+  if (isHBridge) {
+    const busV = vMax > 0 ? vMax : 24;
+    const loadI = iLoad > 0 ? iLoad : busV >= 48 ? 5 : 2.5;
+    const fets = plan.parts.filter((p) => p.ref.toUpperCase().startsWith("Q"));
+    if (fets.length >= 2) {
+      hotComponents.push(...fets.slice(0, 4).map((f) => `${f.ref} (${f.partNumber})`));
+      const rds = busV > 40 ? (loadI >= 8 ? 0.015 : 0.14) : 0.035;
+      const pCond = 2 * loadI * loadI * rds;
+      const pSw = 0.5 * busV * loadI * 110e-9 * 16000 * 2;
+      estimatedPowerLossW = Number(Math.max(0.5, pCond + pSw).toFixed(2));
+      notes.push(
+        `H-Bridge loss model at ${busV}V / ${loadI}A: conduction ~${pCond.toFixed(2)}W + switching ~${pSw.toFixed(2)}W across active MOSFET pair.`
+      );
+      if (busV >= 48) {
+        notes.push(
+          "TO-220 drains are connected to +VMOT / Armature — use Sil-Pad mica insulators + nylon shoulder washers if sharing one heatsink!"
+        );
+      }
+    } else {
+      const driver = plan.parts.find((p) => p.ref.toUpperCase().startsWith("U"));
+      if (driver) hotComponents.push(`${driver.ref} (${driver.partNumber})`);
+      estimatedPowerLossW = Number(Math.max(0.6, loadI * loadI * 0.56).toFixed(2));
+      notes.push(
+        `Integrated H-bridge loss at ${loadI}A (Rds_on ~0.56 Ohm total): ~${estimatedPowerLossW.toFixed(2)}W.`
+      );
+    }
+  } else if (isBuck) {
+    const pOut = (vOut || 5) * (iLoad || 1);
+    const eff = (plan.specs.targetEfficiencyPct || 84) / 100;
+    estimatedPowerLossW = Number(Math.max(0.35, pOut * (1 / eff - 1)).toFixed(2));
+    const u1 = plan.parts.find((p) => p.role === "buck_ic" || p.ref.toUpperCase() === "U1");
+    const d2 = plan.parts.find((p) => p.role === "diode_catch");
+    if (u1) hotComponents.push(`${u1.ref} (${u1.partNumber})`);
+    if (d2) hotComponents.push(`${d2.ref} (${d2.partNumber})`);
+    notes.push(
+      `Buck converter loss at ${pOut.toFixed(1)}W output (~${Math.round(eff * 100)}% eff.): split between U1 switch and catch diode.`
+    );
+  } else if (isLinear) {
+    const vDrop = Math.max(1.2, (vMax || 12) - (vOut || 3.3));
+    const loadI = iLoad || 0.35;
+    estimatedPowerLossW = Number(Math.max(0.25, vDrop * loadI).toFixed(2));
+    const reg = plan.parts.find((p) => /1117|7805|317|ldo|reg/i.test(`${p.partNumber} ${p.name}`));
+    if (reg) hotComponents.push(`${reg.ref} (${reg.partNumber})`);
+    notes.push(`Linear drop (${vDrop.toFixed(1)}V x ${loadI}A) dissipates directly as heat in regulator.`);
+  } else if (isAudio) {
+    const pOut = Math.max(1, (vMax || 12) * (iLoad || 0.5) * 0.25);
+    estimatedPowerLossW = Number(Math.max(0.5, pOut * 0.65).toFixed(2));
+    const u1 = plan.parts.find((p) => p.ref.toUpperCase().startsWith("U"));
+    if (u1) hotComponents.push(`${u1.ref} (${u1.partNumber})`);
+    notes.push("Class-AB/D audio stage peaks during continuous sine/bass load.");
+  } else {
+    const pEst = vMax > 0 && iLoad > 0 ? Math.max(0.3, vMax * iLoad * 0.08) : 0.5;
+    estimatedPowerLossW = Number(Math.min(25, pEst).toFixed(2));
+    const active = plan.parts.filter((p) => /^[UQK]/.test(p.ref.toUpperCase())).slice(0, 3);
+    hotComponents.push(...active.map((p) => `${p.ref} (${p.partNumber})`));
+    notes.push("Estimated continuous board dissipation across active semiconductor / coil stages.");
+  }
+
+  // Junction rise without heatsink (typical TO-220/SOIC-8EP ~50-60 C/W free-air)
+  const rthJaNoHs = 55;
+  const tempRiseNoHeatsinkC = Math.round(estimatedPowerLossW * rthJaNoHs);
+  const deltaTAllow = maxJunctionTempC - ambientTempC - 15; // 15C safety margin => 65C max rise
+  const rthJcCs = 2.0; // TO-220 junction-to-sink with thermal pad
+  const requiredHeatsinkRthCPerW =
+    estimatedPowerLossW > 1.2
+      ? Number(Math.max(0.8, deltaTAllow / estimatedPowerLossW - rthJcCs).toFixed(1))
+      : null;
+
+  let coolingMethod: DesignPlanThermalAnalysis["coolingMethod"] = "pcb_copper_only";
+  let recommendedHeatsinkSizeMm = "PCB 2oz copper pour + thermal vias (no external heatsink needed)";
+
+  if (estimatedPowerLossW <= 1.4) {
+    coolingMethod = "pcb_copper_only";
+    recommendedHeatsinkSizeMm = "PCB copper thermal pad + stitching vias (natural convection)";
+  } else if (estimatedPowerLossW <= 4.5) {
+    coolingMethod = "passive_mounted_heatsink";
+    recommendedHeatsinkSizeMm = "Board-mounted TO-220 aluminum heatsink (~21x15x15mm per device or 45x25x15mm bar)";
+  } else if (estimatedPowerLossW <= 10.0) {
+    coolingMethod = "large_heatsink_or_fan";
+    recommendedHeatsinkSizeMm = "Extruded finned aluminum heatsink (~50x35x25mm) OR smaller heatsink + 40mm fan";
+    notes.push("Recommend mounting TO-220 power devices along one board edge for a shared extruded bar heatsink or chassis mount.");
+  } else {
+    coolingMethod = "forced_air_fan_required";
+    recommendedHeatsinkSizeMm = "Heavy extruded heatsink (>=65x40x25mm) + 40mm/50mm forced-air cooling fan REQUIRED";
+    notes.push("High thermal load (>10W): natural convection alone is insufficient in a closed enclosure — add forced-air fan header!");
+  }
+
+  const coolingHuman =
+    coolingMethod === "pcb_copper_only"
+      ? "PCB copper pour only (natural convection)"
+      : coolingMethod === "passive_mounted_heatsink"
+      ? "Passive board-mounted aluminum heatsink recommended"
+      : coolingMethod === "large_heatsink_or_fan"
+      ? "Large extruded heatsink or 40mm fan cooling recommended"
+      : "Extruded heatsink + forced-air fan cooling REQUIRED";
+
+  const summary = `Est. heat ~${estimatedPowerLossW.toFixed(1)}W (uncooled dT ~+${tempRiseNoHeatsinkC}C at ${ambientTempC}C ambient${
+    requiredHeatsinkRthCPerW != null ? `, need Rth <= ${requiredHeatsinkRthCPerW} C/W` : ""
+  }) -> ${coolingHuman}.`;
+
+  return {
+    estimatedPowerLossW,
+    ambientTempC,
+    maxJunctionTempC,
+    tempRiseNoHeatsinkC,
+    requiredHeatsinkRthCPerW,
+    coolingMethod,
+    recommendedHeatsinkSizeMm,
+    hotComponents: hotComponents.length > 0 ? hotComponents : ["Active power stage"],
+    summary,
+    notes,
+  };
+}
+

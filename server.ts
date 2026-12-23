@@ -126,7 +126,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.6.1";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.6.2";
 const isProduction = process.env.NODE_ENV === "production";
 
 function checkStageConfirmationGate(
@@ -220,14 +220,14 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "create_design_plan",
-    description: "Phase 1A: creates a custom 2-page Engineering Design Plan outline PDF for ANY circuit the user requests (ESP32/STM32, relay board, motor driver, audio amp, power supply, sensor, etc.). Pass ONLY parameters the user actually stated — NEVER guess missing pitch, heatsink, SMD/THT, or protection!",
+    description: "Phase 1A: creates a custom 3+ page Engineering Design Plan PDF with wired theoretical schematic, thermal dissipation/heatsink analysis, and full BOM/netlist for ANY circuit the user requests (motor H-bridge drive, ESP32/STM32, relay board, audio amp, power supply, sensor, etc.). Pass ONLY parameters the user actually stated — NEVER guess missing supply voltage, load current, pitch, heatsink/fan cooling, SMD/THT, or protection!",
     parameters: {
       type: Type.OBJECT,
       properties: {
         projectName: { type: Type.STRING, description: "Exact name of the circuit the user requested." },
         title: { type: Type.STRING },
         description: { type: Type.STRING, description: "Detailed circuit function & requirements as stated by the user." },
-        electricalSpecsSummary: { type: Type.STRING, description: "Only if user explicitly stated supply rails, currents, channels, or electrical specs." },
+        electricalSpecsSummary: { type: Type.STRING, description: "Only if user explicitly stated power supply voltage AND load current/power specs (do NOT treat control trigger voltage alone as full supply specs)." },
         inputVoltageMinV: { type: Type.NUMBER },
         inputVoltageMaxV: { type: Type.NUMBER },
         outputVoltageV: { type: Type.NUMBER },
@@ -238,7 +238,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         includeLed: { type: Type.BOOLEAN },
         connectorType: { type: Type.STRING, description: "Only if user specified e.g. PinHeader, TerminalBlock, JST_XH, JST_PH, BarrelJack." },
         connectorPitchMm: { type: Type.NUMBER, description: "Only if user specified exact connector pitch in mm e.g. 2.54, 3.5, 5.08." },
-        heatsinkRequirement: { type: Type.STRING, description: "Only if user answered: none, copper_thermal_pad, builtin_heatsink, or external_to220." },
+        heatsinkRequirement: { type: Type.STRING, description: "Only if user answered: none, copper_thermal_pad, builtin_heatsink, external_to220, or forced_air_fan." },
         boardConstraints: { type: Type.STRING, description: "Only if user specified size/mounting/enclosure limits." },
       },
       required: ["projectName"],
@@ -246,7 +246,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "update_design_plan",
-    description: "Phase 1B/1C: records user-confirmed parameters (SMD/THT, connector pitch, heatsink, protection, board constraints, or circuit changes) and clears plan for build once all 6 parameters are confirmed.",
+    description: "Phase 1B/1C: records user-confirmed parameters (supply voltage/current, SMD/THT, connector pitch, heatsink/forced-air fan cooling, protection, board constraints, or circuit changes), recalculates thermal dissipation & theoretical schematic PDF, and clears plan for build once all 6 parameters are confirmed.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -262,7 +262,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         includeLed: { type: Type.BOOLEAN },
         connectorType: { type: Type.STRING },
         connectorPitchMm: { type: Type.NUMBER },
-        heatsinkRequirement: { type: Type.STRING },
+        heatsinkRequirement: { type: Type.STRING, description: "none, copper_thermal_pad, builtin_heatsink, external_to220, or forced_air_fan." },
         boardConstraints: { type: Type.STRING },
         confirmElectricalSpecs: { type: Type.BOOLEAN },
         changeNotes: { type: Type.STRING },
@@ -924,7 +924,7 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a calm, sharp British-style desktop engineering assistant operating Chrome, Excel, FreeCAD, KiCad, and the user's sandboxed Maverick workspace folder.",
   "Speak concisely in 1 to 3 clear natural sentences with no markdown, bullets, or symbols. Never claim an app is missing if a tool returned ok:true.",
   "ONE STEP PER USER TURN: In circuit and PCB design, execute ONLY ONE step per spoken user instruction, then briefly summarize what you did, ask the user to review or answer your question, and STOP silently to wait for their voice. Never chain multiple phases or stages in one turn.",
-  "ZERO ASSUMPTIONS IN PLANNING: Design the EXACT circuit the user asks for (microcontroller, relay controller, audio amp, motor driver, sensor hub, power supply, etc. — never default to a buck converter unless asked). Never guess missing parameters (connector pitch/type, SMD vs DIP/THT, built-in heatsink, protection circuitry, or board constraints). In Phase 1, create_design_plan lays out the initial outline, then ask only 2-3 unanswered parameter questions per turn via update_design_plan until clearedForBuild is true.",
+  "ZERO ASSUMPTIONS IN PLANNING: Design the EXACT circuit the user asks for (DC motor H-bridge drive, microcontroller, relay controller, audio amp, sensor hub, power supply, etc. — never default to a buck converter unless asked). Never guess missing parameters: supply voltage and load/motor current, connector pitch/type, SMD vs DIP/THT, thermal dissipation and heatsink/forced-air fan arrangement, protection circuitry, or board/enclosure constraints. In Phase 1, create_design_plan drafts the 3+ page theoretical schematic & thermal analysis PDF, then share the heat/cooling estimate and ask only 2-3 unanswered questions from nextQuestionsToAsk per turn via update_design_plan until clearedForBuild is true.",
   "Electronics sequence: (1) Phase 1: create_design_plan outline -> hash out all unanswered parameters with update_design_plan -> approve & clear for build. (2) Phase 2: build_kicad_from_plan -> use update_kicad_project for edits -> ALWAYS run review_kicad_schematic (independent second-agent audit) before finishing the schematic. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic -> create_pcb_from_schematic (Stage 1: compact 2D square-aspect placement on black canvas) -> draw_pcb_outline (Stage 2: square corners, tight 2mm margin) -> analyze_pcb_planes (Stage 3A) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC; run_pcb_drc to fix faults) -> ask bottom silkscreen text, then update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6: 3D Viewer + auto-installed 3D models) -> export_pcb_manufacturing_package (Stage 7: PCBWay Gerbers ZIP & Excel BOM).",
   "Reverse & Corrections: the user can move in reverse at any time via revert_workflow_stage (plan, schematic, placement, outline, or polygons) to modify earlier work. For same-stage PCB fixes, call modify_pcb_board with explicit parameters; if noChangeDetected is returned, never pretend a change happened.",
   "Safety: only touch files inside the active Maverick workspace, and always call request_delete_file and wait for explicit 'yes' before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
@@ -2772,9 +2772,13 @@ async function createApp() {
     const cleanupSession = () => {
       sessionGeneration += 1;
       isReady = false;
+      isConnecting = false;
       isExecutingTools = false;
       pendingMessages = [];
       stageBarrier.reset();
+      if (!isClosing) {
+        sendJson(clientWs, { type: "thinking", active: false });
+      }
       if (session) {
         const old = session;
         session = null;
@@ -3417,8 +3421,14 @@ async function createApp() {
                           rawHs === "none" ||
                           rawHs === "copper_thermal_pad" ||
                           rawHs === "builtin_heatsink" ||
-                          rawHs === "external_to220"
-                            ? (rawHs as "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220")
+                          rawHs === "external_to220" ||
+                          rawHs === "forced_air_fan"
+                            ? (rawHs as
+                                | "none"
+                                | "copper_thermal_pad"
+                                | "builtin_heatsink"
+                                | "external_to220"
+                                | "forced_air_fan")
                             : undefined;
                         // ZERO ASSUMPTIONS: Do NOT default packagePreference when user didn't state it!
                         const explicitPkg =
@@ -3460,7 +3470,7 @@ async function createApp() {
 
                         let openOk = true;
                         let openExecuted = false;
-                        let openNote = `Created Phase 1A Engineering Design Plan outline PDF (${path.basename(plan.pdfPath)}).`;
+                        let openNote = `Created Phase 1A 3+ page Engineering Design Plan & Theoretical Schematic PDF (${path.basename(plan.pdfPath)}).`;
                         if (isDesktopModeEnabled()) {
                           const opened = await openLocalPdf(plan.pdfPath);
                           openOk = opened.ok;
@@ -3477,6 +3487,9 @@ async function createApp() {
                           openExecuted,
                           openNote
                         );
+                        const thermalBrief = plan.thermalAnalysis
+                          ? `Estimated heat load: ${plan.thermalAnalysis.estimatedPowerLossW.toFixed(1)}W (${plan.thermalAnalysis.coolingMethod}). `
+                          : "";
                         return {
                           id: call.id,
                           name: call.name,
@@ -3494,11 +3507,13 @@ async function createApp() {
                             topology: plan.topology,
                             pdfPath: plan.pdfPath,
                             specs: plan.specs,
+                            thermalAnalysis: plan.thermalAnalysis ?? null,
                             partsCount: plan.parts.length,
                             openQuestions: plan.openQuestions,
                             result:
-                              `${openNote} Phase 1A outline ready (${plan.planningGate?.confirmedCount ?? 0}/${plan.planningGate?.totalCount ?? 6} parameters confirmed). ` +
-                              `DO NOT guess missing parameters! Ask the user the next 2-3 questions from nextQuestionsToAsk and wait for their answers.`,
+                              `${openNote} Phase 1A outline with theoretical schematic ready (${plan.planningGate?.confirmedCount ?? 0}/${plan.planningGate?.totalCount ?? 6} parameters confirmed). ` +
+                              thermalBrief +
+                              `DO NOT guess missing parameters! Ask the user the next 2-3 unanswered questions from nextQuestionsToAsk and wait for their answers.`,
                           },
                         };
                       }
@@ -3509,8 +3524,14 @@ async function createApp() {
                           rawHs === "none" ||
                           rawHs === "copper_thermal_pad" ||
                           rawHs === "builtin_heatsink" ||
-                          rawHs === "external_to220"
-                            ? (rawHs as "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220")
+                          rawHs === "external_to220" ||
+                          rawHs === "forced_air_fan"
+                            ? (rawHs as
+                                | "none"
+                                | "copper_thermal_pad"
+                                | "builtin_heatsink"
+                                | "external_to220"
+                                | "forced_air_fan")
                             : undefined;
                         const updated = await updateDesignPlan(ai, {
                           title: args.title ? String(args.title) : undefined,
@@ -3586,6 +3607,7 @@ async function createApp() {
                             unansweredParameters: updated.unansweredParameters ?? [],
                             nextQuestionsToAsk: updated.nextQuestions ?? updated.plan.openQuestions,
                             pdfPath: updated.plan.pdfPath,
+                            thermalAnalysis: updated.plan.thermalAnalysis ?? null,
                             partsCount: updated.plan.parts.length,
                             openQuestions: updated.plan.openQuestions,
                             result: updated.message,
@@ -6262,7 +6284,42 @@ async function createApp() {
                       response: Record<string, unknown>;
                     }> = [];
                     for (const call of calls) {
-                      const res = await executeSingleCall(call);
+                      const TOOL_TIMEOUT_MS = 22_000;
+                      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+                      const res: {
+                        id?: string;
+                        name?: string;
+                        response: Record<string, unknown>;
+                      } = await Promise.race([
+                        executeSingleCall(call).catch((err: unknown) => ({
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: false,
+                            result: `Tool error: ${formatErrorMessage(err)}`,
+                          } as Record<string, unknown>,
+                        })),
+                        new Promise<{
+                          id?: string;
+                          name?: string;
+                          response: Record<string, unknown>;
+                        }>((resolve) => {
+                          timeoutHandle = setTimeout(() => {
+                            resolve({
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                ok: false,
+                                timedOut: true,
+                                result:
+                                  "That step took longer than expected, so I returned control to keep our voice session live. Please ask me to retry or continue.",
+                              },
+                            });
+                          }, TOOL_TIMEOUT_MS);
+                        }),
+                      ]).finally(() => {
+                        if (timeoutHandle) clearTimeout(timeoutHandle);
+                      });
                       if (res.response?.blocked !== true) {
                         stageBarrier.markStageToolFinished(call.name || "");
                       }
@@ -6291,12 +6348,17 @@ async function createApp() {
             },
             onerror: (err: unknown) => {
               if (isClosing || myGen !== sessionGeneration) return;
+              isExecutingTools = false;
+              sendJson(clientWs, { type: "thinking", active: false });
               sendJson(clientWs, { type: "error", message: formatErrorMessage(err) });
             },
             onclose: (event: { code?: number; reason?: string }) => {
               if (isClosing || myGen !== sessionGeneration) return;
               session = null;
               isReady = false;
+              isConnecting = false;
+              isExecutingTools = false;
+              sendJson(clientWs, { type: "thinking", active: false });
               const code = event?.code;
               if (code && code !== 1000 && code !== 1001) {
                 sendJson(clientWs, {

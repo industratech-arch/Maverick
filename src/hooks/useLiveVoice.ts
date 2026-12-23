@@ -156,6 +156,7 @@ export function useLiveVoice({
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const nextStartTimeRef = useRef(0);
   const speakingTimerRef = useRef<number | null>(null);
+  const thinkingWatchdogRef = useRef<number | null>(null);
   const workletUrlRef = useRef<string | null>(null);
   const isUserEndingRef = useRef(false);
   const onUsageRef = useRef(onUsage);
@@ -288,6 +289,15 @@ export function useLiveVoice({
     }
   }, [stopPlayback]);
 
+  const clearThinkingState = useCallback(() => {
+    isThinkingRef.current = false;
+    setThinkingTask(null);
+    if (thinkingWatchdogRef.current !== null) {
+      window.clearTimeout(thinkingWatchdogRef.current);
+      thinkingWatchdogRef.current = null;
+    }
+  }, []);
+
   const closeAll = useCallback(
     (nextState: VoiceState = "idle") => {
       isUserEndingRef.current = true;
@@ -305,12 +315,11 @@ export function useLiveVoice({
       }
       teardownMedia();
       teardownOutput();
-      isThinkingRef.current = false;
-      setThinkingTask(null);
+      clearThinkingState();
       setIsConnected(false);
       setState(nextState);
     },
-    [teardownMedia, teardownOutput]
+    [clearThinkingState, teardownMedia, teardownOutput]
   );
 
   const scheduleAudioChunk = useCallback((base64Pcm: string) => {
@@ -500,6 +509,26 @@ export function useLiveVoice({
   const start = useCallback(
     async (overrideVoice?: string, forceReconnect = false) => {
       if (!forceReconnect && stateRef.current === "connecting") return;
+      // Always clear any lingering WebSocket, mic capture, or stuck thinking lock before reconnecting!
+      const prevWs = wsRef.current;
+      wsRef.current = null;
+      if (prevWs) {
+        try {
+          prevWs.onopen = null;
+          prevWs.onmessage = null;
+          prevWs.onerror = null;
+          prevWs.onclose = null;
+          if (prevWs.readyState === WebSocket.OPEN || prevWs.readyState === WebSocket.CONNECTING) {
+            prevWs.close();
+          }
+        } catch {
+          // Ignore close errors on stale socket.
+        }
+      }
+      teardownMedia();
+      stopPlayback();
+      clearThinkingState();
+
       isUserEndingRef.current = false;
       setError(null);
       if (!forceReconnect) {
@@ -559,6 +588,7 @@ export function useLiveVoice({
       };
 
       ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
         let msg: ServerEvent;
         try {
           msg = JSON.parse(event.data as string) as ServerEvent;
@@ -568,6 +598,7 @@ export function useLiveVoice({
 
         if (msg.type === "authRequired") {
           setError(null);
+          clearThinkingState();
           teardownMedia();
           stopPlayback();
           setIsConnected(false);
@@ -581,6 +612,8 @@ export function useLiveVoice({
         }
 
         if (msg.type === "ready") {
+          // Always ensure mic audio is unblocked on fresh connection ready!
+          clearThinkingState();
           setIsConnected(true);
           setState("listening");
           return;
@@ -607,12 +640,27 @@ export function useLiveVoice({
 
         if (msg.type === "thinking") {
           const active = Boolean(msg.active);
+          if (thinkingWatchdogRef.current !== null) {
+            window.clearTimeout(thinkingWatchdogRef.current);
+            thinkingWatchdogRef.current = null;
+          }
           isThinkingRef.current = active;
           setThinkingTask(active ? msg.task || "working" : null);
           if (active) {
             if (activeSourcesRef.current.size === 0 && stateRef.current !== "speaking") {
               setState("thinking");
             }
+            // Safety watchdog: never allow mic capture to stay deadlocked if a tool stalls or drops.
+            thinkingWatchdogRef.current = window.setTimeout(() => {
+              thinkingWatchdogRef.current = null;
+              if (isThinkingRef.current) {
+                isThinkingRef.current = false;
+                setThinkingTask(null);
+                if (stateRef.current === "thinking" && wsRef.current?.readyState === WebSocket.OPEN) {
+                  setState("listening");
+                }
+              }
+            }, 26000);
           } else if (stateRef.current === "thinking") {
             setState("listening");
           }
@@ -714,6 +762,7 @@ export function useLiveVoice({
 
         if (msg.type === "error") {
           setError(msg.message || "Connection error during live voice session.");
+          clearThinkingState();
           teardownMedia();
           stopPlayback();
           setIsConnected(false);
@@ -723,6 +772,7 @@ export function useLiveVoice({
 
         if (msg.type === "closed") {
           if (!isUserEndingRef.current) {
+            clearThinkingState();
             teardownMedia();
             stopPlayback();
             setIsConnected(false);
@@ -732,8 +782,9 @@ export function useLiveVoice({
       };
 
       ws.onerror = () => {
-        if (isUserEndingRef.current) return;
+        if (wsRef.current !== ws || isUserEndingRef.current) return;
         setError("Lost connection to the live voice server. Please try again.");
+        clearThinkingState();
         teardownMedia();
         stopPlayback();
         setIsConnected(false);
@@ -741,19 +792,22 @@ export function useLiveVoice({
       };
 
       ws.onclose = () => {
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-        }
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
         if (!isUserEndingRef.current && stateRef.current !== "error") {
+          clearThinkingState();
           teardownMedia();
           stopPlayback();
           setIsConnected(false);
           setState("idle");
+        } else {
+          clearThinkingState();
         }
       };
     },
     [
       appendTranscriptDelta,
+      clearThinkingState,
       closeAll,
       finalizeTurn,
       onTranscriptPanelCommand,

@@ -287,7 +287,7 @@ export async function reviewKicadSchematicWithSecondAgent(
         deterministicIssuesAlreadyFound: [...criticalErrors, ...warnings],
       };
 
-      const interaction = await ai.interactions.create({
+      const aiReviewPromise = ai.interactions.create({
         model: "gemini-helium",
         store: false,
         system_instruction:
@@ -298,7 +298,7 @@ export async function reviewKicadSchematicWithSecondAgent(
           "Only report REAL engineering defects (never invent fake bugs). Be concise and direct.",
         input: `Audit this KiCad schematic JSON against its approved design plan and standard hardware engineering practice:\n${JSON.stringify(reviewPayload, null, 2)}`,
         generation_config: {
-          thinking_level: "high",
+          thinking_level: "low",
         },
         response_format: {
           type: "text",
@@ -342,6 +342,15 @@ export async function reviewKicadSchematicWithSecondAgent(
             required: ["approved", "summary", "criticalErrors", "warnings", "checksPassed"],
           },
         },
+      });
+      let reviewTimer: ReturnType<typeof setTimeout> | null = null;
+      const interaction = await Promise.race([
+        aiReviewPromise,
+        new Promise<never>((_, reject) => {
+          reviewTimer = setTimeout(() => reject(new Error("AI schematic reviewer timeout (12s)")), 12_000);
+        }),
+      ]).finally(() => {
+        if (reviewTimer) clearTimeout(reviewTimer);
       });
 
       const rawText = (interaction.output_text || "").trim();

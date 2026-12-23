@@ -1,15 +1,41 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { GoogleGenAI } from "@google/genai";
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import { getWorkspaceSubdir } from "./workspace.ts";
 import { sanitizeEngineeringName } from "./engineering.ts";
 import {
   applyParameterUpdatesToCustomPlan,
   buildCustomCircuitPlan,
+  buildHighVoltageHBridgeBaseline,
+  computeThermalAnalysis,
   isExplicitBuckConverterRequest,
   reviseCustomCircuitWithAi,
 } from "./customCircuitArchitect.ts";
+import { generateDesignPlanPdfDocument } from "./planSchematicPdf.ts";
+
+export type HeatsinkRequirement =
+  | "none"
+  | "copper_thermal_pad"
+  | "builtin_heatsink"
+  | "external_to220"
+  | "forced_air_fan";
+
+export interface DesignPlanThermalAnalysis {
+  estimatedPowerLossW: number;
+  ambientTempC: number;
+  maxJunctionTempC: number;
+  tempRiseNoHeatsinkC: number;
+  requiredHeatsinkRthCPerW: number | null;
+  coolingMethod:
+    | "pcb_copper_only"
+    | "passive_mounted_heatsink"
+    | "large_heatsink_or_fan"
+    | "forced_air_fan_required";
+  recommendedHeatsinkSizeMm: string;
+  hotComponents: string[];
+  summary: string;
+  notes: string[];
+}
 
 export interface DesignPlanPin {
   num: string;
@@ -104,7 +130,7 @@ export interface DesignPlanSpecs {
   packagePreference: "SMD" | "THT" | "Mixed";
   connectorType?: string;
   connectorPitchMm?: number;
-  heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+  heatsinkRequirement?: HeatsinkRequirement;
   boardConstraints?: string;
   protectionSummary: string;
   notes: string[];
@@ -124,6 +150,7 @@ export interface EngineeringDesignPlan {
   pdfPath: string;
   specs: DesignPlanSpecs;
   calculations: DesignPlanCalculation[];
+  thermalAnalysis?: DesignPlanThermalAnalysis;
   parts: DesignPlanPart[];
   nets: DesignPlanNet[];
   openQuestions: string[];
@@ -165,69 +192,7 @@ export function getActiveDesignPlan(): EngineeringDesignPlan | null {
   }
 }
 
-function safePdfText(raw: string): string {
-  // Standard PDF WinAnsi fonts cannot encode arbitrary Unicode glyphs like Ω/µ/≥/— directly.
-  return String(raw || "")
-    .replace(/\u00B5|\u03BC/g, "u")
-    .replace(/\u03A9/g, "Ohm")
-    .replace(/\u2265/g, ">=")
-    .replace(/\u2264/g, "<=")
-    .replace(/\u00D7/g, "x")
-    .replace(/\u2014|\u2013/g, "-")
-    .replace(/\u2022|\u00B7/g, "|")
-    .replace(/\u2192/g, "->")
-    .replace(/\u00B0/g, " deg")
-    .replace(/[^\x20-\x7E]/g, " ");
-}
-
-function wrapTextLines(
-  text: string,
-  font: PDFFont,
-  fontSize: number,
-  maxWidth: number
-): string[] {
-  const clean = safePdfText(text).replace(/\s+/g, " ").trim();
-  if (!clean) return [];
-  const words = clean.split(" ");
-  const lines: string[] = [];
-  let current = "";
-  for (const w of words) {
-    const candidate = current ? `${current} ${w}` : w;
-    if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
-      current = candidate;
-    } else {
-      if (current) lines.push(current);
-      // Truncate overly long single tokens safely
-      let token = w;
-      while (
-        token.length > 4 &&
-        font.widthOfTextAtSize(token, fontSize) > maxWidth
-      ) {
-        token = token.slice(0, -1);
-      }
-      current = token;
-    }
-  }
-  if (current) lines.push(current);
-  return lines;
-}
-
-function truncateText(
-  text: string,
-  font: PDFFont,
-  fontSize: number,
-  maxWidth: number
-): string {
-  let clean = safePdfText(text).replace(/\s+/g, " ").trim();
-  if (font.widthOfTextAtSize(clean, fontSize) <= maxWidth) return clean;
-  while (
-    clean.length > 3 &&
-    font.widthOfTextAtSize(`${clean}...`, fontSize) > maxWidth
-  ) {
-    clean = clean.slice(0, -1);
-  }
-  return `${clean}...`;
-}
+// PDF rendering helpers live in ./planSchematicPdf.ts
 
 // ---------------------------------------------------------------------------
 // Engineering Math & Robust China / LCSC Component Calculation Engine
@@ -358,8 +323,17 @@ function resolvePlanConnectorSpec(
 export function evaluateDesignPlanGate(
   confirmed: Partial<Record<PlanParameterKey, string>>,
   specs: DesignPlanSpecs,
-  isApprovedByUser: boolean
+  isApprovedByUser: boolean,
+  thermal?: DesignPlanThermalAnalysis
 ): DesignPlanGate {
+  const thermalPrompt = thermal
+    ? `Thermal & cooling (est. ~${thermal.estimatedPowerLossW.toFixed(1)}W heat, ${
+        thermal.requiredHeatsinkRthCPerW != null
+          ? `need Rth <= ${thermal.requiredHeatsinkRthCPerW} C/W`
+          : "low heat"
+      }): Do you want PCB copper cooling only, a board-mounted heatsink, an external TO-220/chassis heatsink, or extruded heatsink with a forced-air cooling fan?`
+    : "Thermal & heatsink: Does the board need PCB copper thermal pads, a board-mounted heatsink, an external TO-220 heatsink, or forced-air cooling with a fan?";
+
   const definitions: Array<{
     key: PlanParameterKey;
     label: string;
@@ -367,39 +341,38 @@ export function evaluateDesignPlanGate(
   }> = [
     {
       key: "electrical_specs",
-      label: "Electrical Input/Output Specs",
+      label: "Supply Voltage & Load Current Specs",
       question:
-        "Electrical specs: Confirm your exact input voltage range, output voltage(s), and max load current.",
+        "Supply voltage & current: What exact power supply voltage (e.g. 12V, 24V, 48V, 100V DC) and continuous/stall load current (in Amps) must this board handle?",
     },
     {
       key: "package_technology",
       label: "Component Package Style (SMD vs DIP/THT)",
       question:
-        "Package style: Do you want SMD components, through-hole DIP/THT components, or a Mixed build?",
+        "Package style: Do you want SMD components, through-hole DIP/THT components, or a Mixed build (e.g. SMD control + THT power parts)?",
     },
     {
       key: "connector_pitch",
       label: "Connector Type & Pin Pitch",
       question:
-        "Connector type & pitch: What exact connectors and pin pitch do you want (e.g. 2.54mm SIL pin header, 3.5mm or 5.08mm screw terminal, JST-XH 2.5mm, or barrel jack)?",
+        "Connector type & pitch: What exact connectors and pin pitch do you want for power and control signals (e.g. 5.08mm screw terminals, 3.5mm terminals, 2.54mm SIL pin headers, or JST)?",
     },
     {
       key: "thermal_heatsink",
-      label: "Heatsink / Thermal Management",
-      question:
-        "Thermal & heatsink: Does the board need a built-in heatsink, copper thermal pad with thermal vias, an external TO-220 heatsink, or no heatsink?",
+      label: "Thermal Dissipation, Heatsink & Fan Cooling",
+      question: thermalPrompt,
     },
     {
       key: "protection_circuitry",
       label: "Built-In Protection Circuitry",
       question:
-        "Protection circuitry: Do you want built-in input protection (resettable fuse, TVS surge clamp, reverse-polarity protection), or a minimal bare circuit?",
+        "Protection circuitry: Do you want built-in protection (fuse, TVS surge clamp, snubber/flyback/reverse-polarity protection), or a minimal bare circuit?",
     },
     {
       key: "board_constraints",
       label: "Board Form Factor & Mechanical Constraints",
       question:
-        "Board constraints: Any target size/enclosure limits, mounting holes (e.g. 4x M3), or preferred connector edges? (Say 'compact square, no special limits' if none.)",
+        "Board constraints: Any enclosure size limits, mounting holes (e.g. 4x M3), heatsink edge alignment, or opposite-end connector placement? (Say 'compact square, no special limits' if none.)",
     },
   ];
 
@@ -427,7 +400,7 @@ export function evaluateDesignPlanGate(
   const nextQuestions = unanswered.slice(0, 3).map((u) => u.question);
   if (allConfirmed && !isApprovedByUser) {
     nextQuestions.push(
-      `All ${parameters.length} engineering parameters are confirmed (${specs.packagePreference}, ${specs.connectorType || "connector set"}, ${specs.heatsinkRequirement || "thermal set"}). Say 'approve plan' to clear this design for KiCad schematic build.`
+      `All ${parameters.length} engineering parameters are confirmed (${specs.packagePreference}, ${specs.connectorType || "connector set"}, ${specs.heatsinkRequirement || "thermal set"}). Review the theoretical schematic on Page 2 and say 'approve plan' to build in KiCad.`
     );
   }
 
@@ -454,7 +427,7 @@ export function buildBuckConverterDesignBaseline(params: {
   includeLed?: boolean;
   connectorType?: string;
   connectorPitchMm?: number;
-  heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+  heatsinkRequirement?: HeatsinkRequirement;
   boardConstraints?: string;
 }): {
   topology: string;
@@ -871,19 +844,41 @@ export function buildBuckConverterDesignBaseline(params: {
     role: "output_conn",
   });
 
-  if (heatsinkReq === "builtin_heatsink" || heatsinkReq === "external_to220") {
+  if (
+    heatsinkReq === "builtin_heatsink" ||
+    heatsinkReq === "external_to220" ||
+    heatsinkReq === "forced_air_fan"
+  ) {
     parts.push({
       ref: "HS1",
-      name: heatsinkReq === "external_to220" ? "TO-220 Clip-On Aluminum Heatsink" : "Built-In Finned SMD/Board Heatsink",
-      partNumber: heatsinkReq === "external_to220" ? "HS-TO220-15x10x20" : "HS-ALU-14x14x8",
+      name:
+        heatsinkReq === "forced_air_fan"
+          ? "Extruded Aluminum Heatsink (Forced-Air Fan Cooled)"
+          : heatsinkReq === "external_to220"
+            ? "TO-220 Clip-On Aluminum Heatsink"
+            : "Built-In Finned SMD/Board Heatsink",
+      partNumber:
+        heatsinkReq === "forced_air_fan"
+          ? "HS-ALU-35x25x20"
+          : heatsinkReq === "external_to220"
+            ? "HS-TO220-15x10x20"
+            : "HS-ALU-14x14x8",
       value: "HEATSINK_ALU",
-      package: heatsinkReq === "external_to220" ? "Heatsink TO-220 15x10mm" : "Heatsink 14x14mm",
+      package:
+        heatsinkReq === "forced_air_fan"
+          ? "Heatsink 35x25mm"
+          : heatsinkReq === "external_to220"
+            ? "Heatsink TO-220 15x10mm"
+            : "Heatsink 14x14mm",
       footprint:
-        heatsinkReq === "external_to220"
+        heatsinkReq === "external_to220" || heatsinkReq === "forced_air_fan"
           ? "Heatsink:Heatsink_Fischer_SK104-STC-STIC_35x13mm_2xDrill2.5mm"
           : "Heatsink:Heatsink_14x14mm_ThermalPad",
       kicadSymbol: "Mechanical:Heatsink",
-      ratings: "Anodized aluminum, Rth ~14 C/W",
+      ratings:
+        heatsinkReq === "forced_air_fan"
+          ? "Anodized aluminum, Rth ~4-6 C/W with airflow"
+          : "Anodized aluminum, Rth ~14 C/W",
       deratingMargin: "Thermal dissipation margin for continuous load",
       chinaSource: "LCSC / China",
       lcscPart: "C2891704",
@@ -891,6 +886,24 @@ export function buildBuckConverterDesignBaseline(params: {
       purpose: "Dedicated thermal dissipation for regulator IC",
       role: "generic",
     });
+    if (heatsinkReq === "forced_air_fan") {
+      parts.push({
+        ref: "J4",
+        name: "Cooling Fan Header (2-Pin 2.54mm)",
+        partNumber: "XH-2A",
+        value: "FAN_12V",
+        package: "JST-XH-2P 2.54mm",
+        footprint: "Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical",
+        kicadSymbol: "Connector_Generic:Conn_01x02",
+        ratings: "3A, 250V",
+        deratingMargin: ">5x fan current",
+        chinaSource: "LCSC / JLCPCB Basic",
+        lcscPart: "C158012",
+        approxUsd: "$0.06",
+        purpose: "Dedicated 2-pin header for forced-air cooling fan",
+        role: "generic",
+      });
+    }
   }
 
   const ledResRef = adjustable ? "R3" : "R1";
@@ -1054,7 +1067,8 @@ async function enrichWithWebResearch(
     return { notes: [], sources: [] };
   }
   try {
-    const interaction = await ai.interactions.create({
+    // Hard 4.5s timeout so optional web research NEVER stalls or disconnects Gemini Live!
+    const researchPromise = ai.interactions.create({
       model: "gemini-helium",
       input: [
         `You are a senior hardware engineer sourcing low-cost, high-availability China / LCSC / JLCPCB parts for a robust prototype.`,
@@ -1062,9 +1076,14 @@ async function enrichWithWebResearch(
         `Search the web to verify real LCSC part availability, approximate China unit prices, key max voltage/current ratings, and KiCad standard library availability.`,
         `Return 3 concise, factual bullet points (plain text, 1 line each) with exact part numbers, ratings, and approx USD prices.`,
       ].join("\n"),
+      generation_config: { thinking_level: "low" },
       tools: [{ type: "google_search" }],
       store: false,
     });
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("Web research timeout (4.5s)")), 4500)
+    );
+    const interaction = await Promise.race([researchPromise, timeoutPromise]);
 
     const sources: Array<{ title: string; url: string }> = [];
     const seen = new Set<string>();
@@ -1104,1107 +1123,12 @@ async function enrichWithWebResearch(
 }
 
 // ---------------------------------------------------------------------------
-// Multi-Page Native Vector PDF Generator (Page 1: Specs+Calcs+Parts, Page 2: A4 Concept Schematic)
+// Multi-Page (3+ Page) Native Vector PDF Generator (delegated to planSchematicPdf.ts)
 // ---------------------------------------------------------------------------
-function drawPdfLine(
-  page: PDFPage,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  thickness = 1.2,
-  color = rgb(0.08, 0.25, 0.48)
-) {
-  page.drawLine({ start: { x: x1, y: y1 }, end: { x: x2, y: y2 }, thickness, color });
-}
-
-function drawPdfDot(page: PDFPage, x: number, y: number, r = 2.6, color = rgb(0.08, 0.25, 0.48)) {
-  page.drawCircle({ x, y, size: r, color });
-}
-
-function drawPdfGnd(page: PDFPage, x: number, y: number) {
-  const c = rgb(0.12, 0.35, 0.22);
-  drawPdfLine(page, x, y, x, y - 10, 1.2, c);
-  drawPdfLine(page, x - 9, y - 10, x + 9, y - 10, 1.5, c);
-  drawPdfLine(page, x - 6, y - 13.5, x + 6, y - 13.5, 1.2, c);
-  drawPdfLine(page, x - 2.5, y - 17, x + 2.5, y - 17, 1.0, c);
-}
-
-function drawPdfCapV(
-  page: PDFPage,
-  x: number,
-  yTop: number,
-  yBot: number,
-  ref: string,
-  val: string,
-  polar: boolean,
-  fontBold: PDFFont,
-  fontReg: PDFFont
-) {
-  const mid = (yTop + yBot) / 2;
-  const col = rgb(0.08, 0.25, 0.48);
-  drawPdfLine(page, x, yTop, x, mid + 4, 1.2, col);
-  drawPdfLine(page, x - 9, mid + 4, x + 9, mid + 4, 1.8, col);
-  drawPdfLine(page, x - 9, mid - 4, x + 9, mid - 4, 1.8, col);
-  drawPdfLine(page, x, mid - 4, x, yBot, 1.2, col);
-  if (polar) {
-    page.drawText("+", {
-      x: x - 12,
-      y: mid + 6,
-      size: 8,
-      font: fontBold,
-      color: rgb(0.75, 0.15, 0.12),
-    });
-  }
-  page.drawText(safePdfText(ref), {
-    x: x + 11,
-    y: mid + 2,
-    size: 7.5,
-    font: fontBold,
-    color: rgb(0.07, 0.12, 0.2),
-  });
-  page.drawText(safePdfText(val.slice(0, 11)), {
-    x: x + 11,
-    y: mid - 7,
-    size: 6.5,
-    font: fontReg,
-    color: rgb(0.28, 0.36, 0.45),
-  });
-}
-
-function drawPdfResistorV(
-  page: PDFPage,
-  x: number,
-  yTop: number,
-  yBot: number,
-  ref: string,
-  val: string,
-  fontBold: PDFFont,
-  fontReg: PDFFont
-) {
-  const mid = (yTop + yBot) / 2;
-  const col = rgb(0.08, 0.25, 0.48);
-  drawPdfLine(page, x, yTop, x, mid + 13, 1.2, col);
-  page.drawRectangle({
-    x: x - 5,
-    y: mid - 13,
-    width: 10,
-    height: 26,
-    borderWidth: 1.2,
-    borderColor: col,
-    color: rgb(0.97, 0.98, 1),
-  });
-  drawPdfLine(page, x, mid - 13, x, yBot, 1.2, col);
-  page.drawText(safePdfText(ref), {
-    x: x + 8,
-    y: mid + 2,
-    size: 7.5,
-    font: fontBold,
-    color: rgb(0.07, 0.12, 0.2),
-  });
-  page.drawText(safePdfText(val.slice(0, 10)), {
-    x: x + 8,
-    y: mid - 7,
-    size: 6.5,
-    font: fontReg,
-    color: rgb(0.28, 0.36, 0.45),
-  });
-}
-
-function drawPdfDiodeV(
-  page: PDFPage,
-  x: number,
-  yTop: number,
-  yBot: number,
-  pointUp: boolean,
-  ref: string,
-  val: string,
-  isSchottky: boolean,
-  isLed: boolean,
-  fontBold: PDFFont,
-  fontReg: PDFFont
-) {
-  const mid = (yTop + yBot) / 2;
-  const col = rgb(0.08, 0.25, 0.48);
-  drawPdfLine(page, x, yTop, x, mid + 8, 1.2, col);
-  drawPdfLine(page, x, mid - 8, x, yBot, 1.2, col);
-  if (pointUp) {
-    // Cathode bar at top, anode triangle pointing up
-    drawPdfLine(page, x - 8, mid + 8, x + 8, mid + 8, 1.8, col);
-    drawPdfLine(page, x - 8, mid - 7, x + 8, mid - 7, 1.2, col);
-    drawPdfLine(page, x - 8, mid - 7, x, mid + 8, 1.2, col);
-    drawPdfLine(page, x + 8, mid - 7, x, mid + 8, 1.2, col);
-    if (isSchottky) {
-      drawPdfLine(page, x - 8, mid + 8, x - 8, mid + 4, 1.4, col);
-      drawPdfLine(page, x + 8, mid + 8, x + 8, mid + 11, 1.4, col);
-    }
-  } else {
-    // Anode at top, cathode bar at bottom
-    drawPdfLine(page, x - 8, mid - 8, x + 8, mid - 8, 1.8, col);
-    drawPdfLine(page, x - 8, mid + 7, x + 8, mid + 7, 1.2, col);
-    drawPdfLine(page, x - 8, mid + 7, x, mid - 8, 1.2, col);
-    drawPdfLine(page, x + 8, mid + 7, x, mid - 8, 1.2, col);
-    if (isLed) {
-      const lc = rgb(0.1, 0.55, 0.25);
-      drawPdfLine(page, x + 10, mid + 2, x + 17, mid + 8, 1.0, lc);
-      drawPdfLine(page, x + 10, mid - 4, x + 17, mid + 2, 1.0, lc);
-    }
-  }
-  const labelX = x + (isLed ? 20 : 12);
-  page.drawText(safePdfText(ref), {
-    x: labelX,
-    y: mid + 2,
-    size: 7.5,
-    font: fontBold,
-    color: rgb(0.07, 0.12, 0.2),
-  });
-  page.drawText(safePdfText(val.slice(0, 12)), {
-    x: labelX,
-    y: mid - 7,
-    size: 6.5,
-    font: fontReg,
-    color: rgb(0.28, 0.36, 0.45),
-  });
-}
-
-function drawPdfInductorH(
-  page: PDFPage,
-  x1: number,
-  x2: number,
-  y: number,
-  ref: string,
-  val: string,
-  fontBold: PDFFont,
-  fontReg: PDFFont
-) {
-  const col = rgb(0.08, 0.25, 0.48);
-  const midX = (x1 + x2) / 2;
-  const startCoil = midX - 24;
-  drawPdfLine(page, x1, y, startCoil, y, 1.3, col);
-  drawPdfLine(page, startCoil + 48, y, x2, y, 1.3, col);
-  // 4 semi-circular coil humps drawn cleanly with short segments
-  for (let hump = 0; hump < 4; hump++) {
-    const cx = startCoil + 6 + hump * 12;
-    const r = 6;
-    for (let s = 0; s < 8; s++) {
-      const a1 = Math.PI - (s / 8) * Math.PI;
-      const a2 = Math.PI - ((s + 1) / 8) * Math.PI;
-      drawPdfLine(
-        page,
-        cx + Math.cos(a1) * r,
-        y + Math.sin(a1) * r,
-        cx + Math.cos(a2) * r,
-        y + Math.sin(a2) * r,
-        1.4,
-        col
-      );
-    }
-  }
-  page.drawText(safePdfText(ref), {
-    x: midX - 8,
-    y: y + 12,
-    size: 8,
-    font: fontBold,
-    color: rgb(0.07, 0.12, 0.2),
-  });
-  page.drawText(safePdfText(val), {
-    x: midX - 16,
-    y: y - 13,
-    size: 7,
-    font: fontReg,
-    color: rgb(0.28, 0.36, 0.45),
-  });
-}
-
 export async function generateDesignPlanPdf(
   plan: EngineeringDesignPlan
 ): Promise<string> {
-  const pdfDoc = await PDFDocument.create();
-  pdfDoc.setTitle(`${plan.title} — Engineering Design Plan`);
-  pdfDoc.setAuthor("Maverick Engineering Assistant");
-
-  const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
-
-  // A4 Landscape: 841.89 x 595.28 pt
-  const W = 842;
-  const H = 595;
-
-  // =========================================================================
-  // PAGE 1: SPECIFICATIONS, ENGINEERING CALCULATIONS & INITIAL PARTS LIST
-  // =========================================================================
-  const p1 = pdfDoc.addPage([W, H]);
-
-  // Subtle light blueprint background + outer border
-  p1.drawRectangle({ x: 0, y: 0, width: W, height: H, color: rgb(0.985, 0.99, 0.996) });
-  p1.drawRectangle({
-    x: 18,
-    y: 18,
-    width: W - 36,
-    height: H - 36,
-    borderWidth: 1.2,
-    borderColor: rgb(0.12, 0.28, 0.48),
-  });
-
-  // Top Header Bar
-  p1.drawRectangle({ x: 18, y: H - 72, width: W - 36, height: 54, color: rgb(0.06, 0.14, 0.26) });
-  p1.drawText(safePdfText(plan.title.toUpperCase()), {
-    x: 32,
-    y: H - 42,
-    size: 16,
-    font: fontBold,
-    color: rgb(0.95, 0.98, 1),
-  });
-  p1.drawText(
-    safePdfText(
-      `ENGINEERING DESIGN PLAN  |  ${plan.topology}  |  REV ${plan.revision}  |  ${new Date(plan.updatedAt).toISOString().slice(0, 10)}`
-    ),
-    {
-      x: 32,
-      y: H - 60,
-      size: 8.5,
-      font: fontMono,
-      color: rgb(0.56, 0.82, 0.97),
-    }
-  );
-
-  // Status Pill
-  const statusLabel =
-    plan.status === "approved"
-      ? "APPROVED FOR KICAD"
-      : plan.status === "built_in_kicad"
-      ? "BUILT IN KICAD"
-      : "DRAFT PLAN - FOR REVIEW";
-  const statusColor =
-    plan.status === "draft" ? rgb(0.85, 0.55, 0.08) : rgb(0.08, 0.55, 0.34);
-  p1.drawRectangle({ x: W - 186, y: H - 56, width: 154, height: 22, color: statusColor });
-  p1.drawText(statusLabel, {
-    x: W - 178,
-    y: H - 48,
-    size: 8,
-    font: fontBold,
-    color: rgb(1, 1, 1),
-  });
-
-  // Specs Summary Bar
-  let y = H - 96;
-  p1.drawRectangle({
-    x: 28,
-    y: y - 24,
-    width: W - 56,
-    height: 36,
-    color: rgb(0.92, 0.95, 0.99),
-    borderWidth: 0.7,
-    borderColor: rgb(0.72, 0.82, 0.92),
-  });
-  const isCustomPlan =
-    plan.circuitKind === "custom_circuit" || !plan.parts.some((p) => p.role === "buck_ic");
-  const specText = [
-    isCustomPlan && plan.specs.electricalSpecsSummary
-      ? `SPEC: ${plan.specs.electricalSpecsSummary}`
-      : "",
-    !isCustomPlan && plan.specs.inputVoltageMinV != null && plan.specs.inputVoltageMaxV != null
-      ? `INPUT: ${plan.specs.inputVoltageMinV}V - ${plan.specs.inputVoltageMaxV}V DC`
-      : "",
-    !isCustomPlan && plan.specs.outputVoltageV != null
-      ? `OUTPUT: ${plan.specs.outputVoltageV}V DC / ${plan.specs.outputCurrentA ?? 1}A`
-      : "",
-    plan.specs.switchingFreqKhz ? `F_SW: ${plan.specs.switchingFreqKhz}kHz` : "",
-    `PACKAGE: ${plan.specs.packagePreference}`,
-    `PROTECTION: ${plan.specs.protectionSummary}`,
-  ]
-    .filter(Boolean)
-    .join("   |   ");
-  p1.drawText(truncateText(specText, fontBold, 8.5, W - 76), {
-    x: 38,
-    y: y - 4,
-    size: 8.5,
-    font: fontBold,
-    color: rgb(0.07, 0.18, 0.34),
-  });
-  p1.drawText(truncateText(plan.summary, fontReg, 8, W - 76), {
-    x: 38,
-    y: y - 17,
-    size: 8,
-    font: fontReg,
-    color: rgb(0.22, 0.3, 0.4),
-  });
-
-  // Section 1: Engineering Calculations Table
-  y -= 42;
-  p1.drawText("1. ENGINEERING CALCULATIONS & DERATING MARGINS", {
-    x: 28,
-    y,
-    size: 9.5,
-    font: fontBold,
-    color: rgb(0.07, 0.2, 0.38),
-  });
-  y -= 14;
-  p1.drawRectangle({ x: 28, y: y - 4, width: W - 56, height: 15, color: rgb(0.11, 0.24, 0.42) });
-  p1.drawText("PARAMETER", { x: 34, y: y, size: 7.5, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("FORMULA / BASIS", { x: 175, y: y, size: 7.5, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("CALCULATED / SELECTED", { x: 425, y: y, size: 7.5, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("SAFETY & DERATING MARGIN", { x: 600, y: y, size: 7.5, font: fontBold, color: rgb(1, 1, 1) });
-  y -= 16;
-
-  plan.calculations.slice(0, 6).forEach((calc, idx) => {
-    if (idx % 2 === 1) {
-      p1.drawRectangle({ x: 28, y: y - 3, width: W - 56, height: 14, color: rgb(0.95, 0.97, 0.995) });
-    }
-    p1.drawText(truncateText(calc.label, fontBold, 7.5, 136), {
-      x: 34,
-      y,
-      size: 7.5,
-      font: fontBold,
-      color: rgb(0.1, 0.16, 0.24),
-    });
-    p1.drawText(truncateText(calc.formula, fontReg, 7.2, 244), {
-      x: 175,
-      y,
-      size: 7.2,
-      font: fontReg,
-      color: rgb(0.24, 0.3, 0.38),
-    });
-    p1.drawText(truncateText(calc.result, fontBold, 7.3, 168), {
-      x: 425,
-      y,
-      size: 7.3,
-      font: fontBold,
-      color: rgb(0.06, 0.34, 0.22),
-    });
-    p1.drawText(truncateText(calc.marginNote, fontReg, 7.2, 208), {
-      x: 600,
-      y,
-      size: 7.2,
-      font: fontReg,
-      color: rgb(0.24, 0.3, 0.38),
-    });
-    y -= 14;
-  });
-
-  // Section 2: Initial Schematic Parts List (NOT a procurement BOM yet)
-  y -= 10;
-  p1.drawText(
-    "2. INITIAL SCHEMATIC PARTS LIST (LOW-COST CHINA / LCSC SOURCING - CONCEPT STAGE, NOT FINAL BOM)",
-    {
-      x: 28,
-      y,
-      size: 9.5,
-      font: fontBold,
-      color: rgb(0.07, 0.2, 0.38),
-    }
-  );
-  y -= 14;
-  p1.drawRectangle({ x: 28, y: y - 4, width: W - 56, height: 15, color: rgb(0.11, 0.24, 0.42) });
-  p1.drawText("REF", { x: 33, y, size: 7.2, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("PART / VALUE", { x: 64, y, size: 7.2, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("PACKAGE", { x: 190, y, size: 7.2, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("MAX RATINGS & DERATING", { x: 274, y, size: 7.2, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("LCSC / USD", { x: 468, y, size: 7.2, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("KICAD SYMBOL", { x: 546, y, size: 7.2, font: fontBold, color: rgb(1, 1, 1) });
-  p1.drawText("FUNCTION", { x: 672, y, size: 7.2, font: fontBold, color: rgb(1, 1, 1) });
-  y -= 15;
-
-  plan.parts.slice(0, 14).forEach((part, idx) => {
-    if (idx % 2 === 1) {
-      p1.drawRectangle({ x: 28, y: y - 3, width: W - 56, height: 13.5, color: rgb(0.95, 0.97, 0.995) });
-    }
-    p1.drawText(safePdfText(part.ref), {
-      x: 33,
-      y,
-      size: 7.3,
-      font: fontBold,
-      color: rgb(0.07, 0.22, 0.44),
-    });
-    p1.drawText(truncateText(part.partNumber || part.value, fontBold, 7.2, 122), {
-      x: 64,
-      y,
-      size: 7.2,
-      font: fontBold,
-      color: rgb(0.1, 0.14, 0.2),
-    });
-    p1.drawText(truncateText(part.package, fontReg, 7, 80), {
-      x: 190,
-      y,
-      size: 7,
-      font: fontReg,
-      color: rgb(0.24, 0.3, 0.38),
-    });
-    p1.drawText(truncateText(part.ratings, fontReg, 6.9, 188), {
-      x: 274,
-      y,
-      size: 6.9,
-      font: fontReg,
-      color: rgb(0.2, 0.26, 0.34),
-    });
-    const lcscCol = [part.lcscPart, part.approxUsd].filter(Boolean).join(" / ") || "China";
-    p1.drawText(truncateText(lcscCol, fontMono, 6.8, 74), {
-      x: 468,
-      y,
-      size: 6.8,
-      font: fontMono,
-      color: rgb(0.08, 0.42, 0.26),
-    });
-    p1.drawText(truncateText(part.kicadSymbol, fontMono, 6.6, 122), {
-      x: 546,
-      y,
-      size: 6.6,
-      font: fontMono,
-      color: rgb(0.22, 0.3, 0.4),
-    });
-    p1.drawText(truncateText(part.purpose, fontReg, 6.9, 138), {
-      x: 672,
-      y,
-      size: 6.9,
-      font: fontReg,
-      color: rgb(0.24, 0.3, 0.38),
-    });
-    y -= 13.5;
-  });
-
-  // Section 3: Open Questions for Engineer Sign-off
-  const qBoxTop = Math.min(y - 6, 118);
-  p1.drawRectangle({
-    x: 28,
-    y: 28,
-    width: W - 56,
-    height: Math.max(66, qBoxTop - 28),
-    color: rgb(1, 0.985, 0.94),
-    borderWidth: 0.9,
-    borderColor: rgb(0.84, 0.62, 0.2),
-  });
-  p1.drawText("3. QUESTIONS TO CONFIRM BEFORE MOVING TO KICAD SCHEMATIC", {
-    x: 38,
-    y: Math.max(82, qBoxTop - 13),
-    size: 8.5,
-    font: fontBold,
-    color: rgb(0.55, 0.32, 0.04),
-  });
-  let qY = Math.max(68, qBoxTop - 27);
-  plan.openQuestions.slice(0, 3).forEach((q, idx) => {
-    const lines = wrapTextLines(`${idx + 1}. ${q}`, fontReg, 7.5, W - 80);
-    for (const ln of lines.slice(0, 2)) {
-      if (qY < 34) break;
-      p1.drawText(ln, { x: 40, y: qY, size: 7.5, font: fontReg, color: rgb(0.22, 0.18, 0.12) });
-      qY -= 11;
-    }
-  });
-
-  // =========================================================================
-  // PAGE 2: A4 CONCEPT SCHEMATIC DRAWING WITH FRAME, NETS & TITLE BLOCK
-  // =========================================================================
-  const p2 = pdfDoc.addPage([W, H]);
-  p2.drawRectangle({ x: 0, y: 0, width: W, height: H, color: rgb(0.995, 0.998, 1) });
-
-  // Outer & Inner A4 Engineering Frame
-  p2.drawRectangle({
-    x: 16,
-    y: 16,
-    width: W - 32,
-    height: H - 32,
-    borderWidth: 1.5,
-    borderColor: rgb(0.1, 0.24, 0.42),
-  });
-  p2.drawRectangle({
-    x: 26,
-    y: 26,
-    width: W - 52,
-    height: H - 52,
-    borderWidth: 1.0,
-    borderColor: rgb(0.14, 0.36, 0.6),
-  });
-
-  // Zone Grid Markers (1-6, A-D)
-  for (let i = 0; i < 6; i++) {
-    const zx = 92 + i * 132;
-    p2.drawText(String(i + 1), { x: zx, y: H - 24, size: 7, font: fontMono, color: rgb(0.35, 0.48, 0.62) });
-    p2.drawText(String(i + 1), { x: zx, y: 18, size: 7, font: fontMono, color: rgb(0.35, 0.48, 0.62) });
-  }
-  ["A", "B", "C", "D"].forEach((lbl, idx) => {
-    const zy = H - 90 - idx * 135;
-    p2.drawText(lbl, { x: 18.5, y: zy, size: 7, font: fontMono, color: rgb(0.35, 0.48, 0.62) });
-    p2.drawText(lbl, { x: W - 23.5, y: zy, size: 7, font: fontMono, color: rgb(0.35, 0.48, 0.62) });
-  });
-
-  // Sheet Banner
-  p2.drawText(safePdfText(`CONCEPT SCHEMATIC PLAN: ${plan.title}`), {
-    x: 42,
-    y: H - 46,
-    size: 11,
-    font: fontBold,
-    color: rgb(0.08, 0.2, 0.38),
-  });
-  p2.drawText(
-    safePdfText(
-      `Review component values, protection stage, and net connections before Maverick builds the live KiCad schematic.`
-    ),
-    {
-      x: 42,
-      y: H - 59,
-      size: 7.8,
-      font: fontReg,
-      color: rgb(0.32, 0.42, 0.54),
-    }
-  );
-
-  // Draw Page 2 Concept Schematic: Buck Vector Diagram OR Dynamic Universal Architecture Sheet
-  const byRole = (r: PlanPartRole) => plan.parts.find((p) => p.role === r);
-  const yTopRail = 418;
-  const yGndRail = 220;
-  const wireCol = rgb(0.08, 0.28, 0.54);
-  const powerCol = rgb(0.75, 0.14, 0.14);
-
-  if (isCustomPlan) {
-    // Dynamic 4-Zone Vector Architecture & Pinout Concept Schematic for ANY custom circuit
-    const inputParts = plan.parts.filter(
-      (p) =>
-        p.role === "input_conn" ||
-        p.role === "fuse" ||
-        p.role === "tvs" ||
-        p.role === "reverse_diode" ||
-        (p.ref.startsWith("J") && p.role !== "output_conn" && !/out|load|spk|motor|relay/i.test(p.name + p.purpose))
-    );
-    const outputParts = plan.parts.filter(
-      (p) =>
-        !inputParts.includes(p) &&
-        (p.role === "output_conn" ||
-          p.ref.startsWith("K") ||
-          (p.ref.startsWith("J") && /out|load|spk|motor|relay/i.test(p.name + p.purpose)))
-    );
-    const activeParts = plan.parts.filter(
-      (p) =>
-        !inputParts.includes(p) &&
-        !outputParts.includes(p) &&
-        (p.ref.startsWith("U") || p.ref.startsWith("Q") || p.ref.startsWith("Y"))
-    );
-    const supportParts = plan.parts.filter(
-      (p) => !inputParts.includes(p) && !outputParts.includes(p) && !activeParts.includes(p)
-    );
-
-    const columns: Array<{
-      title: string;
-      x: number;
-      w: number;
-      accent: ReturnType<typeof rgb>;
-      fill: ReturnType<typeof rgb>;
-      items: DesignPlanPart[];
-    }> = [
-      {
-        title: "1. INPUT & PROTECTION",
-        x: 38,
-        w: 162,
-        accent: rgb(0.68, 0.16, 0.16),
-        fill: rgb(0.99, 0.96, 0.96),
-        items: inputParts,
-      },
-      {
-        title: "2. CORE ICs / ACTIVE STAGES",
-        x: 218,
-        w: 222,
-        accent: rgb(0.08, 0.28, 0.54),
-        fill: rgb(0.94, 0.97, 1),
-        items: activeParts,
-      },
-      {
-        title: "3. PASSIVES & SUPPORT",
-        x: 458,
-        w: 170,
-        accent: rgb(0.12, 0.42, 0.28),
-        fill: rgb(0.95, 0.99, 0.96),
-        items: supportParts,
-      },
-      {
-        title: "4. OUTPUTS & ACTUATORS",
-        x: 646,
-        w: 160,
-        accent: rgb(0.55, 0.32, 0.06),
-        fill: rgb(0.99, 0.97, 0.92),
-        items: outputParts,
-      },
-    ];
-
-    // Draw stage-flow arrows between columns
-    const arrowY = 344;
-    for (let i = 0; i < columns.length - 1; i++) {
-      const ax1 = columns[i].x + columns[i].w + 2;
-      const ax2 = columns[i + 1].x - 3;
-      drawPdfLine(p2, ax1, arrowY, ax2, arrowY, 1.6, wireCol);
-      drawPdfLine(p2, ax2 - 5, arrowY + 4, ax2, arrowY, 1.4, wireCol);
-      drawPdfLine(p2, ax2 - 5, arrowY - 4, ax2, arrowY, 1.4, wireCol);
-    }
-
-    const topY = 516;
-    const botY = 170;
-    const colH = topY - botY;
-
-    for (const col of columns) {
-      p2.drawRectangle({
-        x: col.x,
-        y: botY,
-        width: col.w,
-        height: colH,
-        color: col.fill,
-        borderWidth: 1.0,
-        borderColor: col.accent,
-      });
-      p2.drawRectangle({
-        x: col.x,
-        y: topY - 19,
-        width: col.w,
-        height: 19,
-        color: col.accent,
-      });
-      p2.drawText(safePdfText(col.title), {
-        x: col.x + 6,
-        y: topY - 13,
-        size: 7.4,
-        font: fontBold,
-        color: rgb(1, 1, 1),
-      });
-
-      if (col.items.length === 0) {
-        p2.drawText("(None in this stage)", {
-          x: col.x + 8,
-          y: topY - 38,
-          size: 7,
-          font: fontReg,
-          color: rgb(0.45, 0.52, 0.6),
-        });
-        continue;
-      }
-
-      let cy = topY - 26;
-      const maxCards = col.items.length > 9 ? 11 : col.items.length;
-      const availH = colH - 28;
-      const cardGap = 4;
-      const cardH = Math.max(24, Math.min(58, Math.floor((availH - cardGap * maxCards) / Math.max(1, maxCards))));
-
-      col.items.slice(0, maxCards).forEach((part) => {
-        const boxY = cy - cardH;
-        if (boxY < botY + 4) return;
-        p2.drawRectangle({
-          x: col.x + 5,
-          y: boxY,
-          width: col.w - 10,
-          height: cardH,
-          color: rgb(1, 1, 1),
-          borderWidth: 0.75,
-          borderColor: rgb(0.55, 0.66, 0.78),
-        });
-        p2.drawText(
-          truncateText(`${part.ref}  ${part.value}`, fontBold, 7.6, col.w - 18),
-          {
-            x: col.x + 9,
-            y: boxY + cardH - 11,
-            size: 7.6,
-            font: fontBold,
-            color: rgb(0.06, 0.14, 0.26),
-          }
-        );
-        if (cardH >= 32) {
-          p2.drawText(
-            truncateText(`${part.partNumber} (${part.package})`, fontReg, 6.4, col.w - 18),
-            {
-              x: col.x + 9,
-              y: boxY + cardH - 21,
-              size: 6.4,
-              font: fontReg,
-              color: rgb(0.28, 0.36, 0.46),
-            }
-          );
-        }
-        if (cardH >= 44 && part.pins && part.pins.length > 0) {
-          const pinSummary = part.pins
-            .slice(0, 6)
-            .map((pin) => `${pin.num}:${pin.name}`)
-            .join(" ");
-          p2.drawText(truncateText(pinSummary, fontMono, 5.9, col.w - 18), {
-            x: col.x + 9,
-            y: boxY + 5,
-            size: 5.9,
-            font: fontMono,
-            color: rgb(0.1, 0.34, 0.56),
-          });
-        }
-        cy = boxY - cardGap;
-      });
-      if (col.items.length > maxCards) {
-        p2.drawText(`+${col.items.length - maxCards} more parts (see Page 1 BOM)`, {
-          x: col.x + 8,
-          y: botY + 5,
-          size: 6.4,
-          font: fontBold,
-          color: col.accent,
-        });
-      }
-    }
-  } else {
-  // J1 Input Terminal
-  const j1 = byRole("input_conn");
-  p2.drawRectangle({
-    x: 48,
-    y: 356,
-    width: 48,
-    height: 78,
-    borderWidth: 1.4,
-    borderColor: wireCol,
-    color: rgb(0.94, 0.97, 1),
-  });
-  p2.drawText(safePdfText(j1?.ref || "J1"), { x: 64, y: 404, size: 9, font: fontBold, color: rgb(0.06, 0.14, 0.26) });
-  p2.drawText(safePdfText(`${plan.specs.inputVoltageMinV ?? 8}-${plan.specs.inputVoltageMaxV ?? 30}V`), {
-    x: 53,
-    y: 390,
-    size: 7.2,
-    font: fontReg,
-    color: powerCol,
-  });
-  p2.drawText("1 +IN", { x: 68, y: 414, size: 6.5, font: fontMono, color: rgb(0.25, 0.35, 0.45) });
-  p2.drawText("2 GND", { x: 64, y: 365, size: 6.5, font: fontMono, color: rgb(0.25, 0.35, 0.45) });
-  drawPdfLine(pageOr(p2), 96, 368, 114, 368, 1.3, wireCol);
-  drawPdfLine(p2, 114, 368, 114, yGndRail, 1.3, wireCol);
-
-  // Input rail + optional Fuse F1
-  let curX = 96;
-  const f1 = byRole("fuse");
-  if (f1) {
-    drawPdfLine(p2, curX, yTopRail, 126, yTopRail, 1.4, powerCol);
-    p2.drawText("+VIN_RAW", { x: 99, y: yTopRail + 6, size: 6.8, font: fontBold, color: powerCol });
-    p2.drawRectangle({
-      x: 126,
-      y: yTopRail - 7,
-      width: 38,
-      height: 14,
-      borderWidth: 1.3,
-      borderColor: wireCol,
-      color: rgb(0.98, 0.99, 1),
-    });
-    drawPdfLine(p2, 126, yTopRail, 164, yTopRail, 0.9, wireCol);
-    p2.drawText(safePdfText(`${f1.ref} ${f1.value}`), {
-      x: 124,
-      y: yTopRail + 12,
-      size: 7.2,
-      font: fontBold,
-      color: rgb(0.08, 0.14, 0.24),
-    });
-    curX = 164;
-  }
-
-  // Protected VIN bus from curX to U1 VIN pin (x=342)
-  drawPdfLine(p2, curX, yTopRail, 342, yTopRail, 1.5, powerCol);
-  p2.drawText(f1 ? "+VIN_PROT" : "+VIN", {
-    x: curX + 12,
-    y: yTopRail + 6,
-    size: 7.2,
-    font: fontBold,
-    color: powerCol,
-  });
-
-  // D1 TVS Clamp
-  const d1 = byRole("tvs");
-  if (d1) {
-    const xTvs = 192;
-    drawPdfDot(p2, xTvs, yTopRail, 2.5, powerCol);
-    drawPdfDiodeV(p2, xTvs, yTopRail, yGndRail, true, d1.ref, d1.value, false, false, fontBold, fontReg);
-    drawPdfDot(p2, xTvs, yGndRail);
-  }
-
-  // C1 Input Bulk Cap
-  const c1 = byRole("input_cap_bulk");
-  if (c1) {
-    const xC1 = 248;
-    drawPdfDot(p2, xC1, yTopRail, 2.5, powerCol);
-    drawPdfCapV(p2, xC1, yTopRail, yGndRail, c1.ref, c1.value, true, fontBold, fontReg);
-    drawPdfDot(p2, xC1, yGndRail);
-  }
-
-  // C2 Input Ceramic Cap
-  const c2 = byRole("input_cap_ceramic");
-  if (c2) {
-    const xC2 = 298;
-    drawPdfDot(p2, xC2, yTopRail, 2.5, powerCol);
-    drawPdfCapV(p2, xC2, yTopRail, yGndRail, c2.ref, c2.value, false, fontBold, fontReg);
-    drawPdfDot(p2, xC2, yGndRail);
-  }
-
-  // U1 Buck IC Box
-  const u1 = byRole("buck_ic");
-  const uX = 342;
-  const uW = 108;
-  const uY = 318;
-  const uH = 122;
-  p2.drawRectangle({
-    x: uX,
-    y: uY,
-    width: uW,
-    height: uH,
-    borderWidth: 1.6,
-    borderColor: rgb(0.06, 0.22, 0.45),
-    color: rgb(0.93, 0.96, 1),
-  });
-  p2.drawText(safePdfText(u1?.ref || "U1"), {
-    x: uX + 44,
-    y: uY + 74,
-    size: 10.5,
-    font: fontBold,
-    color: rgb(0.06, 0.14, 0.26),
-  });
-  p2.drawText(truncateText(u1?.partNumber || "BUCK IC", fontBold, 8, uW - 12), {
-    x: uX + 10,
-    y: uY + 58,
-    size: 8,
-    font: fontBold,
-    color: rgb(0.08, 0.34, 0.56),
-  });
-  p2.drawText(truncateText(u1?.package || "SOIC-8", fontReg, 7, uW - 12), {
-    x: uX + 10,
-    y: uY + 46,
-    size: 7,
-    font: fontReg,
-    color: rgb(0.32, 0.4, 0.48),
-  });
-  // U1 Pin Labels
-  p2.drawText("1 VIN", { x: uX + 5, y: yTopRail - 3, size: 7, font: fontMono, color: powerCol });
-  p2.drawText("5 EN", { x: uX + 5, y: 344, size: 7, font: fontMono, color: rgb(0.2, 0.3, 0.4) });
-  p2.drawText("SW 2", { x: uX + uW - 26, y: yTopRail - 3, size: 7, font: fontMono, color: rgb(0.55, 0.24, 0.04) });
-  p2.drawText("FB 4", { x: uX + uW - 26, y: 344, size: 7, font: fontMono, color: rgb(0.1, 0.42, 0.22) });
-  p2.drawText("3 GND", { x: uX + 40, y: uY + 6, size: 7, font: fontMono, color: rgb(0.12, 0.35, 0.22) });
-  // U1 GND & EN ties
-  drawPdfLine(p2, uX + 54, uY, uX + 54, yGndRail, 1.3, wireCol);
-  drawPdfDot(p2, uX + 54, yGndRail);
-  drawPdfLine(p2, uX, 347, uX - 16, 347, 1.1, wireCol);
-  drawPdfLine(p2, uX - 16, 347, uX - 16, yGndRail, 1.1, wireCol);
-  drawPdfDot(p2, uX - 16, yGndRail);
-
-  // SW Node -> D2 Catch Schottky -> L1 Power Inductor
-  const d2 = byRole("diode_catch");
-  const l1 = byRole("inductor");
-  const xSw = 486;
-  drawPdfLine(p2, uX + uW, yTopRail, xSw + 14, yTopRail, 1.5, rgb(0.62, 0.28, 0.04));
-  p2.drawText("SW", { x: 458, y: yTopRail + 6, size: 7.5, font: fontBold, color: rgb(0.62, 0.28, 0.04) });
-  drawPdfDot(p2, xSw, yTopRail, 2.5, rgb(0.62, 0.28, 0.04));
-  if (d2) {
-    drawPdfDiodeV(p2, xSw, yTopRail, yGndRail, true, d2.ref, d2.value, true, false, fontBold, fontReg);
-    drawPdfDot(p2, xSw, yGndRail);
-  }
-  drawPdfInductorH(p2, xSw + 14, 594, yTopRail, l1?.ref || "L1", l1?.value || "47uH", fontBold, fontReg);
-
-  // Regulated Output Rail (+5V_OUT) from x=594 to J2 (x=754)
-  const outNetName = `+${plan.specs.outputVoltageV ?? 5}V_OUT`;
-  drawPdfLine(p2, 594, yTopRail, 754, yTopRail, 1.6, rgb(0.08, 0.48, 0.24));
-  p2.drawText(safePdfText(`${outNetName} (${plan.specs.outputCurrentA ?? 1}A)`), {
-    x: 616,
-    y: yTopRail + 8,
-    size: 7.8,
-    font: fontBold,
-    color: rgb(0.08, 0.48, 0.24),
-  });
-
-  // Feedback Path (either direct fixed 5V or R1/R2 divider)
-  const fbTop = byRole("feedback_r_top");
-  const fbBot = byRole("feedback_r_bot");
-  if (fbTop && fbBot) {
-    const xFb = 610;
-    const yFbMid = 347;
-    drawPdfDot(p2, xFb, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-    drawPdfResistorV(p2, xFb, yTopRail, yFbMid, fbTop.ref, fbTop.value, fontBold, fontReg);
-    drawPdfResistorV(p2, xFb, yFbMid, yGndRail, fbBot.ref, fbBot.value, fontBold, fontReg);
-    drawPdfDot(p2, xFb, yFbMid, 2.4, rgb(0.08, 0.48, 0.24));
-    drawPdfDot(p2, xFb, yGndRail);
-    // Route FB line back cleanly to U1 pin 4 (uX+uW, 347)
-    drawPdfLine(p2, uX + uW, 347, xFb, 347, 1.1, rgb(0.1, 0.48, 0.25));
-    p2.drawText("FB", { x: 540, y: 351, size: 7, font: fontBold, color: rgb(0.1, 0.48, 0.25) });
-  } else {
-    // Fixed-voltage direct sense from output back to U1 FB pin
-    drawPdfLine(p2, uX + uW, 347, 608, 347, 1.1, rgb(0.1, 0.48, 0.25));
-    drawPdfLine(p2, 608, 347, 608, yTopRail, 1.1, rgb(0.1, 0.48, 0.25));
-    drawPdfDot(p2, 608, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-    p2.drawText("FB SENSE", { x: 520, y: 351, size: 7, font: fontBold, color: rgb(0.1, 0.48, 0.25) });
-  }
-
-  // C3 Output Bulk Cap
-  const c3 = byRole("output_cap_bulk");
-  if (c3) {
-    const xC3 = 648;
-    drawPdfDot(p2, xC3, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-    drawPdfCapV(p2, xC3, yTopRail, yGndRail, c3.ref, c3.value, true, fontBold, fontReg);
-    drawPdfDot(p2, xC3, yGndRail);
-  }
-
-  // C4 Output HF Ceramic Cap
-  const c4 = byRole("output_cap_ceramic");
-  if (c4) {
-    const xC4 = 688;
-    drawPdfDot(p2, xC4, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-    drawPdfCapV(p2, xC4, yTopRail, yGndRail, c4.ref, c4.value, false, fontBold, fontReg);
-    drawPdfDot(p2, xC4, yGndRail);
-  }
-
-  // Power LED branch
-  const rLed = byRole("led_resistor");
-  const dLed = byRole("status_led");
-  if (rLed && dLed) {
-    const xLed = 724;
-    const yMidLed = 318;
-    drawPdfDot(p2, xLed, yTopRail, 2.4, rgb(0.08, 0.48, 0.24));
-    drawPdfResistorV(p2, xLed, yTopRail, yMidLed, rLed.ref, rLed.value, fontBold, fontReg);
-    drawPdfDiodeV(p2, xLed, yMidLed, yGndRail, false, dLed.ref, "LED", false, true, fontBold, fontReg);
-    drawPdfDot(p2, xLed, yGndRail);
-  }
-
-  // J2 Output Terminal
-  const j2 = byRole("output_conn");
-  p2.drawRectangle({
-    x: 754,
-    y: 356,
-    width: 52,
-    height: 78,
-    borderWidth: 1.4,
-    borderColor: wireCol,
-    color: rgb(0.94, 0.99, 0.96),
-  });
-  p2.drawText(safePdfText(j2?.ref || "J2"), { x: 774, y: 404, size: 9, font: fontBold, color: rgb(0.06, 0.14, 0.26) });
-  p2.drawText(safePdfText(`${plan.specs.outputVoltageV ?? 5}V ${plan.specs.outputCurrentA ?? 1}A`), {
-    x: 760,
-    y: 390,
-    size: 7.2,
-    font: fontBold,
-    color: rgb(0.08, 0.48, 0.24),
-  });
-  p2.drawText("+OUT 1", { x: 758, y: 414, size: 6.5, font: fontMono, color: rgb(0.2, 0.35, 0.28) });
-  p2.drawText("GND 2", { x: 758, y: 365, size: 6.5, font: fontMono, color: rgb(0.2, 0.35, 0.28) });
-  drawPdfLine(p2, 742, 368, 754, 368, 1.3, wireCol);
-  drawPdfLine(p2, 742, 368, 742, yGndRail, 1.3, wireCol);
-
-  // Common GND Bus + Ground Symbol
-  drawPdfLine(p2, 114, yGndRail, 742, yGndRail, 1.6, rgb(0.12, 0.35, 0.22));
-  drawPdfGnd(p2, 412, yGndRail);
-  p2.drawText("GND BUS", { x: 425, y: yGndRail - 14, size: 7.5, font: fontBold, color: rgb(0.12, 0.35, 0.22) });
-  } // end if (!isCustomPlan)
-
-  // Bottom-Left Netlist Verification Strip
-  p2.drawRectangle({
-    x: 38,
-    y: 38,
-    width: 446,
-    height: 118,
-    color: rgb(0.96, 0.98, 1),
-    borderWidth: 0.9,
-    borderColor: rgb(0.62, 0.74, 0.86),
-  });
-  p2.drawText("PLANNED NET CONNECTIONS (TO BE WIRED IN KICAD)", {
-    x: 48,
-    y: 141,
-    size: 8,
-    font: fontBold,
-    color: rgb(0.08, 0.22, 0.42),
-  });
-  let netY = 126;
-  plan.nets.slice(0, 7).forEach((net) => {
-    const pinsStr = net.connections.map((c) => `${c.ref}.${c.pin}`).join(", ");
-    p2.drawText(safePdfText(net.name), {
-      x: 48,
-      y: netY,
-      size: 7.2,
-      font: fontBold,
-      color: rgb(0.06, 0.28, 0.48),
-    });
-    p2.drawText(truncateText(`${pinsStr}  (${net.description})`, fontReg, 6.8, 360), {
-      x: 114,
-      y: netY,
-      size: 6.8,
-      font: fontReg,
-      color: rgb(0.24, 0.3, 0.38),
-    });
-    netY -= 12.5;
-  });
-
-  // Bottom-Right Standard KiCad-Style A4 Title Block
-  const tbX = 496;
-  const tbY = 38;
-  const tbW = 310;
-  const tbH = 118;
-  p2.drawRectangle({
-    x: tbX,
-    y: tbY,
-    width: tbW,
-    height: tbH,
-    color: rgb(0.97, 0.985, 1),
-    borderWidth: 1.3,
-    borderColor: rgb(0.1, 0.24, 0.42),
-  });
-  drawPdfLine(p2, tbX, tbY + 86, tbX + tbW, tbY + 86, 0.8, rgb(0.45, 0.58, 0.72));
-  drawPdfLine(p2, tbX, tbY + 56, tbX + tbW, tbY + 56, 0.8, rgb(0.45, 0.58, 0.72));
-  drawPdfLine(p2, tbX, tbY + 28, tbX + tbW, tbY + 28, 0.8, rgb(0.45, 0.58, 0.72));
-  drawPdfLine(p2, tbX + 188, tbY, tbX + 188, tbY + 28, 0.8, rgb(0.45, 0.58, 0.72));
-  drawPdfLine(p2, tbX + 246, tbY, tbX + 246, tbY + 28, 0.8, rgb(0.45, 0.58, 0.72));
-
-  p2.drawText(truncateText(plan.title, fontBold, 11, tbW - 16), {
-    x: tbX + 8,
-    y: tbY + 98,
-    size: 11,
-    font: fontBold,
-    color: rgb(0.06, 0.14, 0.26),
-  });
-  p2.drawText(
-    truncateText(
-      isCustomPlan
-        ? plan.specs.electricalSpecsSummary || plan.summary
-        : `Input: ${plan.specs.inputVoltageMinV ?? 8}V-${plan.specs.inputVoltageMaxV ?? 30}V DC  |  Output: ${plan.specs.outputVoltageV ?? 5}V / ${plan.specs.outputCurrentA ?? 1}A`,
-      fontBold,
-      8,
-      tbW - 16
-    ),
-    {
-      x: tbX + 8,
-      y: tbY + 68,
-      size: 8,
-      font: fontBold,
-      color: rgb(0.08, 0.34, 0.56),
-    }
-  );
-  p2.drawText(
-    truncateText(
-      `Topology: ${plan.topology}  |  ${plan.specs.packagePreference}`,
-      fontReg,
-      7.5,
-      tbW - 16
-    ),
-    {
-      x: tbX + 8,
-      y: tbY + 39,
-      size: 7.5,
-      font: fontReg,
-      color: rgb(0.24, 0.3, 0.38),
-    }
-  );
-  p2.drawText(
-    safePdfText(`DATE: ${new Date(plan.updatedAt).toISOString().slice(0, 10)}  |  MAVERICK`),
-    { x: tbX + 8, y: tbY + 10, size: 7.2, font: fontMono, color: rgb(0.24, 0.3, 0.38) }
-  );
-  p2.drawText(safePdfText(`REV: ${plan.revision}`), {
-    x: tbX + 195,
-    y: tbY + 10,
-    size: 7.5,
-    font: fontBold,
-    color: rgb(0.08, 0.28, 0.52),
-  });
-  p2.drawText("A4  2/2", {
-    x: tbX + 255,
-    y: tbY + 10,
-    size: 7.5,
-    font: fontBold,
-    color: rgb(0.08, 0.28, 0.52),
-  });
-
-  const pdfBytes = await pdfDoc.save();
-  fs.mkdirSync(path.dirname(plan.pdfPath), { recursive: true });
-  fs.writeFileSync(plan.pdfPath, Buffer.from(pdfBytes));
-  return plan.pdfPath;
-}
-
-function pageOr(p: PDFPage): PDFPage {
-  return p;
+  return generateDesignPlanPdfDocument(plan);
 }
 
 // ---------------------------------------------------------------------------
@@ -2227,7 +1151,7 @@ export async function createDesignPlan(
     includeLed?: boolean;
     connectorType?: string;
     connectorPitchMm?: number;
-    heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+    heatsinkRequirement?: HeatsinkRequirement;
     boardConstraints?: string;
   }
 ): Promise<EngineeringDesignPlan> {
@@ -2249,15 +1173,25 @@ export async function createDesignPlan(
     icChoice: params.icChoice,
   });
 
+  // ZERO-ASSUMPTIONS ELECTRICAL SPEC CHECK:
+  // NEVER mark supply specs confirmed just because the description says "5-volt trigger"!
+  // Require BOTH an explicit supply/power voltage AND an explicit load current or power rating!
   const hasExplicitElectricalBuck =
     Number.isFinite(params.inputVoltageMaxV) &&
     Number.isFinite(params.outputVoltageV) &&
     Number.isFinite(params.outputCurrentA);
+
+  const summaryClean = (params.electricalSpecsSummary || "").trim();
+  const hasExplicitSupplyVoltage =
+    Number.isFinite(params.inputVoltageMaxV) ||
+    Number.isFinite(params.inputVoltageMinV) ||
+    (/\b\d+(?:\.\d+)?\s*(v|volt)/i.test(summaryClean) &&
+      !/^\s*5\s*-?\s*v(olt)?\s*trigger/i.test(summaryClean));
+  const hasExplicitLoadCurrent =
+    Number.isFinite(params.outputCurrentA) ||
+    /\b\d+(?:\.\d+)?\s*(a|amp|amps|ma|w|watt|watts)\b/i.test(summaryClean);
   const hasExplicitElectricalCustom =
-    Boolean(params.electricalSpecsSummary?.trim()) ||
-    hasExplicitElectricalBuck ||
-    (Boolean(params.description?.trim()) &&
-      /\d+\s*(v|volt|a|amp|ma|w|watt|ohm|hz|khz|mhz|ch|channel)/i.test(params.description || ""));
+    hasExplicitElectricalBuck || (hasExplicitSupplyVoltage && hasExplicitLoadCurrent);
 
   const vinMin = Number.isFinite(params.inputVoltageMinV) ? Number(params.inputVoltageMinV) : 8;
   const vinMax = Number.isFinite(params.inputVoltageMaxV) ? Number(params.inputVoltageMaxV) : 30;
@@ -2299,15 +1233,21 @@ export async function createDesignPlan(
         boardConstraints: params.boardConstraints,
       });
 
+  // Compute real physics-backed Thermal Dissipation & Cooling Analysis!
+  const thermalAnalysis = computeThermalAnalysis({
+    topology: baseline.topology,
+    specs: baseline.specs,
+    parts: baseline.parts,
+  });
+
   // ZERO-ASSUMPTIONS GATE: Only mark a parameter confirmed if the user EXPLICITLY provided it!
   const confirmed: Partial<Record<PlanParameterKey, string>> = {};
   if (isBuckRequest && hasExplicitElectricalBuck) {
     confirmed.electrical_specs = `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
   } else if (!isBuckRequest && hasExplicitElectricalCustom) {
     confirmed.electrical_specs =
-      params.electricalSpecsSummary?.trim() ||
-      params.description?.trim() ||
-      `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
+      summaryClean ||
+      `${params.inputVoltageMinV ?? params.inputVoltageMaxV ?? "?"}V-${params.inputVoltageMaxV ?? "?"}V @ ${params.outputCurrentA ?? "?"}A`;
   }
   if (params.packagePreference) {
     confirmed.package_technology = params.packagePreference;
@@ -2328,20 +1268,20 @@ export async function createDesignPlan(
     confirmed.board_constraints = params.boardConstraints.trim();
   }
 
-  const planningGate = evaluateDesignPlanGate(confirmed, baseline.specs, false);
+  const planningGate = evaluateDesignPlanGate(confirmed, baseline.specs, false, thermalAnalysis);
 
-  // Live China / LCSC web research grounding
-  const research = await enrichWithWebResearch(
-    ai,
-    isBuckRequest
-      ? `${cleanName} (${params.description || `${vinMin}V to ${vinMax}V input, ${vout}V ${iout}A output buck converter`}), package ${params.packagePreference || "TBD"}, candidate IC ${params.icChoice || "XL1509-5.0E1 or LM2596S-5.0"}, low-cost China LCSC/JLCPCB parts.`
-      : `${cleanName} (${params.description || baseline.topology}), main parts: ${baseline.parts
-          .slice(0, 6)
-          .map((p) => p.partNumber)
-          .join(", ")}, package ${params.packagePreference || "TBD"}, low-cost China LCSC/JLCPCB parts.`
-  );
-  if (research.notes.length > 0) {
-    baseline.specs.notes = [...baseline.specs.notes, ...research.notes].slice(0, 6);
+  // Fast optional China/LCSC web research ONLY for buck converters (custom AI architect already provides LCSC parts!)
+  // This prevents stacking two sequential Gemini calls and eliminates 30-second voice disconnects!
+  let researchSources: Array<{ title: string; url: string }> = [];
+  if (isBuckRequest) {
+    const research = await enrichWithWebResearch(
+      ai,
+      `${cleanName} (${params.description || `${vinMin}V to ${vinMax}V input, ${vout}V ${iout}A output buck converter`}), package ${params.packagePreference || "TBD"}, candidate IC ${params.icChoice || "XL1509-5.0E1 or LM2596S-5.0"}, low-cost China LCSC/JLCPCB parts.`
+    );
+    if (research.notes.length > 0) {
+      baseline.specs.notes = [...baseline.specs.notes, ...research.notes].slice(0, 6);
+    }
+    researchSources = research.sources;
   }
 
   const now = Date.now();
@@ -2363,11 +1303,12 @@ export async function createDesignPlan(
     pdfPath: path.join(projectDir, `${slug}_design_plan.pdf`),
     specs: baseline.specs,
     calculations: baseline.calculations,
+    thermalAnalysis,
     parts: baseline.parts,
     nets: baseline.nets,
     openQuestions: planningGate.nextQuestions,
     planningGate,
-    researchSources: research.sources,
+    researchSources,
     createdAt: now,
     updatedAt: now,
   };
@@ -2392,7 +1333,7 @@ export async function updateDesignPlan(
     includeLed?: boolean;
     connectorType?: string;
     connectorPitchMm?: number;
-    heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+    heatsinkRequirement?: HeatsinkRequirement;
     boardConstraints?: string;
     confirmElectricalSpecs?: boolean;
     addNote?: string;
@@ -2437,10 +1378,48 @@ export async function updateDesignPlan(
   const boardConstraints = params.boardConstraints?.trim() || active.specs.boardConstraints;
 
   if (isCustom) {
-    // Preserve custom circuit! If structural change notes or new IC were requested, ask AI architect to revise it.
-    if ((params.changeNotes?.trim() || params.icChoice?.trim()) && ai && process.env.GEMINI_API_KEY) {
+    const prevVmax = Number(active.specs.inputVoltageMaxV ?? 0);
+    const nextVmax = Number(params.inputVoltageMaxV ?? prevVmax);
+    const crossedHighVoltage = nextVmax > 40 && (prevVmax <= 40 || Math.abs(nextVmax - prevVmax) >= 20);
+    const isMotorHBridge = /motor|h[-\s]?bridge|armature|dc\s*drive/i.test(
+      `${active.projectName} ${active.title} ${active.topology} ${params.changeNotes || ""}`
+    );
+
+    if (isMotorHBridge && crossedHighVoltage) {
+      // Instant high-voltage discrete 4x MOSFET H-bridge redesign (e.g. 24V -> 100V) in milliseconds!
+      const hv = buildHighVoltageHBridgeBaseline(
+        {
+          projectName: active.projectName,
+          title: params.title || active.title,
+          description: `${active.summary} ${params.changeNotes || ""}`,
+          electricalSpecsSummary: params.electricalSpecsSummary || active.specs.electricalSpecsSummary,
+          inputVoltageMinV: params.inputVoltageMinV ?? active.specs.inputVoltageMinV,
+          inputVoltageMaxV: nextVmax,
+          outputVoltageV: params.outputVoltageV ?? nextVmax,
+          outputCurrentA: params.outputCurrentA ?? active.specs.outputCurrentA,
+          packagePreference: pkgPref,
+          includeProtection: params.includeProtection,
+          connectorType,
+          connectorPitchMm,
+          heatsinkRequirement,
+          boardConstraints,
+        },
+        nextVmax
+      );
+      active.topology = hv.topology;
+      active.summary = hv.summary;
+      active.specs = { ...active.specs, ...hv.specs };
+      active.calculations = hv.calculations;
+      active.parts = hv.parts;
+      active.nets = hv.nets;
+    } else if (
+      (params.changeNotes?.trim() || params.icChoice?.trim() || crossedHighVoltage) &&
+      ai &&
+      process.env.GEMINI_API_KEY
+    ) {
       const changeDesc = [
         params.changeNotes?.trim() || "",
+        crossedHighVoltage ? `Redesign power stage & derate all parts for ${nextVmax}V supply voltage` : "",
         params.icChoice?.trim() ? `Switch main IC/MCU to ${params.icChoice.trim()}` : "",
       ]
         .filter(Boolean)
@@ -2486,18 +1465,19 @@ export async function updateDesignPlan(
     });
     active.circuitKind = "custom_circuit";
 
-    if (
-      params.confirmElectricalSpecs ||
-      params.electricalSpecsSummary?.trim() ||
-      Number.isFinite(params.inputVoltageMinV) ||
+    // Mark electrical specs confirmed when user explicitly provides voltage+current OR confirmElectricalSpecs
+    const hasVNow =
+      Number.isFinite(active.specs.inputVoltageMaxV) ||
       Number.isFinite(params.inputVoltageMaxV) ||
-      Number.isFinite(params.outputVoltageV) ||
-      Number.isFinite(params.outputCurrentA)
-    ) {
+      /\b\d+(?:\.\d+)?\s*v\b/i.test(params.electricalSpecsSummary || "");
+    const hasINow =
+      Number.isFinite(active.specs.outputCurrentA) ||
+      Number.isFinite(params.outputCurrentA) ||
+      /\b\d+(?:\.\d+)?\s*(a|amp|ma|w)\b/i.test(params.electricalSpecsSummary || "");
+    if (params.confirmElectricalSpecs || (hasVNow && hasINow)) {
       confirmed.electrical_specs =
         params.electricalSpecsSummary?.trim() ||
-        active.specs.electricalSpecsSummary ||
-        active.summary;
+        `${active.specs.inputVoltageMaxV ?? "?"}V DC @ ${active.specs.outputCurrentA ?? "?"}A`;
     }
   } else {
     const vinMin = Number.isFinite(params.inputVoltageMinV)
@@ -2576,24 +1556,19 @@ export async function updateDesignPlan(
     confirmed.board_constraints = params.boardConstraints.trim();
   }
 
-  const gate = evaluateDesignPlanGate(confirmed, active.specs, Boolean(params.approve));
+  // Recompute real thermal dissipation & cooling verdict after any voltage/current/heatsink change!
+  active.thermalAnalysis = computeThermalAnalysis({
+    topology: active.topology,
+    specs: active.specs,
+    parts: active.parts,
+  });
+
+  const gate = evaluateDesignPlanGate(confirmed, active.specs, Boolean(params.approve), active.thermalAnalysis);
   active.planningGate = gate;
   active.openQuestions = gate.nextQuestions;
 
   if (params.title?.trim()) active.title = params.title.trim();
   if (params.addNote?.trim()) active.specs.notes.push(params.addNote.trim());
-  if (params.changeNotes?.trim()) {
-    const research = await enrichWithWebResearch(
-      ai,
-      `Update to ${active.projectName}: ${params.changeNotes.trim()}`
-    );
-    if (research.notes.length > 0) {
-      active.specs.notes.push(...research.notes.slice(0, 2));
-    }
-    if (research.sources.length > 0) {
-      active.researchSources = [...research.sources, ...active.researchSources].slice(0, 6);
-    }
-  }
 
   // Bump minor revision number
   const revMatch = active.revision.match(/^(\d+)\.(\d+)$/);
@@ -2625,6 +1600,7 @@ export async function updateDesignPlan(
       nextQuestions: gate.nextQuestions,
       message:
         `CANNOT CLEAR FOR BUILD YET (${gate.confirmedCount}/${gate.totalCount} parameters confirmed). ` +
+        `Thermal check: ${active.thermalAnalysis.summary} ` +
         `Missing: ${unansweredLabels.join(", ")}. Ask the user the remaining questions — do NOT guess or fill in blanks!`,
     };
   }
@@ -2636,7 +1612,7 @@ export async function updateDesignPlan(
     unansweredParameters: unansweredLabels,
     nextQuestions: gate.nextQuestions,
     message: gate.clearedForBuild
-      ? `ALL ${gate.totalCount}/${gate.totalCount} parameters confirmed! Design plan "${active.title}" (Rev ${active.revision}) is CLEARED FOR BOARD BUILD. Ready to generate the KiCad schematic.`
-      : `Updated design plan "${active.title}" (Rev ${active.revision}) — ${gate.confirmedCount}/${gate.totalCount} parameters confirmed. Still unanswered: ${unansweredLabels.join(", ") || "final user approval"}.`,
+      ? `ALL ${gate.totalCount}/${gate.totalCount} parameters confirmed! Design plan "${active.title}" (Rev ${active.revision}) is CLEARED FOR BOARD BUILD. ${active.thermalAnalysis.summary} Ready to generate the KiCad schematic.`
+      : `Updated design plan "${active.title}" (Rev ${active.revision}) — ${gate.confirmedCount}/${gate.totalCount} parameters confirmed. ${active.thermalAnalysis.summary} Still unanswered: ${unansweredLabels.join(", ") || "final user approval"}.`,
   };
 }
