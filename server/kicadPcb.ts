@@ -688,6 +688,237 @@ function buildFootprintGeometry(
     };
   }
 
+  // RF / MCU Modules (ESP32-WROOM-32, ESP-12, LoRa, etc.)
+  if (fpLower.includes("esp32") || fpLower.includes("rf_module") || part.lib.startsWith("RF_Module:")) {
+    const customPinNums =
+      part.pins && part.pins.length > 0
+        ? part.pins.map((p) => p.num)
+        : ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"];
+    const perSide = Math.max(3, Math.ceil(customPinNums.length / 2));
+    const pitch = 1.27;
+    const pads: PcbFootprintPad[] = [];
+    customPinNums.forEach((pNum, idx) => {
+      const isLeft = idx < perSide;
+      const row = isLeft ? idx : idx - perSide;
+      const py = rMm((row - (perSide - 1) / 2) * pitch + 2.5);
+      pads.push({
+        num: String(pNum),
+        type: "smd",
+        shape: "roundrect",
+        x: isLeft ? -8.9 : 8.9,
+        y: py,
+        w: 1.6,
+        h: 0.85,
+      });
+    });
+    return {
+      footprintName: fp || "RF_Module:ESP32-WROOM-32",
+      bodyW: 19.6,
+      bodyH: 25.8,
+      pads,
+    };
+  }
+
+  // SPDT Power Relay (Songle SRD / Sanyou Form-C 5-pin THT)
+  if (fpLower.includes("relay") || part.lib.startsWith("Relay:") || part.ref.toUpperCase().startsWith("K")) {
+    return {
+      footprintName: fp || "Relay_THT:Relay_SPDT_SANYOU_SRD_Series_Form_C",
+      bodyW: 19.2,
+      bodyH: 15.6,
+      pads: [
+        { num: "1", type: "thru_hole", shape: "rect", x: -6.1, y: -6.0, w: 2.2, h: 2.2, drill: 1.2 }, // Coil A1
+        { num: "2", type: "thru_hole", shape: "circle", x: -6.1, y: 6.0, w: 2.2, h: 2.2, drill: 1.2 }, // Coil A2
+        { num: "4", type: "thru_hole", shape: "circle", x: -8.1, y: 0, w: 2.4, h: 2.4, drill: 1.3 }, // COM
+        { num: "3", type: "thru_hole", shape: "circle", x: 6.1, y: -6.0, w: 2.4, h: 2.4, drill: 1.3 }, // NO
+        { num: "5", type: "thru_hole", shape: "circle", x: 6.1, y: 6.0, w: 2.4, h: 2.4, drill: 1.3 }, // NC
+      ],
+    };
+  }
+
+  // USB-C / Micro-USB Receptacle
+  if (fpLower.includes("usb")) {
+    const pinNums =
+      part.pins && part.pins.length > 0
+        ? part.pins.map((p) => p.num)
+        : ["1", "2", "3", "4", "5", "6"];
+    const pitch = 0.8;
+    const pads: PcbFootprintPad[] = pinNums.map((num, idx) => ({
+      num: String(num),
+      type: "smd",
+      shape: "roundrect",
+      x: rMm((idx - (pinNums.length - 1) / 2) * pitch),
+      y: -3.2,
+      w: 0.45,
+      h: 1.4,
+    }));
+    return {
+      footprintName: fp || "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
+      bodyW: 9.4,
+      bodyH: 7.6,
+      pads,
+    };
+  }
+
+  // Crystal Oscillator (SMD 3225 or THT HC-49)
+  if (fpLower.includes("crystal") || part.lib === "Device:Crystal" || part.ref.toUpperCase().startsWith("Y")) {
+    if (isTht || fpLower.includes("hc49")) {
+      return {
+        footprintName: fp || "Crystal:Crystal_HC49-4H_Vertical",
+        bodyW: 11.4,
+        bodyH: 4.8,
+        pads: [
+          { num: "1", type: "thru_hole", shape: "circle", x: -2.44, y: 0, w: 1.6, h: 1.6, drill: 0.8 },
+          { num: "2", type: "thru_hole", shape: "circle", x: 2.44, y: 0, w: 1.6, h: 1.6, drill: 0.8 },
+        ],
+      };
+    }
+    return {
+      footprintName: fp || "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm",
+      bodyW: 3.6,
+      bodyH: 3.0,
+      pads: [
+        { num: "1", type: "smd", shape: "roundrect", x: -1.1, y: 0.8, w: 1.0, h: 0.9 },
+        { num: "2", type: "smd", shape: "roundrect", x: 1.1, y: 0.8, w: 1.0, h: 0.9 },
+        { num: "3", type: "smd", shape: "roundrect", x: 1.1, y: -0.8, w: 1.0, h: 0.9 },
+        { num: "4", type: "smd", shape: "roundrect", x: -1.1, y: -0.8, w: 1.0, h: 0.9 },
+      ],
+    };
+  }
+
+  // Tactile Pushbutton Switch
+  if (fpLower.includes("sw_") || fpLower.includes("button_switch") || part.lib.startsWith("Switch:")) {
+    return {
+      footprintName: fp || "Button_Switch_SMD:SW_SPST_CK_RS282G05A3",
+      bodyW: 6.4,
+      bodyH: 6.4,
+      pads: [
+        { num: "1", type: "smd", shape: "roundrect", x: -3.2, y: -2.25, w: 1.4, h: 1.1 },
+        { num: "2", type: "smd", shape: "roundrect", x: 3.2, y: -2.25, w: 1.4, h: 1.1 },
+        { num: "1", type: "smd", shape: "roundrect", x: -3.2, y: 2.25, w: 1.4, h: 1.1 },
+        { num: "2", type: "smd", shape: "roundrect", x: 3.2, y: 2.25, w: 1.4, h: 1.1 },
+      ],
+    };
+  }
+
+  // SOT-223 (AMS1117 / LDOs / Medium-power MOSFETs)
+  if (fpLower.includes("sot-223")) {
+    return {
+      footprintName: fp || "Package_TO_SOT_SMD:SOT-223-3_TabPin2",
+      bodyW: 7.2,
+      bodyH: 7.4,
+      pads: [
+        { num: "1", type: "smd", shape: "roundrect", x: -2.3, y: 3.1, w: 1.05, h: 1.6 },
+        { num: "2", type: "smd", shape: "roundrect", x: 0, y: 3.1, w: 1.05, h: 1.6 },
+        { num: "3", type: "smd", shape: "roundrect", x: 2.3, y: 3.1, w: 1.05, h: 1.6 },
+        { num: "2", type: "smd", shape: "rect", x: 0, y: -3.1, w: 3.3, h: 1.8 },
+      ],
+    };
+  }
+
+  // TO-252 / DPAK Power SMD Transistor / Regulator
+  if (fpLower.includes("to-252") || fpLower.includes("dpak")) {
+    return {
+      footprintName: fp || "Package_TO_SOT_SMD:TO-252-2",
+      bodyW: 7.2,
+      bodyH: 10.6,
+      pads: [
+        { num: "1", type: "smd", shape: "roundrect", x: -2.28, y: 4.5, w: 1.2, h: 2.2 },
+        { num: "3", type: "smd", shape: "roundrect", x: 2.28, y: 4.5, w: 1.2, h: 2.2 },
+        { num: "2", type: "smd", shape: "rect", x: 0, y: -1.8, w: 5.8, h: 5.8 },
+      ],
+    };
+  }
+
+  // SOT-23 (3-pin SMD BJT / MOSFET) — check AFTER SOT-23-6!
+  if (fpLower.includes("sot-23") && !fpLower.includes("sot-23-5") && !fpLower.includes("sot-23-6")) {
+    return {
+      footprintName: fp || "Package_TO_SOT_SMD:SOT-23",
+      bodyW: 3.2,
+      bodyH: 3.0,
+      pads: [
+        { num: "1", type: "smd", shape: "roundrect", x: -0.95, y: 1.1, w: 0.8, h: 1.0 },
+        { num: "2", type: "smd", shape: "roundrect", x: 0.95, y: 1.1, w: 0.8, h: 1.0 },
+        { num: "3", type: "smd", shape: "roundrect", x: 0, y: -1.1, w: 0.8, h: 1.0 },
+      ],
+    };
+  }
+
+  // TO-92 (3-pin THT BJT / small-signal transistor)
+  if (fpLower.includes("to-92") || (part.lib.startsWith("Transistor_") && isTht && !fpLower.includes("to-220"))) {
+    return {
+      footprintName: fp || "Package_TO_SOT_THT:TO-92_Inline",
+      bodyW: 5.2,
+      bodyH: 4.2,
+      pads: [
+        { num: "1", type: "thru_hole", shape: "rect", x: -1.27, y: 0, w: 1.2, h: 1.2, drill: 0.7 },
+        { num: "2", type: "thru_hole", shape: "circle", x: 0, y: 0, w: 1.2, h: 1.2, drill: 0.7 },
+        { num: "3", type: "thru_hole", shape: "circle", x: 1.27, y: 0, w: 1.2, h: 1.2, drill: 0.7 },
+      ],
+    };
+  }
+
+  // Generic TO-220 3-pin THT (MOSFETs, BJTs, Triacs, Linear Regulators)
+  if (fpLower.includes("to-220") && role !== "buck_ic") {
+    return {
+      footprintName: fp || "Package_TO_SOT_THT:TO-220-3_Vertical",
+      bodyW: 10.4,
+      bodyH: 4.8,
+      pads: [
+        { num: "1", type: "thru_hole", shape: "rect", x: -2.54, y: 0, w: 1.9, h: 1.9, drill: 1.0 },
+        { num: "2", type: "thru_hole", shape: "circle", x: 0, y: 0, w: 1.9, h: 1.9, drill: 1.0 },
+        { num: "3", type: "thru_hole", shape: "circle", x: 2.54, y: 0, w: 1.9, h: 1.9, drill: 1.0 },
+      ],
+    };
+  }
+
+  // Generic SOIC / TSSOP / SSOP / MSOP ICs (8..28 pins with standard sequential pinout 1..N)
+  if (
+    role !== "buck_ic" &&
+    (fpLower.includes("soic-") ||
+      fpLower.includes("sop-") ||
+      fpLower.includes("tssop-") ||
+      fpLower.includes("ssop-") ||
+      fpLower.includes("msop-"))
+  ) {
+    const pinM = fpLower.match(/(?:soic|tssop|ssop|msop|sop)-(\d+)/);
+    const totalPins = Math.max(8, Math.min(28, Number(pinM?.[1] || 8) || 8));
+    const perSide = Math.ceil(totalPins / 2);
+    const isFine = fpLower.includes("tssop") || fpLower.includes("ssop") || fpLower.includes("msop");
+    const pitch = isFine ? 0.65 : 1.27;
+    const xPad = isFine ? 2.8 : 2.7;
+    const padW = isFine ? 1.4 : 1.75;
+    const padH = isFine ? 0.42 : 0.6;
+    const pads: PcbFootprintPad[] = [];
+    for (let i = 0; i < perSide; i++) {
+      pads.push({
+        num: String(i + 1),
+        type: "smd",
+        shape: "roundrect",
+        x: -xPad,
+        y: rMm((i - (perSide - 1) / 2) * pitch),
+        w: padW,
+        h: padH,
+      });
+    }
+    for (let i = 0; i < perSide; i++) {
+      pads.push({
+        num: String(totalPins - i),
+        type: "smd",
+        shape: "roundrect",
+        x: xPad,
+        y: rMm((i - (perSide - 1) / 2) * pitch),
+        w: padW,
+        h: padH,
+      });
+    }
+    return {
+      footprintName: fp,
+      bodyW: rMm(xPad * 2 + padW + 0.6),
+      bodyH: rMm(perSide * pitch + 1.2),
+      pads,
+    };
+  }
+
   if (role === "buck_ic" || part.lib.startsWith("Regulator_")) {
     if (fpLower.includes("to-263") || /lm2596/i.test(`${part.value} ${part.mpn || ""}`)) {
       return {
@@ -776,16 +1007,28 @@ function buildFootprintGeometry(
     role === "tvs" ||
     role === "diode_catch" ||
     part.lib.includes("D_Schottky") ||
-    part.lib.includes("D_TVS")
+    part.lib.includes("D_TVS") ||
+    part.lib === "Device:D"
   ) {
     if (isTht) {
       return {
-        footprintName: fp || "Diode_THT:D_DO-201AD_P12.70mm_Vertical",
+        footprintName: fp || "Diode_THT:D_DO-41_SOD81_P10.16mm_Horizontal",
         bodyW: 5.4,
         bodyH: 11.4,
         pads: [
-          { num: "1", type: "thru_hole", shape: "rect", x: 0, y: -4.5, w: 2.2, h: 2.2, drill: 1.2 },
-          { num: "2", type: "thru_hole", shape: "circle", x: 0, y: 4.5, w: 2.2, h: 2.2, drill: 1.2 },
+          { num: "1", type: "thru_hole", shape: "rect", x: 0, y: -4.5, w: 2.0, h: 2.0, drill: 1.0 },
+          { num: "2", type: "thru_hole", shape: "circle", x: 0, y: 4.5, w: 2.0, h: 2.0, drill: 1.0 },
+        ],
+      };
+    }
+    if (fpLower.includes("sod-123") || fpLower.includes("sod-323")) {
+      return {
+        footprintName: fp || "Diode_SMD:D_SOD-123",
+        bodyW: 2.2,
+        bodyH: 4.2,
+        pads: [
+          { num: "1", type: "smd", shape: "roundrect", x: 0, y: -1.65, w: 1.2, h: 1.0 },
+          { num: "2", type: "smd", shape: "roundrect", x: 0, y: 1.65, w: 1.2, h: 1.0 },
         ],
       };
     }
@@ -875,6 +1118,47 @@ function buildFootprintGeometry(
         { num: "2", type: "smd", shape: "roundrect", x: 0, y: -1.0, w: 1.3, h: 1.1 },
         { num: "1", type: "smd", shape: "roundrect", x: 0, y: 1.0, w: 1.3, h: 1.1 },
       ],
+    };
+  }
+
+  // Fallback for ANY custom multi-pin IC/module not explicitly matched above
+  if (part.pins && part.pins.length >= 3) {
+    const pinNums = part.pins.map((p) => p.num);
+    const perSide = Math.ceil(pinNums.length / 2);
+    const pitch = isTht ? 2.54 : 1.27;
+    const xPad = isTht ? 3.81 : 2.7;
+    const pads: PcbFootprintPad[] = [];
+    pinNums.forEach((pNum, idx) => {
+      const isLeft = idx < perSide;
+      const row = isLeft ? idx : idx - perSide;
+      pads.push(
+        isTht
+          ? {
+              num: String(pNum),
+              type: "thru_hole",
+              shape: idx === 0 ? "rect" : "circle",
+              x: isLeft ? -xPad : xPad,
+              y: rMm((row - (perSide - 1) / 2) * pitch),
+              w: 1.6,
+              h: 1.6,
+              drill: 0.85,
+            }
+          : {
+              num: String(pNum),
+              type: "smd",
+              shape: "roundrect",
+              x: isLeft ? -xPad : xPad,
+              y: rMm((row - (perSide - 1) / 2) * pitch),
+              w: 1.7,
+              h: 0.6,
+            }
+      );
+    });
+    return {
+      footprintName: fp || (isTht ? `Package_DIP:DIP-${pinNums.length}_W7.62mm` : `Package_SO:SOIC-${pinNums.length}_3.9x4.9mm_P1.27mm`),
+      bodyW: rMm(xPad * 2 + 2.4),
+      bodyH: rMm(perSide * pitch + 1.4),
+      pads,
     };
   }
 
@@ -1675,10 +1959,11 @@ function placeComponentsOpenPlaneAndFitBoard(
 
   // For complex / multi-component boards (>15 parts or >=4 generic/non-buck parts),
   // use the 2D Square-Aspect Netlist-Aware Packer instead of buck-only presets so 100 components pack into a tight square!
+  const hasBuckIc = footprints.some((f) => f.role === "buck_ic");
   const useSquare2DPacker =
     !hasExactWorldLayout &&
     userLockedRefs.size === 0 &&
-    (footprints.length > 15 || genericCount >= 4);
+    (footprints.length > 15 || genericCount >= 4 || !hasBuckIc);
   if (useSquare2DPacker) {
     packComponentsSquare2D(footprints, spacing);
   }

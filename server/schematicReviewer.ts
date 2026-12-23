@@ -119,15 +119,18 @@ function runDeterministicSchematicAudit(
     checksPassed.push(`Schematic contains ${project.wires.length} orthogonal wire segments.`);
   }
 
-  if (!labelNames.has("GND")) {
+  const hasGndPowerSymbol = project.parts.some(
+    (p) => p.lib === "power:GND" || (p.lib.startsWith("power:") && p.value.trim().toUpperCase() === "GND")
+  );
+  if (!labelNames.has("GND") && !hasGndPowerSymbol) {
     criticalErrors.push({
       severity: "critical",
       code: "MISSING_GND_NET",
-      message: "No GND reference net found in schematic labels.",
-      fix: "Ensure GND is properly connected across input, regulator, capacitors, and output.",
+      message: "No GND reference net found in schematic labels or power symbols.",
+      fix: "Ensure GND is properly connected across input, active stages, capacitors, and output.",
     });
   } else {
-    checksPassed.push("Global GND return net is present and labeled.");
+    checksPassed.push("Global GND return net is present and connected.");
   }
 
   // Check for single-occurrence net labels (potential typo / floating net)

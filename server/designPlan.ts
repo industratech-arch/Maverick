@@ -4,6 +4,18 @@ import type { GoogleGenAI } from "@google/genai";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import { getWorkspaceSubdir } from "./workspace.ts";
 import { sanitizeEngineeringName } from "./engineering.ts";
+import {
+  applyParameterUpdatesToCustomPlan,
+  buildCustomCircuitPlan,
+  isExplicitBuckConverterRequest,
+  reviseCustomCircuitWithAi,
+} from "./customCircuitArchitect.ts";
+
+export interface DesignPlanPin {
+  num: string;
+  name: string;
+  side?: "left" | "right" | "top" | "bottom";
+}
 
 export type PlanPartRole =
   | "input_conn"
@@ -39,6 +51,7 @@ export interface DesignPlanPart {
   approxUsd?: string;
   purpose: string;
   role: PlanPartRole;
+  pins?: DesignPlanPin[];
 }
 
 export interface DesignPlanCalculation {
@@ -85,6 +98,7 @@ export interface DesignPlanSpecs {
   inputVoltageMaxV?: number;
   outputVoltageV?: number;
   outputCurrentA?: number;
+  electricalSpecsSummary?: string;
   switchingFreqKhz?: number;
   targetEfficiencyPct?: number;
   packagePreference: "SMD" | "THT" | "Mixed";
@@ -103,6 +117,7 @@ export interface EngineeringDesignPlan {
   title: string;
   revision: string;
   status: "draft" | "approved" | "built_in_kicad";
+  circuitKind?: "buck_converter" | "custom_circuit";
   topology: string;
   summary: string;
   projectDir: string;
@@ -1383,11 +1398,16 @@ export async function generateDesignPlanPdf(
     borderWidth: 0.7,
     borderColor: rgb(0.72, 0.82, 0.92),
   });
+  const isCustomPlan =
+    plan.circuitKind === "custom_circuit" || !plan.parts.some((p) => p.role === "buck_ic");
   const specText = [
-    plan.specs.inputVoltageMinV != null && plan.specs.inputVoltageMaxV != null
+    isCustomPlan && plan.specs.electricalSpecsSummary
+      ? `SPEC: ${plan.specs.electricalSpecsSummary}`
+      : "",
+    !isCustomPlan && plan.specs.inputVoltageMinV != null && plan.specs.inputVoltageMaxV != null
       ? `INPUT: ${plan.specs.inputVoltageMinV}V - ${plan.specs.inputVoltageMaxV}V DC`
       : "",
-    plan.specs.outputVoltageV != null
+    !isCustomPlan && plan.specs.outputVoltageV != null
       ? `OUTPUT: ${plan.specs.outputVoltageV}V DC / ${plan.specs.outputCurrentA ?? 1}A`
       : "",
     plan.specs.switchingFreqKhz ? `F_SW: ${plan.specs.switchingFreqKhz}kHz` : "",
@@ -1628,13 +1648,198 @@ export async function generateDesignPlanPdf(
     }
   );
 
-  // Draw crisp left-to-right Buck Converter / Power Schematic on Page 2
+  // Draw Page 2 Concept Schematic: Buck Vector Diagram OR Dynamic Universal Architecture Sheet
   const byRole = (r: PlanPartRole) => plan.parts.find((p) => p.role === r);
   const yTopRail = 418;
   const yGndRail = 220;
   const wireCol = rgb(0.08, 0.28, 0.54);
   const powerCol = rgb(0.75, 0.14, 0.14);
 
+  if (isCustomPlan) {
+    // Dynamic 4-Zone Vector Architecture & Pinout Concept Schematic for ANY custom circuit
+    const inputParts = plan.parts.filter(
+      (p) =>
+        p.role === "input_conn" ||
+        p.role === "fuse" ||
+        p.role === "tvs" ||
+        p.role === "reverse_diode" ||
+        (p.ref.startsWith("J") && p.role !== "output_conn" && !/out|load|spk|motor|relay/i.test(p.name + p.purpose))
+    );
+    const outputParts = plan.parts.filter(
+      (p) =>
+        !inputParts.includes(p) &&
+        (p.role === "output_conn" ||
+          p.ref.startsWith("K") ||
+          (p.ref.startsWith("J") && /out|load|spk|motor|relay/i.test(p.name + p.purpose)))
+    );
+    const activeParts = plan.parts.filter(
+      (p) =>
+        !inputParts.includes(p) &&
+        !outputParts.includes(p) &&
+        (p.ref.startsWith("U") || p.ref.startsWith("Q") || p.ref.startsWith("Y"))
+    );
+    const supportParts = plan.parts.filter(
+      (p) => !inputParts.includes(p) && !outputParts.includes(p) && !activeParts.includes(p)
+    );
+
+    const columns: Array<{
+      title: string;
+      x: number;
+      w: number;
+      accent: ReturnType<typeof rgb>;
+      fill: ReturnType<typeof rgb>;
+      items: DesignPlanPart[];
+    }> = [
+      {
+        title: "1. INPUT & PROTECTION",
+        x: 38,
+        w: 162,
+        accent: rgb(0.68, 0.16, 0.16),
+        fill: rgb(0.99, 0.96, 0.96),
+        items: inputParts,
+      },
+      {
+        title: "2. CORE ICs / ACTIVE STAGES",
+        x: 218,
+        w: 222,
+        accent: rgb(0.08, 0.28, 0.54),
+        fill: rgb(0.94, 0.97, 1),
+        items: activeParts,
+      },
+      {
+        title: "3. PASSIVES & SUPPORT",
+        x: 458,
+        w: 170,
+        accent: rgb(0.12, 0.42, 0.28),
+        fill: rgb(0.95, 0.99, 0.96),
+        items: supportParts,
+      },
+      {
+        title: "4. OUTPUTS & ACTUATORS",
+        x: 646,
+        w: 160,
+        accent: rgb(0.55, 0.32, 0.06),
+        fill: rgb(0.99, 0.97, 0.92),
+        items: outputParts,
+      },
+    ];
+
+    // Draw stage-flow arrows between columns
+    const arrowY = 344;
+    for (let i = 0; i < columns.length - 1; i++) {
+      const ax1 = columns[i].x + columns[i].w + 2;
+      const ax2 = columns[i + 1].x - 3;
+      drawPdfLine(p2, ax1, arrowY, ax2, arrowY, 1.6, wireCol);
+      drawPdfLine(p2, ax2 - 5, arrowY + 4, ax2, arrowY, 1.4, wireCol);
+      drawPdfLine(p2, ax2 - 5, arrowY - 4, ax2, arrowY, 1.4, wireCol);
+    }
+
+    const topY = 516;
+    const botY = 170;
+    const colH = topY - botY;
+
+    for (const col of columns) {
+      p2.drawRectangle({
+        x: col.x,
+        y: botY,
+        width: col.w,
+        height: colH,
+        color: col.fill,
+        borderWidth: 1.0,
+        borderColor: col.accent,
+      });
+      p2.drawRectangle({
+        x: col.x,
+        y: topY - 19,
+        width: col.w,
+        height: 19,
+        color: col.accent,
+      });
+      p2.drawText(safePdfText(col.title), {
+        x: col.x + 6,
+        y: topY - 13,
+        size: 7.4,
+        font: fontBold,
+        color: rgb(1, 1, 1),
+      });
+
+      if (col.items.length === 0) {
+        p2.drawText("(None in this stage)", {
+          x: col.x + 8,
+          y: topY - 38,
+          size: 7,
+          font: fontReg,
+          color: rgb(0.45, 0.52, 0.6),
+        });
+        continue;
+      }
+
+      let cy = topY - 26;
+      const maxCards = col.items.length > 9 ? 11 : col.items.length;
+      const availH = colH - 28;
+      const cardGap = 4;
+      const cardH = Math.max(24, Math.min(58, Math.floor((availH - cardGap * maxCards) / Math.max(1, maxCards))));
+
+      col.items.slice(0, maxCards).forEach((part) => {
+        const boxY = cy - cardH;
+        if (boxY < botY + 4) return;
+        p2.drawRectangle({
+          x: col.x + 5,
+          y: boxY,
+          width: col.w - 10,
+          height: cardH,
+          color: rgb(1, 1, 1),
+          borderWidth: 0.75,
+          borderColor: rgb(0.55, 0.66, 0.78),
+        });
+        p2.drawText(
+          truncateText(`${part.ref}  ${part.value}`, fontBold, 7.6, col.w - 18),
+          {
+            x: col.x + 9,
+            y: boxY + cardH - 11,
+            size: 7.6,
+            font: fontBold,
+            color: rgb(0.06, 0.14, 0.26),
+          }
+        );
+        if (cardH >= 32) {
+          p2.drawText(
+            truncateText(`${part.partNumber} (${part.package})`, fontReg, 6.4, col.w - 18),
+            {
+              x: col.x + 9,
+              y: boxY + cardH - 21,
+              size: 6.4,
+              font: fontReg,
+              color: rgb(0.28, 0.36, 0.46),
+            }
+          );
+        }
+        if (cardH >= 44 && part.pins && part.pins.length > 0) {
+          const pinSummary = part.pins
+            .slice(0, 6)
+            .map((pin) => `${pin.num}:${pin.name}`)
+            .join(" ");
+          p2.drawText(truncateText(pinSummary, fontMono, 5.9, col.w - 18), {
+            x: col.x + 9,
+            y: boxY + 5,
+            size: 5.9,
+            font: fontMono,
+            color: rgb(0.1, 0.34, 0.56),
+          });
+        }
+        cy = boxY - cardGap;
+      });
+      if (col.items.length > maxCards) {
+        p2.drawText(`+${col.items.length - maxCards} more parts (see Page 1 BOM)`, {
+          x: col.x + 8,
+          y: botY + 5,
+          size: 6.4,
+          font: fontBold,
+          color: col.accent,
+        });
+      }
+    }
+  } else {
   // J1 Input Terminal
   const j1 = byRole("input_conn");
   p2.drawRectangle({
@@ -1875,6 +2080,7 @@ export async function generateDesignPlanPdf(
   drawPdfLine(p2, 114, yGndRail, 742, yGndRail, 1.6, rgb(0.12, 0.35, 0.22));
   drawPdfGnd(p2, 412, yGndRail);
   p2.drawText("GND BUS", { x: 425, y: yGndRail - 14, size: 7.5, font: fontBold, color: rgb(0.12, 0.35, 0.22) });
+  } // end if (!isCustomPlan)
 
   // Bottom-Left Netlist Verification Strip
   p2.drawRectangle({
@@ -1942,7 +2148,9 @@ export async function generateDesignPlanPdf(
   });
   p2.drawText(
     truncateText(
-      `Input: ${plan.specs.inputVoltageMinV ?? 8}V-${plan.specs.inputVoltageMaxV ?? 30}V DC  |  Output: ${plan.specs.outputVoltageV ?? 5}V / ${plan.specs.outputCurrentA ?? 1}A`,
+      isCustomPlan
+        ? plan.specs.electricalSpecsSummary || plan.summary
+        : `Input: ${plan.specs.inputVoltageMinV ?? 8}V-${plan.specs.inputVoltageMaxV ?? 30}V DC  |  Output: ${plan.specs.outputVoltageV ?? 5}V / ${plan.specs.outputCurrentA ?? 1}A`,
       fontBold,
       8,
       tbW - 16
@@ -2008,6 +2216,7 @@ export async function createDesignPlan(
     projectName: string;
     title?: string;
     description?: string;
+    electricalSpecsSummary?: string;
     inputVoltageMinV?: number;
     inputVoltageMaxV?: number;
     outputVoltageV?: number;
@@ -2022,7 +2231,7 @@ export async function createDesignPlan(
     boardConstraints?: string;
   }
 ): Promise<EngineeringDesignPlan> {
-  const cleanName = String(params.projectName || "DC to DC Converter 5V 1A").trim();
+  const cleanName = String(params.projectName || params.title || "Custom Electronics Board").trim();
   const slug = sanitizeEngineeringName(cleanName, "design_plan");
   const kicadRoot = path.resolve(getWorkspaceSubdir("KiCad"));
   fs.mkdirSync(kicadRoot, { recursive: true });
@@ -2032,36 +2241,73 @@ export async function createDesignPlan(
   }
   fs.mkdirSync(projectDir, { recursive: true });
 
-  const hasExplicitElectrical =
+  const isBuckRequest = isExplicitBuckConverterRequest({
+    projectName: cleanName,
+    title: params.title,
+    description: params.description,
+    electricalSpecsSummary: params.electricalSpecsSummary,
+    icChoice: params.icChoice,
+  });
+
+  const hasExplicitElectricalBuck =
     Number.isFinite(params.inputVoltageMaxV) &&
     Number.isFinite(params.outputVoltageV) &&
     Number.isFinite(params.outputCurrentA);
+  const hasExplicitElectricalCustom =
+    Boolean(params.electricalSpecsSummary?.trim()) ||
+    hasExplicitElectricalBuck ||
+    (Boolean(params.description?.trim()) &&
+      /\d+\s*(v|volt|a|amp|ma|w|watt|ohm|hz|khz|mhz|ch|channel)/i.test(params.description || ""));
 
   const vinMin = Number.isFinite(params.inputVoltageMinV) ? Number(params.inputVoltageMinV) : 8;
   const vinMax = Number.isFinite(params.inputVoltageMaxV) ? Number(params.inputVoltageMaxV) : 30;
   const vout = Number.isFinite(params.outputVoltageV) ? Number(params.outputVoltageV) : 5;
   const iout = Number.isFinite(params.outputCurrentA) ? Number(params.outputCurrentA) : 1;
 
-  const baseline = buildBuckConverterDesignBaseline({
-    projectName: cleanName,
-    vinMin,
-    vinMax,
-    vout,
-    iout,
-    packagePreference: params.packagePreference || "SMD",
-    icChoice: params.icChoice,
-    includeProtection: params.includeProtection,
-    includeLed: params.includeLed,
-    connectorType: params.connectorType,
-    connectorPitchMm: params.connectorPitchMm,
-    heatsinkRequirement: params.heatsinkRequirement,
-    boardConstraints: params.boardConstraints,
-  });
+  const baseline = isBuckRequest
+    ? buildBuckConverterDesignBaseline({
+        projectName: cleanName,
+        vinMin,
+        vinMax,
+        vout,
+        iout,
+        packagePreference: params.packagePreference || "SMD",
+        icChoice: params.icChoice,
+        includeProtection: params.includeProtection,
+        includeLed: params.includeLed,
+        connectorType: params.connectorType,
+        connectorPitchMm: params.connectorPitchMm,
+        heatsinkRequirement: params.heatsinkRequirement,
+        boardConstraints: params.boardConstraints,
+      })
+    : await buildCustomCircuitPlan(ai, {
+        projectName: cleanName,
+        title: params.title,
+        description: params.description,
+        electricalSpecsSummary: params.electricalSpecsSummary,
+        inputVoltageMinV: params.inputVoltageMinV,
+        inputVoltageMaxV: params.inputVoltageMaxV,
+        outputVoltageV: params.outputVoltageV,
+        outputCurrentA: params.outputCurrentA,
+        packagePreference: params.packagePreference,
+        icChoice: params.icChoice,
+        includeProtection: params.includeProtection,
+        includeLed: params.includeLed,
+        connectorType: params.connectorType,
+        connectorPitchMm: params.connectorPitchMm,
+        heatsinkRequirement: params.heatsinkRequirement,
+        boardConstraints: params.boardConstraints,
+      });
 
   // ZERO-ASSUMPTIONS GATE: Only mark a parameter confirmed if the user EXPLICITLY provided it!
   const confirmed: Partial<Record<PlanParameterKey, string>> = {};
-  if (hasExplicitElectrical) {
+  if (isBuckRequest && hasExplicitElectricalBuck) {
     confirmed.electrical_specs = `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
+  } else if (!isBuckRequest && hasExplicitElectricalCustom) {
+    confirmed.electrical_specs =
+      params.electricalSpecsSummary?.trim() ||
+      params.description?.trim() ||
+      `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
   }
   if (params.packagePreference) {
     confirmed.package_technology = params.packagePreference;
@@ -2087,20 +2333,30 @@ export async function createDesignPlan(
   // Live China / LCSC web research grounding
   const research = await enrichWithWebResearch(
     ai,
-    `${cleanName} (${params.description || `${vinMin}V to ${vinMax}V input, ${vout}V ${iout}A output buck converter`}), package ${params.packagePreference || "TBD"}, candidate IC ${params.icChoice || "XL1509-5.0E1 or LM2596S-5.0"}, low-cost China LCSC/JLCPCB parts.`
+    isBuckRequest
+      ? `${cleanName} (${params.description || `${vinMin}V to ${vinMax}V input, ${vout}V ${iout}A output buck converter`}), package ${params.packagePreference || "TBD"}, candidate IC ${params.icChoice || "XL1509-5.0E1 or LM2596S-5.0"}, low-cost China LCSC/JLCPCB parts.`
+      : `${cleanName} (${params.description || baseline.topology}), main parts: ${baseline.parts
+          .slice(0, 6)
+          .map((p) => p.partNumber)
+          .join(", ")}, package ${params.packagePreference || "TBD"}, low-cost China LCSC/JLCPCB parts.`
   );
   if (research.notes.length > 0) {
     baseline.specs.notes = [...baseline.specs.notes, ...research.notes].slice(0, 6);
   }
 
   const now = Date.now();
+  const planTitle = isBuckRequest
+    ? String(params.title || `${iout}A DC to DC Converter (${vinMin}-${vinMax}V to ${vout}V)`).trim()
+    : String(params.title || cleanName).trim();
+
   const plan: EngineeringDesignPlan = {
     id: `plan-${now}-${Math.random().toString(36).slice(2, 6)}`,
     slug,
     projectName: cleanName,
-    title: String(params.title || `${iout}A DC to DC Converter (${vinMin}-${vinMax}V to ${vout}V)`).trim(),
+    title: planTitle,
     revision: "1.0",
     status: "draft",
+    circuitKind: isBuckRequest ? "buck_converter" : "custom_circuit",
     topology: baseline.topology,
     summary: baseline.summary,
     projectDir,
@@ -2125,6 +2381,7 @@ export async function updateDesignPlan(
   ai: GoogleGenAI | null,
   params: {
     title?: string;
+    electricalSpecsSummary?: string;
     inputVoltageMinV?: number;
     inputVoltageMaxV?: number;
     outputVoltageV?: number;
@@ -2168,18 +2425,9 @@ export async function updateDesignPlan(
     }
   }
 
-  const vinMin = Number.isFinite(params.inputVoltageMinV)
-    ? Number(params.inputVoltageMinV)
-    : active.specs.inputVoltageMinV ?? 8;
-  const vinMax = Number.isFinite(params.inputVoltageMaxV)
-    ? Number(params.inputVoltageMaxV)
-    : active.specs.inputVoltageMaxV ?? 30;
-  const vout = Number.isFinite(params.outputVoltageV)
-    ? Number(params.outputVoltageV)
-    : active.specs.outputVoltageV ?? 5;
-  const iout = Number.isFinite(params.outputCurrentA)
-    ? Number(params.outputCurrentA)
-    : active.specs.outputCurrentA ?? 1;
+  const isCustom =
+    active.circuitKind === "custom_circuit" || !active.parts.some((p) => p.role === "buck_ic");
+
   const pkgPref = params.packagePreference || active.specs.packagePreference;
   const connectorType = params.connectorType || active.specs.connectorType;
   const connectorPitchMm = Number.isFinite(params.connectorPitchMm)
@@ -2187,41 +2435,128 @@ export async function updateDesignPlan(
     : active.specs.connectorPitchMm;
   const heatsinkRequirement = params.heatsinkRequirement || active.specs.heatsinkRequirement;
   const boardConstraints = params.boardConstraints?.trim() || active.specs.boardConstraints;
-  const hasProt =
-    typeof params.includeProtection === "boolean"
-      ? params.includeProtection
-      : active.parts.some((p) => p.role === "fuse" || p.role === "tvs");
-  const hasLed =
-    typeof params.includeLed === "boolean"
-      ? params.includeLed
-      : active.parts.some((p) => p.role === "status_led");
 
-  const rebuilt = buildBuckConverterDesignBaseline({
-    projectName: active.projectName,
-    vinMin,
-    vinMax,
-    vout,
-    iout,
-    packagePreference: pkgPref,
-    icChoice: params.icChoice || active.parts.find((p) => p.role === "buck_ic")?.partNumber,
-    includeProtection: hasProt,
-    includeLed: hasLed,
-    connectorType,
-    connectorPitchMm,
-    heatsinkRequirement,
-    boardConstraints,
-  });
+  if (isCustom) {
+    // Preserve custom circuit! If structural change notes or new IC were requested, ask AI architect to revise it.
+    if ((params.changeNotes?.trim() || params.icChoice?.trim()) && ai && process.env.GEMINI_API_KEY) {
+      const changeDesc = [
+        params.changeNotes?.trim() || "",
+        params.icChoice?.trim() ? `Switch main IC/MCU to ${params.icChoice.trim()}` : "",
+      ]
+        .filter(Boolean)
+        .join(". ");
+      const revised = await reviseCustomCircuitWithAi(ai, active, changeDesc, {
+        title: params.title,
+        electricalSpecsSummary: params.electricalSpecsSummary,
+        inputVoltageMinV: params.inputVoltageMinV,
+        inputVoltageMaxV: params.inputVoltageMaxV,
+        outputVoltageV: params.outputVoltageV,
+        outputCurrentA: params.outputCurrentA,
+        packagePreference: pkgPref,
+        icChoice: params.icChoice,
+        includeProtection: params.includeProtection,
+        connectorType,
+        connectorPitchMm,
+        heatsinkRequirement,
+        boardConstraints,
+      });
+      if (revised) {
+        active.topology = revised.topology;
+        active.summary = revised.summary;
+        active.specs = { ...active.specs, ...revised.specs };
+        active.calculations = revised.calculations;
+        active.parts = revised.parts;
+        active.nets = revised.nets;
+      }
+    }
+
+    // Deterministically apply all explicit parameter answers in-place on the custom circuit
+    applyParameterUpdatesToCustomPlan(active, {
+      packagePreference: params.packagePreference,
+      connectorType: params.connectorType,
+      connectorPitchMm: params.connectorPitchMm,
+      heatsinkRequirement: params.heatsinkRequirement,
+      includeProtection: params.includeProtection,
+      boardConstraints: params.boardConstraints,
+      electricalSpecsSummary: params.electricalSpecsSummary,
+      inputVoltageMinV: params.inputVoltageMinV,
+      inputVoltageMaxV: params.inputVoltageMaxV,
+      outputVoltageV: params.outputVoltageV,
+      outputCurrentA: params.outputCurrentA,
+    });
+    active.circuitKind = "custom_circuit";
+
+    if (
+      params.confirmElectricalSpecs ||
+      params.electricalSpecsSummary?.trim() ||
+      Number.isFinite(params.inputVoltageMinV) ||
+      Number.isFinite(params.inputVoltageMaxV) ||
+      Number.isFinite(params.outputVoltageV) ||
+      Number.isFinite(params.outputCurrentA)
+    ) {
+      confirmed.electrical_specs =
+        params.electricalSpecsSummary?.trim() ||
+        active.specs.electricalSpecsSummary ||
+        active.summary;
+    }
+  } else {
+    const vinMin = Number.isFinite(params.inputVoltageMinV)
+      ? Number(params.inputVoltageMinV)
+      : active.specs.inputVoltageMinV ?? 8;
+    const vinMax = Number.isFinite(params.inputVoltageMaxV)
+      ? Number(params.inputVoltageMaxV)
+      : active.specs.inputVoltageMaxV ?? 30;
+    const vout = Number.isFinite(params.outputVoltageV)
+      ? Number(params.outputVoltageV)
+      : active.specs.outputVoltageV ?? 5;
+    const iout = Number.isFinite(params.outputCurrentA)
+      ? Number(params.outputCurrentA)
+      : active.specs.outputCurrentA ?? 1;
+    const hasProt =
+      typeof params.includeProtection === "boolean"
+        ? params.includeProtection
+        : active.parts.some((p) => p.role === "fuse" || p.role === "tvs");
+    const hasLed =
+      typeof params.includeLed === "boolean"
+        ? params.includeLed
+        : active.parts.some((p) => p.role === "status_led");
+
+    const rebuilt = buildBuckConverterDesignBaseline({
+      projectName: active.projectName,
+      vinMin,
+      vinMax,
+      vout,
+      iout,
+      packagePreference: pkgPref,
+      icChoice: params.icChoice || active.parts.find((p) => p.role === "buck_ic")?.partNumber,
+      includeProtection: hasProt,
+      includeLed: hasLed,
+      connectorType,
+      connectorPitchMm,
+      heatsinkRequirement,
+      boardConstraints,
+    });
+
+    active.circuitKind = "buck_converter";
+    active.topology = rebuilt.topology;
+    active.summary = rebuilt.summary;
+    active.specs = rebuilt.specs;
+    active.calculations = rebuilt.calculations;
+    active.parts = rebuilt.parts;
+    active.nets = rebuilt.nets;
+
+    if (
+      params.confirmElectricalSpecs ||
+      Number.isFinite(params.inputVoltageMinV) ||
+      Number.isFinite(params.inputVoltageMaxV) ||
+      Number.isFinite(params.outputVoltageV) ||
+      Number.isFinite(params.outputCurrentA)
+    ) {
+      confirmed.electrical_specs = `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
+    }
+  }
 
   // Record newly answered/confirmed parameters (ONLY from explicit user-provided inputs!)
-  if (
-    params.confirmElectricalSpecs ||
-    Number.isFinite(params.inputVoltageMinV) ||
-    Number.isFinite(params.inputVoltageMaxV) ||
-    Number.isFinite(params.outputVoltageV) ||
-    Number.isFinite(params.outputCurrentA)
-  ) {
-    confirmed.electrical_specs = `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
-  }
   if (params.packagePreference) {
     confirmed.package_technology = params.packagePreference;
   }
@@ -2234,21 +2569,14 @@ export async function updateDesignPlan(
   }
   if (typeof params.includeProtection === "boolean") {
     confirmed.protection_circuitry = params.includeProtection
-      ? rebuilt.specs.protectionSummary
+      ? active.specs.protectionSummary
       : "No input protection (minimal circuit)";
   }
   if (params.boardConstraints?.trim()) {
     confirmed.board_constraints = params.boardConstraints.trim();
   }
 
-  const gate = evaluateDesignPlanGate(confirmed, rebuilt.specs, Boolean(params.approve));
-
-  active.topology = rebuilt.topology;
-  active.summary = rebuilt.summary;
-  active.specs = rebuilt.specs;
-  active.calculations = rebuilt.calculations;
-  active.parts = rebuilt.parts;
-  active.nets = rebuilt.nets;
+  const gate = evaluateDesignPlanGate(confirmed, active.specs, Boolean(params.approve));
   active.planningGate = gate;
   active.openQuestions = gate.nextQuestions;
 

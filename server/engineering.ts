@@ -120,28 +120,197 @@ function kicadPin(
   ].join("\n");
 }
 
-function buildLibSymbolDef(libId: string): string {
+interface DynamicPinSpec {
+  num: string;
+  name: string;
+  side?: "left" | "right" | "top" | "bottom";
+}
+
+interface DynamicPinPlaced {
+  num: string;
+  name: string;
+  px: number;
+  py: number;
+  angle: number;
+  type: "passive" | "power_in" | "power_out" | "input" | "output";
+}
+
+const BUILTIN_EXACT_LIBS = new Set([
+  "Device:R",
+  "Device:L",
+  "Device:L_H",
+  "Device:Fuse",
+  "Device:Fuse_H",
+  "Device:C",
+  "Device:C_Polarized",
+  "Device:D",
+  "Device:D_Schottky",
+  "Device:D_Schottky_Up",
+  "Device:D_TVS",
+  "Device:D_TVS_Up",
+  "Device:LED",
+  "Device:Crystal",
+  "Switch:SW_Push",
+  "Mechanical:Heatsink",
+  "Regulator_Switching:LM2596",
+  "Regulator_Switching:XL1509",
+  "Regulator_Switching:Buck_IC",
+  "Regulator_Linear:L7805",
+  "Regulator_Linear:AMS1117",
+  "Transistor_BJT:2N2222",
+  "Transistor_FET:MOSFET_N",
+  "Transistor_FET:MOSFET_P",
+  "Connector:Conn_01x02_Pin",
+  "Connector:Conn_01x02_Pin_Left",
+  "Connector:Screw_Terminal_01x02",
+  "Connector:Screw_Terminal_01x02_Left",
+  "Connector:Screw_Terminal_01x03",
+  "Relay:Relay_SPDT",
+]);
+
+function snapGrid254(val: number): number {
+  return Math.round(val / 2.54) * 2.54;
+}
+
+function parseConnectorPinCount(libId: string): number | null {
+  const m = libId.match(/Connector:(?:Conn|Screw_Terminal)_01x0?(\d+)/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 2 && n <= 24 ? n : null;
+}
+
+function inferPinElectricalType(name: string): "passive" | "power_in" | "power_out" | "input" | "output" {
+  const u = name.toUpperCase();
+  if (/^(GND|PGND|AGND|VSS|VIN|VCC|VDD|VS|VM|3V3|5V|12V|\+.*)/.test(u)) return "power_in";
+  if (/^(VOUT|OUT|SW|TX|MOSI|SPK|MOTOR)/.test(u)) return "output";
+  if (/^(IN|EN|FB|RX|MISO|PWM|AIN|CLK|SDA|SCL)/.test(u)) return "input";
+  return "passive";
+}
+
+function computeDynamicBoxSymbolLayout(
+  libId: string,
+  customPins?: DynamicPinSpec[]
+): { halfW: number; halfH: number; pins: DynamicPinPlaced[] } {
+  const connN = parseConnectorPinCount(libId);
+  if (connN && (!customPins || customPins.length === 0)) {
+    const isLeft = /_Left$/i.test(libId);
+    const halfH = Math.round(((connN - 1) * 1.27 + 2.54) * 100) / 100;
+    const pins: DynamicPinPlaced[] = [];
+    for (let i = 0; i < connN; i++) {
+      const py = Math.round((((connN - 1) / 2 - i) * 2.54) * 100) / 100;
+      pins.push({
+        num: String(i + 1),
+        name: `Pin_${i + 1}`,
+        px: isLeft ? -5.08 : 5.08,
+        py,
+        angle: isLeft ? 0 : 180,
+        type: "passive",
+      });
+    }
+    return { halfW: 2.54, halfH, pins };
+  }
+
+  const rawPins: DynamicPinSpec[] =
+    customPins && customPins.length > 0
+      ? customPins
+      : [
+          { num: "1", name: "IN", side: "left" },
+          { num: "2", name: "OUT", side: "right" },
+        ];
+
+  if (connN || libId.startsWith("Connector:")) {
+    const isLeft = /_Left$/i.test(libId) || rawPins.every((p) => p.side === "left");
+    const n = rawPins.length;
+    const halfH = Math.round(((n - 1) * 1.27 + 2.54) * 100) / 100;
+    const halfW = 3.81;
+    const pins: DynamicPinPlaced[] = rawPins.map((p, i) => ({
+      num: String(p.num),
+      name: String(p.name || `P${p.num}`),
+      px: isLeft ? -(halfW + 2.54) : halfW + 2.54,
+      py: Math.round((((n - 1) / 2 - i) * 2.54) * 100) / 100,
+      angle: isLeft ? 0 : 180,
+      type: "passive",
+    }));
+    return { halfW, halfH, pins };
+  }
+
+  const leftPins: DynamicPinSpec[] = [];
+  const rightPins: DynamicPinSpec[] = [];
+  rawPins.forEach((p, idx) => {
+    if (p.side === "left" || p.side === "top") {
+      leftPins.push(p);
+    } else if (p.side === "right" || p.side === "bottom") {
+      rightPins.push(p);
+    } else if (idx < Math.ceil(rawPins.length / 2)) {
+      leftPins.push(p);
+    } else {
+      rightPins.push(p);
+    }
+  });
+  if (leftPins.length === 0 && rightPins.length > 1) {
+    leftPins.push(...rightPins.splice(0, Math.ceil(rightPins.length / 2)));
+  }
+
+  const rows = Math.max(leftPins.length, rightPins.length, 2);
+  const maxNameLen = Math.max(3, ...rawPins.map((p) => String(p.name || "").length));
+  const halfW = Math.max(7.62, snapGrid254(Math.min(15.24, 5.08 + maxNameLen * 0.6)));
+  const halfH = Math.round(((rows - 1) * 1.27 + 2.54) * 100) / 100;
+
+  const placed: DynamicPinPlaced[] = [];
+  leftPins.forEach((p, idx) => {
+    const py = Math.round((((leftPins.length - 1) / 2 - idx) * 2.54) * 100) / 100;
+    placed.push({
+      num: String(p.num),
+      name: String(p.name || p.num),
+      px: Math.round(-(halfW + 2.54) * 100) / 100,
+      py,
+      angle: 0,
+      type: inferPinElectricalType(p.name || ""),
+    });
+  });
+  rightPins.forEach((p, idx) => {
+    const py = Math.round((((rightPins.length - 1) / 2 - idx) * 2.54) * 100) / 100;
+    placed.push({
+      num: String(p.num),
+      name: String(p.name || p.num),
+      px: Math.round((halfW + 2.54) * 100) / 100,
+      py,
+      angle: 180,
+      type: inferPinElectricalType(p.name || ""),
+    });
+  });
+
+  return { halfW, halfH, pins: placed };
+}
+
+function buildLibSymbolDef(libId: string, customPins?: DynamicPinSpec[]): string {
   const shortName = libId.split(":")[1] || libId;
   const refPrefix =
     libId.startsWith("power:")
       ? "#PWR"
-      : libId === "Device:L"
+      : libId === "Device:L" || libId === "Device:L_H"
       ? "L"
-      : libId === "Device:Fuse"
+      : libId === "Device:Fuse" || libId === "Device:Fuse_H"
       ? "F"
       : libId === "Device:R" || shortName === "R"
       ? "R"
+      : libId === "Device:Crystal"
+      ? "Y"
+      : libId === "Switch:SW_Push"
+      ? "SW"
+      : libId === "Mechanical:Heatsink"
+      ? "HS"
       : libId.includes(":C")
       ? "C"
       : libId.includes("LED") || libId.includes(":D")
       ? "D"
-      : libId.includes("2N2222")
+      : libId.includes("2N2222") || libId.startsWith("Transistor_")
       ? "Q"
-      : libId.includes("L7805") || libId.includes("LM2596") || libId.includes("Buck") || libId.includes("ESP32") || libId.startsWith("Regulator")
-      ? "U"
       : libId.includes("Relay")
       ? "K"
-      : "J";
+      : libId.startsWith("Connector:")
+      ? "J"
+      : "U";
 
   let graphics = `        (rectangle (start -1.27 2.54) (end 1.27 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))`;
   let pins = [
@@ -333,7 +502,56 @@ function buildLibSymbolDef(libId: string): string {
       kicadPin("passive", 7.62, 0, 180, 2.54, "COM", "4"),
       kicadPin("passive", 7.62, -2.54, 180, 2.54, "NC", "5"),
     ].join("\n");
-  } else if (libId === "RF_Module:ESP32-WROOM-32") {
+  } else if (libId === "Regulator_Linear:AMS1117") {
+    graphics = `        (rectangle (start -5.08 3.81) (end 5.08 -3.81) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = [
+      kicadPin("power_in", -7.62, 1.27, 0, 2.54, "VIN", "3"),
+      kicadPin("power_in", 0, -6.35, 90, 2.54, "GND", "1"),
+      kicadPin("power_out", 7.62, 1.27, 180, 2.54, "VOUT", "2"),
+    ].join("\n");
+  } else if (libId === "Transistor_FET:MOSFET_N" || libId === "Transistor_FET:MOSFET_P") {
+    graphics = [
+      `        (circle (center 0 0) (radius 3.048) (stroke (width 0.203) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -1.27 1.905) (xy -1.27 -1.905)) (stroke (width 0.35) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -0.508 1.905) (xy -0.508 -1.905)) (stroke (width 0.35) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -0.508 1.27) (xy 1.905 1.27) (xy 1.905 2.54)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -0.508 -1.27) (xy 1.905 -1.27) (xy 1.905 -2.54)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("input", -5.08, 0, 0, 3.81, "G", "1"),
+      kicadPin("passive", 1.905, 5.08, 270, 2.54, "D", "2"),
+      kicadPin("passive", 1.905, -5.08, 90, 2.54, "S", "3"),
+    ].join("\n");
+  } else if (libId === "Device:Crystal") {
+    graphics = [
+      `        (rectangle (start -0.762 1.778) (end 0.762 -1.778) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -1.524 2.032) (xy -1.524 -2.032)) (stroke (width 0.35) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 1.524 2.032) (xy 1.524 -2.032)) (stroke (width 0.35) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", -3.81, 0, 0, 2.286, "1", "1"),
+      kicadPin("passive", 3.81, 0, 180, 2.286, "2", "2"),
+    ].join("\n");
+  } else if (libId === "Switch:SW_Push") {
+    graphics = [
+      `        (circle (center -1.27 0) (radius 0.508) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (circle (center 1.27 0) (radius 0.508) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy -1.524 1.27) (xy 1.524 1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 0 1.27) (xy 0 2.54)) (stroke (width 0.254) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = [
+      kicadPin("passive", -3.81, 0, 0, 2.032, "1", "1"),
+      kicadPin("passive", 3.81, 0, 180, 2.032, "2", "2"),
+    ].join("\n");
+  } else if (libId === "Mechanical:Heatsink") {
+    graphics = [
+      `        (rectangle (start -3.81 2.54) (end 3.81 -2.54) (stroke (width 0.254) (type default)) (fill (type background)))`,
+      `        (polyline (pts (xy -2.54 2.54) (xy -2.54 -1.27)) (stroke (width 0.203) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 0 2.54) (xy 0 -1.27)) (stroke (width 0.203) (type default)) (fill (type none)))`,
+      `        (polyline (pts (xy 2.54 2.54) (xy 2.54 -1.27)) (stroke (width 0.203) (type default)) (fill (type none)))`,
+    ].join("\n");
+    pins = "";
+  } else if (libId === "RF_Module:ESP32-WROOM-32" && (!customPins || customPins.length <= 5)) {
     graphics = `        (rectangle (start -7.62 8.89) (end 7.62 -8.89) (stroke (width 0.254) (type default)) (fill (type background)))`;
     pins = [
       kicadPin("power_in", -10.16, 5.08, 0, 2.54, "3V3", "1"),
@@ -350,6 +568,13 @@ function buildLibSymbolDef(libId: string): string {
       graphics = `        (polyline (pts (xy -0.762 1.27) (xy 0 2.54) (xy 0.762 1.27)) (stroke (width 0.254) (type default)) (fill (type none)))`;
       pins = kicadPin("power_in", 0, 0, 90, 0, shortName, "1");
     }
+  } else if (!BUILTIN_EXACT_LIBS.has(libId) || (customPins && customPins.length > 0)) {
+    // Universal dynamic multi-pin IC / MCU / Driver / Op-Amp / Connector box generator!
+    const dyn = computeDynamicBoxSymbolLayout(libId, customPins);
+    graphics = `        (rectangle (start ${-dyn.halfW} ${dyn.halfH}) (end ${dyn.halfW} ${-dyn.halfH}) (stroke (width 0.254) (type default)) (fill (type background)))`;
+    pins = dyn.pins
+      .map((p) => kicadPin(p.type, p.px, p.py, p.angle, 2.54, p.name, p.num))
+      .join("\n");
   }
 
   const isPower = libId.startsWith("power:");
@@ -401,6 +626,7 @@ function buildKicadHeader(
     uuid?: string;
     paper?: string;
     titleBlock?: Partial<KicadTitleBlock>;
+    customPinsByLib?: Map<string, DynamicPinSpec[]>;
   }
 ): string {
   const uuid = options?.uuid || crypto.randomUUID();
@@ -427,7 +653,7 @@ function buildKicadHeader(
     ...comments,
     `  )`,
     `  (lib_symbols`,
-    ...uniqueLibs.map(buildLibSymbolDef),
+    ...uniqueLibs.map((id) => buildLibSymbolDef(id, options?.customPinsByLib?.get(id))),
     `  )`,
   ].join("\n");
 }
@@ -455,7 +681,8 @@ function computeSymbolLabelLayout(
   libId: string,
   x: number,
   y: number,
-  rotation: number
+  rotation: number,
+  customPins?: DynamicPinSpec[]
 ): SymbolLabelLayout {
   const r = (v: number) => Math.round(v * 100) / 100;
   const rot = ((rotation % 360) + 360) % 360;
@@ -485,7 +712,7 @@ function computeSymbolLabelLayout(
       justify: "",
     };
   }
-  if (libId === "Regulator_Linear:L7805") {
+  if (libId === "Regulator_Linear:L7805" || libId === "Regulator_Linear:AMS1117") {
     return {
       refX: r(x),
       refY: r(y - 7.1),
@@ -494,7 +721,16 @@ function computeSymbolLabelLayout(
       justify: "",
     };
   }
-  if (libId === "RF_Module:ESP32-WROOM-32") {
+  if (libId === "Mechanical:Heatsink") {
+    return {
+      refX: r(x),
+      refY: r(y - 5.2),
+      valX: r(x),
+      valY: r(y + 4.6),
+      justify: "",
+    };
+  }
+  if (libId === "RF_Module:ESP32-WROOM-32" && (!customPins || customPins.length <= 5)) {
     return {
       refX: r(x),
       refY: r(y - 12.2),
@@ -509,6 +745,18 @@ function computeSymbolLabelLayout(
       refY: r(y - 8.4),
       valX: r(x + 2.54),
       valY: r(y - 6.5),
+      justify: "",
+    };
+  }
+
+  // Dynamic custom IC / MCU / multi-pin connector boxes — place Ref & Value cleanly above top edge!
+  if (!BUILTIN_EXACT_LIBS.has(libId) || (libId.startsWith("Connector:") && parseConnectorPinCount(libId) != null)) {
+    const dyn = computeDynamicBoxSymbolLayout(libId, customPins);
+    return {
+      refX: r(x),
+      refY: r(y - dyn.halfH - 3.3),
+      valX: r(x),
+      valY: r(y - dyn.halfH - 1.4),
       justify: "",
     };
   }
@@ -529,10 +777,12 @@ function computeSymbolLabelLayout(
   if (
     libId === "Device:Fuse_H" ||
     libId === "Device:L_H" ||
+    libId === "Device:Crystal" ||
+    libId === "Switch:SW_Push" ||
     rot === 90 ||
     rot === 270
   ) {
-    const halfH = libId === "Device:C" || libId === "Device:C_Polarized" ? 2.05 : 1.15;
+    const halfH = libId === "Device:C" || libId === "Device:C_Polarized" ? 2.05 : 1.5;
     return {
       refX: r(x),
       refY: r(y - halfH - 1.4),
@@ -586,9 +836,10 @@ function buildSymbolInstance(
   x: number,
   y: number,
   rotation = 0,
-  mpn?: string
+  mpn?: string,
+  customPins?: DynamicPinSpec[]
 ): string {
-  const layout = computeSymbolLabelLayout(libId, x, y, rotation);
+  const layout = computeSymbolLabelLayout(libId, x, y, rotation, customPins);
   const refEffects = `(effects (font (size 1.1 1.1))${layout.justify}${layout.hideRef ? " hide" : ""})`;
   const valEffects = `(effects (font (size 1.1 1.1))${layout.justify})`;
   const mpnLines = mpn
@@ -1111,6 +1362,7 @@ export interface KicadPlacedPart {
   y: number;
   rotation?: number;
   notes?: string;
+  pins?: DynamicPinSpec[];
 }
 
 export interface KicadWireSegment {
@@ -1324,11 +1576,18 @@ function buildMinimalKicadPcb(paper: string): string {
 
 function renderKicadProjectSchematic(state: KicadProjectState): string {
   const libIds = state.parts.map((p) => p.lib);
+  const customPinsByLib = new Map<string, DynamicPinSpec[]>();
+  for (const part of state.parts) {
+    if (part.pins && part.pins.length > 0 && !customPinsByLib.has(part.lib)) {
+      customPinsByLib.set(part.lib, part.pins);
+    }
+  }
   const lines: string[] = [
     buildKicadHeader(state.titleBlock.title || state.projectName, libIds, {
       uuid: state.rootUuid,
       paper: state.paper,
       titleBlock: state.titleBlock,
+      customPinsByLib,
     }),
   ];
 
@@ -1342,7 +1601,8 @@ function renderKicadProjectSchematic(state: KicadProjectState): string {
         part.x,
         part.y,
         part.rotation ?? 0,
-        part.mpn
+        part.mpn,
+        part.pins
       )
     );
   }
@@ -1371,39 +1631,70 @@ function roundMm(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
-function getLocalPinCoords(libId: string, pinRaw?: string): { px: number; py: number } {
+function getLocalPinCoords(
+  libId: string,
+  pinRaw?: string,
+  customPins?: DynamicPinSpec[]
+): { px: number; py: number; angle?: number } {
   const p = String(pinRaw || "1").trim().toUpperCase();
   if (
     libId === "Regulator_Switching:LM2596" ||
     libId === "Regulator_Switching:XL1509" ||
     libId === "Regulator_Switching:Buck_IC"
   ) {
-    if (p === "1" || p === "VIN" || p === "IN") return { px: -10.16, py: 3.81 };
-    if (p === "2" || p === "OUT" || p === "SW") return { px: 10.16, py: 3.81 };
-    if (p === "3" || p === "GND") return { px: 0, py: -8.89 };
-    if (p === "4" || p === "FB") return { px: 10.16, py: -2.54 };
-    if (p === "5" || p === "EN" || p === "ON/OFF") return { px: -10.16, py: -2.54 };
+    if (p === "1" || p === "VIN" || p === "IN") return { px: -10.16, py: 3.81, angle: 0 };
+    if (p === "2" || p === "OUT" || p === "SW") return { px: 10.16, py: 3.81, angle: 180 };
+    if (p === "3" || p === "GND") return { px: 0, py: -8.89, angle: 90 };
+    if (p === "4" || p === "FB") return { px: 10.16, py: -2.54, angle: 180 };
+    if (p === "5" || p === "EN" || p === "ON/OFF") return { px: -10.16, py: -2.54, angle: 0 };
   }
   if (libId === "Regulator_Linear:L7805") {
-    if (p === "1" || p === "IN" || p === "VIN") return { px: -7.62, py: 1.27 };
-    if (p === "2" || p === "GND") return { px: 0, py: -6.35 };
-    if (p === "3" || p === "OUT" || p === "VOUT") return { px: 7.62, py: 1.27 };
+    if (p === "1" || p === "IN" || p === "VIN") return { px: -7.62, py: 1.27, angle: 0 };
+    if (p === "2" || p === "GND") return { px: 0, py: -6.35, angle: 90 };
+    if (p === "3" || p === "OUT" || p === "VOUT") return { px: 7.62, py: 1.27, angle: 180 };
+  }
+  if (libId === "Regulator_Linear:AMS1117") {
+    if (p === "3" || p === "IN" || p === "VIN") return { px: -7.62, py: 1.27, angle: 0 };
+    if (p === "1" || p === "GND") return { px: 0, py: -6.35, angle: 90 };
+    if (p === "2" || p === "OUT" || p === "VOUT") return { px: 7.62, py: 1.27, angle: 180 };
+  }
+  if (libId === "Transistor_BJT:2N2222") {
+    if (p === "2" || p === "B" || p === "BASE") return { px: -5.08, py: 0, angle: 0 };
+    if (p === "3" || p === "C" || p === "COLLECTOR") return { px: 1.905, py: 5.08, angle: 270 };
+    return { px: 1.905, py: -5.08, angle: 90 };
+  }
+  if (libId === "Transistor_FET:MOSFET_N" || libId === "Transistor_FET:MOSFET_P") {
+    if (p === "1" || p === "G" || p === "GATE") return { px: -5.08, py: 0, angle: 0 };
+    if (p === "2" || p === "D" || p === "DRAIN") return { px: 1.905, py: 5.08, angle: 270 };
+    return { px: 1.905, py: -5.08, angle: 90 };
+  }
+  if (libId === "Relay:Relay_SPDT") {
+    if (p === "1" || p === "A1") return { px: -2.54, py: 7.62, angle: 270 };
+    if (p === "2" || p === "A2") return { px: -2.54, py: -7.62, angle: 90 };
+    if (p === "3" || p === "NO") return { px: 7.62, py: 2.54, angle: 180 };
+    if (p === "4" || p === "COM") return { px: 7.62, py: 0, angle: 180 };
+    return { px: 7.62, py: -2.54, angle: 180 };
   }
   if (libId === "Connector:Conn_01x02_Pin" || libId === "Connector:Screw_Terminal_01x02") {
-    if (p === "2" || p === "GND" || p === "PIN_2") return { px: 5.08, py: -1.27 };
-    return { px: 5.08, py: 1.27 };
+    if (p === "2" || p === "GND" || p === "PIN_2") return { px: 5.08, py: -1.27, angle: 180 };
+    return { px: 5.08, py: 1.27, angle: 180 };
   }
-  if (libId === "Connector:Screw_Terminal_01x02_Left") {
-    if (p === "2" || p === "GND" || p === "PIN_2") return { px: -5.08, py: -1.27 };
-    return { px: -5.08, py: 1.27 };
+  if (libId === "Connector:Conn_01x02_Pin_Left" || libId === "Connector:Screw_Terminal_01x02_Left") {
+    if (p === "2" || p === "GND" || p === "PIN_2") return { px: -5.08, py: -1.27, angle: 0 };
+    return { px: -5.08, py: 1.27, angle: 0 };
   }
-  if (libId === "Device:Fuse_H" || libId === "Device:L_H") {
-    if (p === "2" || p === "OUT" || p === "RIGHT") return { px: 3.81, py: 0 };
-    return { px: -3.81, py: 0 };
+  if (libId === "Connector:Screw_Terminal_01x03") {
+    if (p === "1" || p === "COM") return { px: -5.08, py: 2.54, angle: 0 };
+    if (p === "2" || p === "NO") return { px: -5.08, py: 0, angle: 0 };
+    return { px: -5.08, py: -2.54, angle: 0 };
+  }
+  if (libId === "Device:Fuse_H" || libId === "Device:L_H" || libId === "Device:Crystal" || libId === "Switch:SW_Push") {
+    if (p === "2" || p === "OUT" || p === "RIGHT") return { px: 3.81, py: 0, angle: 180 };
+    return { px: -3.81, py: 0, angle: 0 };
   }
   if (libId === "Device:D_Schottky_Up" || libId === "Device:D_TVS_Up") {
-    if (p === "2" || p === "A" || p === "ANODE") return { px: 0, py: -3.81 };
-    return { px: 0, py: 3.81 };
+    if (p === "2" || p === "A" || p === "ANODE") return { px: 0, py: -3.81, angle: 90 };
+    return { px: 0, py: 3.81, angle: 270 };
   }
   if (
     libId === "Device:LED" ||
@@ -1411,22 +1702,37 @@ function getLocalPinCoords(libId: string, pinRaw?: string): { px: number; py: nu
     libId === "Device:D_Schottky" ||
     libId === "Device:D_TVS"
   ) {
-    if (p === "1" || p === "K" || p === "CATHODE") return { px: 0, py: -3.81 };
-    return { px: 0, py: 3.81 };
+    if (p === "1" || p === "K" || p === "CATHODE") return { px: 0, py: -3.81, angle: 90 };
+    return { px: 0, py: 3.81, angle: 270 };
+  }
+  if (libId === "RF_Module:ESP32-WROOM-32" && (!customPins || customPins.length <= 5)) {
+    if (p === "1" || p === "3V3") return { px: -10.16, py: 5.08, angle: 0 };
+    if (p === "2" || p === "EN") return { px: -10.16, py: 1.27, angle: 0 };
+    if (p === "3" || p === "GND") return { px: -10.16, py: -5.08, angle: 0 };
+    if (p === "4" || p === "IO2") return { px: 10.16, py: 2.54, angle: 180 };
+    return { px: 10.16, py: -1.27, angle: 180 };
   }
   if (libId.startsWith("power:")) {
-    return { px: 0, py: 0 };
+    return { px: 0, py: 0, angle: 270 };
+  }
+  if (!BUILTIN_EXACT_LIBS.has(libId) || (customPins && customPins.length > 0)) {
+    const dyn = computeDynamicBoxSymbolLayout(libId, customPins);
+    const hit =
+      dyn.pins.find((dp) => dp.num.toUpperCase() === p) ||
+      dyn.pins.find((dp) => dp.name.toUpperCase() === p) ||
+      dyn.pins[0];
+    if (hit) return { px: hit.px, py: hit.py, angle: hit.angle };
   }
   // Standard 2-pin passive (R, C, C_Polarized, L, Fuse): pin 1 at +3.81, pin 2 at -3.81
-  if (p === "2" || p === "NEG" || p === "GND") return { px: 0, py: -3.81 };
-  return { px: 0, py: 3.81 };
+  if (p === "2" || p === "NEG" || p === "GND") return { px: 0, py: -3.81, angle: 90 };
+  return { px: 0, py: 3.81, angle: 270 };
 }
 
 export function getSymbolPinSheetPosition(
   part: KicadPlacedPart,
   pinRaw?: string
 ): { x: number; y: number } {
-  const { px, py } = getLocalPinCoords(part.lib, pinRaw);
+  const { px, py } = getLocalPinCoords(part.lib, pinRaw, part.pins);
   const rot = ((part.rotation ?? 0) % 360 + 360) % 360;
   let rx = px;
   let ry = py;
@@ -2084,21 +2390,39 @@ export function buildKicadFromDesignPlan(
   const schPath = path.join(projectDir, `${plan.slug}.kicad_sch`);
   const pcbPath = path.join(projectDir, `${plan.slug}.kicad_pcb`);
 
+  const isCustomCircuit =
+    plan.circuitKind === "custom_circuit" || !plan.parts.some((p) => p.role === "buck_ic");
+
   const titleBlock: KicadTitleBlock = {
     title: plan.title,
     date: new Date().toISOString().slice(0, 10),
     rev: plan.revision,
     company: "Maverick",
-    comment1:
-      plan.specs.inputVoltageMinV != null && plan.specs.inputVoltageMaxV != null
-        ? `Input: ${plan.specs.inputVoltageMinV}V - ${plan.specs.inputVoltageMaxV}V DC`
-        : plan.topology,
-    comment2:
-      plan.specs.outputVoltageV != null
-        ? `Output: ${plan.specs.outputVoltageV}V DC / ${plan.specs.outputCurrentA ?? 1}A`
-        : plan.specs.protectionSummary,
+    comment1: isCustomCircuit
+      ? plan.topology.slice(0, 68)
+      : plan.specs.inputVoltageMinV != null && plan.specs.inputVoltageMaxV != null
+      ? `Input: ${plan.specs.inputVoltageMinV}V - ${plan.specs.inputVoltageMaxV}V DC`
+      : plan.topology,
+    comment2: isCustomCircuit
+      ? (plan.specs.electricalSpecsSummary || plan.summary).slice(0, 68)
+      : plan.specs.outputVoltageV != null
+      ? `Output: ${plan.specs.outputVoltageV}V DC / ${plan.specs.outputCurrentA ?? 1}A`
+      : plan.specs.protectionSummary,
     comment3: `Package: ${plan.specs.packagePreference} | ${plan.specs.protectionSummary}`.slice(0, 68),
   };
+
+  if (isCustomCircuit) {
+    return buildUniversalKicadSchematicFromPlan(plan, stage, {
+      rootUuid,
+      sameProject: Boolean(sameProject),
+      existing,
+      projectDir,
+      proPath,
+      schPath,
+      pcbPath,
+      titleBlock,
+    });
+  }
 
   const parts: KicadPlacedPart[] = [];
   const wires: KicadWireSegment[] = [];
@@ -2406,6 +2730,290 @@ export function buildKicadFromDesignPlan(
   fs.writeFileSync(schPath, schContent, "utf8");
   if (!fs.existsSync(pcbPath)) {
     fs.writeFileSync(pcbPath, buildMinimalKicadPcb("A4"), "utf8");
+  }
+  saveActiveKicadProject(state);
+
+  const summary = `${stageLabel} for "${plan.title}".`;
+  return {
+    project: state,
+    artifact: projectStateToArtifact(state, summary),
+    summary,
+  };
+}
+
+/**
+ * Universal KiCad 8/9 Schematic Builder for ANY custom electronics circuit
+ * (ESP32/STM32, audio amps, motor H-bridges, relay boards, timers, op-amps, sensors, etc.).
+ * Places parts in clean left-to-right functional zones on exact 2.54mm grid and connects
+ * 100% of pins in `plan.nets` with exact wire stubs + KiCad net labels & GND power symbols.
+ */
+function buildUniversalKicadSchematicFromPlan(
+  plan: EngineeringDesignPlan,
+  stage: "frame" | "components" | "nets" | "full",
+  ctx: {
+    rootUuid: string;
+    sameProject: boolean;
+    existing: KicadProjectState | null;
+    projectDir: string;
+    proPath: string;
+    schPath: string;
+    pcbPath: string;
+    titleBlock: KicadTitleBlock;
+  }
+): { project: KicadProjectState; artifact: KicadArtifact; summary: string } {
+  const paper = plan.parts.length > 20 ? "A3" : "A4";
+  const parts: KicadPlacedPart[] = [];
+  const wires: KicadWireSegment[] = [];
+  const junctions: KicadJunctionItem[] = [];
+  const labels: KicadNetLabelItem[] = [];
+
+  const placeComponents = stage !== "frame";
+  const placeNets = stage === "nets" || stage === "full";
+
+  if (placeComponents) {
+    // Classify parts into 4 clean left-to-right functional zones
+    const zoneInput: typeof plan.parts = [];
+    const zoneCore: typeof plan.parts = [];
+    const zonePassives: typeof plan.parts = [];
+    const zoneOutput: typeof plan.parts = [];
+
+    for (const p of plan.parts) {
+      const ref = p.ref.toUpperCase();
+      const desc = `${p.name} ${p.purpose}`.toLowerCase();
+      if (
+        p.role === "input_conn" ||
+        p.role === "fuse" ||
+        p.role === "tvs" ||
+        p.role === "reverse_diode" ||
+        (ref.startsWith("J") && p.role !== "output_conn" && !/out|load|spk|motor|relay/i.test(desc))
+      ) {
+        zoneInput.push(p);
+      } else if (
+        p.role === "output_conn" ||
+        ref.startsWith("K") ||
+        (ref.startsWith("J") && /out|load|spk|motor|relay/i.test(desc))
+      ) {
+        zoneOutput.push(p);
+      } else if (ref.startsWith("U") || ref.startsWith("Q") || ref.startsWith("Y")) {
+        zoneCore.push(p);
+      } else {
+        zonePassives.push(p);
+      }
+    }
+
+    // Resolve unique libId when a custom IC/module has its own unique pinout
+    const libPinSignatures = new Map<string, string>();
+    const resolveUniqueLib = (p: (typeof plan.parts)[number]): { lib: string; pins?: DynamicPinSpec[] } => {
+      let lib = p.kicadSymbol || "Device:R";
+      const isSimpleBuiltIn =
+        lib === "Device:R" ||
+        lib === "Device:C" ||
+        lib === "Device:C_Polarized" ||
+        lib === "Device:L" ||
+        lib === "Device:L_H" ||
+        lib === "Device:Fuse" ||
+        lib === "Device:Fuse_H" ||
+        lib === "Device:D" ||
+        lib === "Device:D_Schottky" ||
+        lib === "Device:D_TVS" ||
+        lib === "Device:LED" ||
+        lib === "Device:Crystal" ||
+        lib === "Switch:SW_Push" ||
+        lib === "Mechanical:Heatsink" ||
+        lib === "Transistor_BJT:2N2222" ||
+        lib === "Transistor_FET:MOSFET_N" ||
+        lib === "Transistor_FET:MOSFET_P" ||
+        lib === "Relay:Relay_SPDT" ||
+        lib === "Regulator_Linear:L7805" ||
+        lib === "Regulator_Linear:AMS1117";
+
+      if (isSimpleBuiltIn) {
+        return { lib, pins: undefined };
+      }
+
+      const pins: DynamicPinSpec[] | undefined = p.pins && p.pins.length > 0 ? p.pins : undefined;
+      if (pins) {
+        const sig = pins.map((x) => `${x.num}:${x.name}:${x.side || ""}`).join("|");
+        const existingSig = libPinSignatures.get(lib);
+        if (existingSig && existingSig !== sig) {
+          lib = `Custom:${sanitizeEngineeringName(`${p.ref}_${p.value}`, p.ref)}`;
+        }
+        libPinSignatures.set(lib, sig);
+      }
+      return { lib, pins };
+    };
+
+    const placeZone = (
+      items: typeof plan.parts,
+      startX: number,
+      startY: number,
+      colSpacing: number,
+      maxY: number,
+      baseRowH: number
+    ) => {
+      let cx = snapGrid254(startX);
+      let cy = snapGrid254(startY);
+      for (const p of items) {
+        const { lib, pins } = resolveUniqueLib(p);
+        const estHalfH =
+          pins && pins.length > 2
+            ? computeDynamicBoxSymbolLayout(lib, pins).halfH
+            : lib === "Relay:Relay_SPDT"
+            ? 8.89
+            : 5.08;
+        const neededStep = snapGrid254(Math.max(baseRowH, estHalfH * 2 + 17.78));
+        if (cy + estHalfH > maxY && cy > startY) {
+          cy = snapGrid254(startY);
+          cx = snapGrid254(cx + colSpacing);
+        }
+        parts.push({
+          ref: p.ref,
+          value: p.value,
+          mpn: p.partNumber,
+          footprint: p.footprint,
+          lib,
+          x: roundMm(cx),
+          y: roundMm(cy),
+          rotation: 0,
+          notes: p.purpose,
+          pins,
+        });
+        cy = snapGrid254(cy + neededStep);
+      }
+      return cx;
+    };
+
+    const maxY = paper === "A3" ? 248.92 : 167.64;
+    const xAfterInput = placeZone(zoneInput, 35.56, 48.26, 33.02, maxY, 27.94);
+    const coreStartX = Math.max(91.44, xAfterInput + 45.72);
+    const xAfterCore = placeZone(zoneCore, coreStartX, 55.88, 55.88, maxY, 38.1);
+    const passiveStartX = Math.max(162.56, xAfterCore + 48.26);
+    const xAfterPassives = placeZone(zonePassives, passiveStartX, 48.26, 30.48, maxY, 25.4);
+    const outputStartX = Math.max(paper === "A3" ? 330.2 : 246.38, xAfterPassives + 38.1);
+    placeZone(zoneOutput, Math.min(paper === "A3" ? 381.0 : 264.16, outputStartX), 55.88, 35.56, maxY, 33.02);
+  }
+
+  if (placeNets && parts.length > 0) {
+    const partByRef = new Map<string, KicadPlacedPart>();
+    for (const p of parts) partByRef.set(p.ref.toUpperCase(), p);
+
+    let pwrIdx = 1;
+    const stubLen = 5.08;
+
+    for (const net of plan.nets) {
+      const isGnd = net.name.toUpperCase() === "GND";
+      for (const conn of net.connections) {
+        const part = partByRef.get(conn.ref.toUpperCase());
+        if (!part) continue;
+        const pos = getSymbolPinSheetPosition(part, conn.pin);
+        const local = getLocalPinCoords(part.lib, conn.pin, part.pins);
+        const angle = local.angle ?? 0;
+
+        // Outward stub direction from the pin tip (KiCad schematic Y grows downward!)
+        // Pin angle 0 = pin points right into body -> outward tip is LEFT (-x)
+        // Pin angle 180 = pin points left into body -> outward tip is RIGHT (+x)
+        // Pin angle 270 = pin points down into body (top pin) -> outward tip is UP (-y)
+        // Pin angle 90 = pin points up into body (bottom pin) -> outward tip is DOWN (+y)
+        let dx = -1;
+        let dy = 0;
+        if (angle === 180) {
+          dx = 1;
+          dy = 0;
+        } else if (angle === 270) {
+          dx = 0;
+          dy = -1;
+        } else if (angle === 90) {
+          dx = 0;
+          dy = 1;
+        }
+
+        const sx = roundMm(pos.x + dx * stubLen);
+        const sy = roundMm(pos.y + dy * stubLen);
+        wires.push({ x1: pos.x, y1: pos.y, x2: sx, y2: sy });
+
+        if (isGnd && dy > 0) {
+          // Place crisp KiCad power:GND symbol directly under downward pins
+          parts.push({
+            ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
+            value: "GND",
+            footprint: "",
+            lib: "power:GND",
+            x: sx,
+            y: sy,
+            rotation: 0,
+          });
+        } else if (isGnd) {
+          // Drop a short 2.54mm vertical leg and place power:GND
+          const gx = sx;
+          const gy = roundMm(sy + 2.54);
+          wires.push({ x1: sx, y1: sy, x2: gx, y2: gy });
+          parts.push({
+            ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
+            value: "GND",
+            footprint: "",
+            lib: "power:GND",
+            x: gx,
+            y: gy,
+            rotation: 0,
+          });
+        } else {
+          // Non-GND net: attach clean KiCad Net Label at stub endpoint
+          labels.push({ name: net.name, x: sx, y: sy });
+        }
+      }
+    }
+  }
+
+  const now = Date.now();
+  const realPartCount = parts.filter((p) => !p.ref.startsWith("#")).length;
+  const stageLabel =
+    stage === "frame"
+      ? `${paper} frame & title block created`
+      : stage === "components"
+      ? `Placed ${realPartCount} approved components onto ${paper} schematic`
+      : `Built complete wired KiCad schematic (${realPartCount} components, ${wires.length} wire stubs, ${plan.nets.length} nets)`;
+
+  const stepLog = [
+    ...(ctx.sameProject && ctx.existing && Array.isArray(ctx.existing.stepLog)
+      ? ctx.existing.stepLog
+      : []),
+    {
+      time: new Date(now).toLocaleTimeString("en-GB", { hour12: false }),
+      message: stageLabel,
+    },
+  ].slice(-24);
+
+  const state: KicadProjectState = {
+    id:
+      ctx.sameProject && ctx.existing
+        ? ctx.existing.id
+        : `kicad-proj-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    slug: plan.slug,
+    projectName: plan.projectName,
+    rootUuid: ctx.rootUuid,
+    projectDir: ctx.projectDir,
+    proPath: ctx.proPath,
+    schPath: ctx.schPath,
+    pcbPath: ctx.pcbPath,
+    paper,
+    titleBlock: ctx.titleBlock,
+    parts,
+    wires,
+    junctions,
+    labels,
+    stepLog,
+    planPdfPath: plan.pdfPath,
+    createdAt: ctx.sameProject && ctx.existing ? ctx.existing.createdAt : now,
+    updatedAt: now,
+  };
+
+  const schContent = renderKicadProjectSchematic(state);
+  if (!fs.existsSync(ctx.proPath)) {
+    fs.writeFileSync(ctx.proPath, buildMinimalKicadPro(plan.slug, ctx.rootUuid), "utf8");
+  }
+  fs.writeFileSync(ctx.schPath, schContent, "utf8");
+  if (!fs.existsSync(ctx.pcbPath)) {
+    fs.writeFileSync(ctx.pcbPath, buildMinimalKicadPcb(paper), "utf8");
   }
   saveActiveKicadProject(state);
 

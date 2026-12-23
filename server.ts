@@ -126,7 +126,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.6.0";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.6.1";
 const isProduction = process.env.NODE_ENV === "production";
 
 function checkStageConfirmationGate(
@@ -220,13 +220,14 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "create_design_plan",
-    description: "Phase 1A: creates initial 2-page Engineering Design Plan outline PDF. Pass ONLY parameters the user actually stated — NEVER guess missing pitch, heatsink, SMD/THT, or protection! Then ask unanswered questions.",
+    description: "Phase 1A: creates a custom 2-page Engineering Design Plan outline PDF for ANY circuit the user requests (ESP32/STM32, relay board, motor driver, audio amp, power supply, sensor, etc.). Pass ONLY parameters the user actually stated — NEVER guess missing pitch, heatsink, SMD/THT, or protection!",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        projectName: { type: Type.STRING },
+        projectName: { type: Type.STRING, description: "Exact name of the circuit the user requested." },
         title: { type: Type.STRING },
-        description: { type: Type.STRING },
+        description: { type: Type.STRING, description: "Detailed circuit function & requirements as stated by the user." },
+        electricalSpecsSummary: { type: Type.STRING, description: "Only if user explicitly stated supply rails, currents, channels, or electrical specs." },
         inputVoltageMinV: { type: Type.NUMBER },
         inputVoltageMaxV: { type: Type.NUMBER },
         outputVoltageV: { type: Type.NUMBER },
@@ -245,11 +246,12 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "update_design_plan",
-    description: "Phase 1B/1C: records user-confirmed parameters (SMD/THT, connector pitch, heatsink, protection, board constraints) and clears plan for build once all 6 parameters are confirmed.",
+    description: "Phase 1B/1C: records user-confirmed parameters (SMD/THT, connector pitch, heatsink, protection, board constraints, or circuit changes) and clears plan for build once all 6 parameters are confirmed.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         title: { type: Type.STRING },
+        electricalSpecsSummary: { type: Type.STRING },
         inputVoltageMinV: { type: Type.NUMBER },
         inputVoltageMaxV: { type: Type.NUMBER },
         outputVoltageV: { type: Type.NUMBER },
@@ -922,7 +924,7 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a calm, sharp British-style desktop engineering assistant operating Chrome, Excel, FreeCAD, KiCad, and the user's sandboxed Maverick workspace folder.",
   "Speak concisely in 1 to 3 clear natural sentences with no markdown, bullets, or symbols. Never claim an app is missing if a tool returned ok:true.",
   "ONE STEP PER USER TURN: In circuit and PCB design, execute ONLY ONE step per spoken user instruction, then briefly summarize what you did, ask the user to review or answer your question, and STOP silently to wait for their voice. Never chain multiple phases or stages in one turn.",
-  "ZERO ASSUMPTIONS IN PLANNING: Never guess missing parameters (connector pitch/type, SMD vs DIP/THT, built-in heatsink, protection circuitry, or board constraints). In Phase 1, create_design_plan lays out the initial outline, then ask only 2-3 unanswered parameter questions per turn via update_design_plan until clearedForBuild is true.",
+  "ZERO ASSUMPTIONS IN PLANNING: Design the EXACT circuit the user asks for (microcontroller, relay controller, audio amp, motor driver, sensor hub, power supply, etc. — never default to a buck converter unless asked). Never guess missing parameters (connector pitch/type, SMD vs DIP/THT, built-in heatsink, protection circuitry, or board constraints). In Phase 1, create_design_plan lays out the initial outline, then ask only 2-3 unanswered parameter questions per turn via update_design_plan until clearedForBuild is true.",
   "Electronics sequence: (1) Phase 1: create_design_plan outline -> hash out all unanswered parameters with update_design_plan -> approve & clear for build. (2) Phase 2: build_kicad_from_plan -> use update_kicad_project for edits -> ALWAYS run review_kicad_schematic (independent second-agent audit) before finishing the schematic. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic -> create_pcb_from_schematic (Stage 1: compact 2D square-aspect placement on black canvas) -> draw_pcb_outline (Stage 2: square corners, tight 2mm margin) -> analyze_pcb_planes (Stage 3A) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC; run_pcb_drc to fix faults) -> ask bottom silkscreen text, then update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6: 3D Viewer + auto-installed 3D models) -> export_pcb_manufacturing_package (Stage 7: PCBWay Gerbers ZIP & Excel BOM).",
   "Reverse & Corrections: the user can move in reverse at any time via revert_workflow_stage (plan, schematic, placement, outline, or polygons) to modify earlier work. For same-stage PCB fixes, call modify_pcb_board with explicit parameters; if noChangeDetected is returned, never pretend a change happened.",
   "Safety: only touch files inside the active Maverick workspace, and always call request_delete_file and wait for explicit 'yes' before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
@@ -3408,7 +3410,7 @@ async function createApp() {
 
                       if (call.name === "create_design_plan") {
                         const projectName = String(
-                          args.projectName ?? args.title ?? "DC to DC Converter 5V 1A"
+                          args.projectName ?? args.title ?? "Custom Electronics Board"
                         ).trim();
                         const rawHs = String(args.heatsinkRequirement || "").toLowerCase();
                         const heatsinkRequirement =
@@ -3430,6 +3432,9 @@ async function createApp() {
                           projectName,
                           title: args.title ? String(args.title) : undefined,
                           description: args.description ? String(args.description) : undefined,
+                          electricalSpecsSummary: args.electricalSpecsSummary
+                            ? String(args.electricalSpecsSummary)
+                            : undefined,
                           inputVoltageMinV:
                             args.inputVoltageMinV != null ? Number(args.inputVoltageMinV) : undefined,
                           inputVoltageMaxV:
@@ -3509,6 +3514,9 @@ async function createApp() {
                             : undefined;
                         const updated = await updateDesignPlan(ai, {
                           title: args.title ? String(args.title) : undefined,
+                          electricalSpecsSummary: args.electricalSpecsSummary
+                            ? String(args.electricalSpecsSummary)
+                            : undefined,
                           inputVoltageMinV:
                             args.inputVoltageMinV != null ? Number(args.inputVoltageMinV) : undefined,
                           inputVoltageMaxV:
