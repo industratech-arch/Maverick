@@ -22,13 +22,20 @@ export const STAGE_ADVANCING_TOOLS = new Set<string>([
 export const SAME_STAGE_ENGINEERING_TOOLS = new Set<string>([
   "update_design_plan",
   "update_kicad_project",
+  "review_kicad_schematic",
   "modify_pcb_board",
   "run_pcb_drc",
+]);
+
+export const STAGE_REVERTING_TOOLS = new Set<string>([
+  "revert_workflow_stage",
 ]);
 
 const STAGE_LABELS: Record<string, string> = {
   create_design_plan: "Phase 1 (Design Plan PDF)",
   build_kicad_from_plan: "Phase 2 (KiCad Schematic)",
+  review_kicad_schematic: "Phase 2B (Independent Schematic Review)",
+  revert_workflow_stage: "Reverse Phase/Stage Navigation",
   plan_pcb_from_schematic: "Phase 3 Planning Questions",
   create_pcb_from_schematic: "Stage 1 (Component Placement)",
   draw_pcb_outline: "Stage 2 (Board Outline)",
@@ -106,10 +113,23 @@ export class StageTurnBarrier {
   /**
    * Checks whether a tool call is allowed right now.
    * For any stage-advancing tool, strictly allows at most ONE execution per real spoken user turn.
+   * Reverse navigation (`revert_workflow_stage`) is ALWAYS allowed on user request and resets the lock to the target stage.
    */
   checkAndConsume(toolName: string, now = Date.now()): StageBarrierDecision {
+    if (STAGE_REVERTING_TOOLS.has(toolName)) {
+      // Reverting backward is always permitted so the user can move in reverse and modify any earlier phase,
+      // then locks until the user speaks again so Maverick doesn't immediately jump forward again!
+      this.stageLockActive = true;
+      this.lastStageTool = toolName;
+      this.lastStageCompletedAt = now;
+      this.turnCompletedSinceLock = false;
+      this.userSpeechSinceLock = "";
+      this.userTypedSinceLock = false;
+      return { allowed: true };
+    }
+
     if (SAME_STAGE_ENGINEERING_TOOLS.has(toolName)) {
-      // Same-stage edits consume the user's speech so Maverick cannot edit AND auto-advance in the same turn.
+      // Same-stage edits/reviews consume the user's speech so Maverick cannot edit AND auto-advance in the same turn.
       if (this.stageLockActive) {
         this.userSpeechSinceLock = "";
         this.userTypedSinceLock = false;
@@ -158,7 +178,11 @@ export class StageTurnBarrier {
 
   /** Refreshes the cooldown timestamp right when a stage tool finishes executing (e.g. after KiCad reloads). */
   markStageToolFinished(toolName: string, now = Date.now()): void {
-    if (STAGE_ADVANCING_TOOLS.has(toolName) || SAME_STAGE_ENGINEERING_TOOLS.has(toolName)) {
+    if (
+      STAGE_ADVANCING_TOOLS.has(toolName) ||
+      SAME_STAGE_ENGINEERING_TOOLS.has(toolName) ||
+      STAGE_REVERTING_TOOLS.has(toolName)
+    ) {
       this.lastStageCompletedAt = now;
       this.userSpeechSinceLock = "";
       this.userTypedSinceLock = false;

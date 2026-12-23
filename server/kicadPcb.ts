@@ -4,6 +4,12 @@ import path from "node:path";
 import type { EngineeringDesignPlan, PlanPartRole } from "./designPlan.ts";
 import type { KicadPlacedPart, KicadProjectState } from "./engineering.ts";
 import { getWorkspaceSubdir } from "./workspace.ts";
+import {
+  ensureBoard3dModelsInstalled,
+  getCachedInstalled3dModel,
+  type Board3dInstallReport,
+  type Footprint3dInput,
+} from "./kicad3dLibrary.ts";
 
 export type PcbBuildStage = "placement" | "outline" | "polygons" | "routed";
 export type PcbSizeMode = "compact" | "standard" | "custom";
@@ -435,6 +441,26 @@ function buildFootprintGeometry(
     fpLower.includes("to-220") ||
     fpLower.includes("do-201");
 
+  // 0. Heatsinks (built-in finned or TO-220 clip-on)
+  if (fpLower.includes("heatsink") || /^hs\d+/i.test(part.ref) || part.lib.startsWith("Mechanical:Heatsink")) {
+    const isTo220Hs = /to-?220|sk104|35x13/i.test(`${fp} ${part.value}`);
+    return {
+      footprintName:
+        fp ||
+        (isTo220Hs
+          ? "Heatsink:Heatsink_Fischer_SK104-STC-STIC_35x13mm_2xDrill2.5mm"
+          : "Heatsink:Heatsink_14x14mm_ThermalPad"),
+      bodyW: isTo220Hs ? 15.0 : 14.0,
+      bodyH: isTo220Hs ? 10.5 : 14.0,
+      pads: isTo220Hs
+        ? [
+            { num: "1", type: "thru_hole", shape: "circle", x: -5.0, y: 0, w: 3.2, h: 3.2, drill: 2.2 },
+            { num: "2", type: "thru_hole", shape: "circle", x: 5.0, y: 0, w: 3.2, h: 3.2, drill: 2.2 },
+          ]
+        : [{ num: "1", type: "smd", shape: "rect", x: 0, y: 0, w: 11.0, h: 11.0 }],
+    };
+  }
+
   if (
     role === "input_conn" ||
     role === "output_conn" ||
@@ -444,22 +470,37 @@ function buildFootprintGeometry(
     fpLower.includes("barreljack") ||
     part.lib.startsWith("Connector:")
   ) {
-    const connText = `${fp} ${part.value || ""} ${part.notes || ""} ${part.lib || ""}`.toLowerCase();
-    const pinMatch = connText.match(/1x0?(\d+)|\b(\d+)\s*[-]?\s*(?:pin|way|pos)\b|bornier-(\d+)/);
+    // CRITICAL BUG FIX: Trust EXPLICIT footprint string FIRST!
+    // Never let stale `part.notes` (e.g. "5.08mm screw terminal" from before replacement)
+    // override an explicit `PinHeader_1x02_P2.54mm` footprint!
+    const primaryText = `${fp} ${part.value || ""} ${part.lib || ""}`.toLowerCase();
+    const fallbackText = `${primaryText} ${part.notes || ""}`.toLowerCase();
+    const pinMatch =
+      primaryText.match(/1x0?(\d+)|\b(\d+)\s*[-]?\s*(?:pin|way|pos)\b|bornier-(\d+)/) ||
+      fallbackText.match(/1x0?(\d+)|\b(\d+)\s*[-]?\s*(?:pin|way|pos)\b|bornier-(\d+)/);
     const pinCount = Math.max(
       2,
-      Math.min(12, Number(pinMatch?.[1] || pinMatch?.[2] || pinMatch?.[3] || 2) || 2)
+      Math.min(16, Number(pinMatch?.[1] || pinMatch?.[2] || pinMatch?.[3] || 2) || 2)
     );
     const pinPad = String(pinCount).padStart(2, "0");
 
+    const explicitPinHeader =
+      fpLower.includes("pinheader") ||
+      fpLower.includes("pinsocket") ||
+      fpLower.includes("p2.54mm");
+    const explicitJst = fpLower.includes("jst");
+    const explicitBarrel = fpLower.includes("barreljack") || fpLower.includes("barrel");
+    const explicitTerminal = fpLower.includes("terminalblock") || fpLower.includes("bornier");
+
     // 1. Single-inline 2.54mm Pin Header (e.g. PinHeader_1x02_P2.54mm_Vertical)
     if (
-      (/\b(pin\s*header|pinheader|single\s*inline|inline\s*header|sil|header|2\.54)\b/.test(connText) ||
-        fpLower.includes("pinheader")) &&
-      !fpLower.includes("terminalblock") &&
-      !/\b(terminal\s*block|screw\s*terminal|bornier|phoenix|5\.08)\b/.test(connText)
+      explicitPinHeader ||
+      (!explicitTerminal &&
+        !explicitJst &&
+        !explicitBarrel &&
+        /\b(pin\s*header|pinheader|single\s*inline|inline\s*header|sil|header|2\.54)\b/.test(primaryText))
     ) {
-      const orient = /\b(horizontal|right\s*angle|angled)\b/.test(connText) ? "Horizontal" : "Vertical";
+      const orient = /\b(horizontal|right\s*angle|angled)\b/.test(primaryText) ? "Horizontal" : "Vertical";
       const pitch = 2.54;
       const pads: PcbFootprintPad[] = [];
       for (let i = 0; i < pinCount; i++) {
@@ -485,8 +526,8 @@ function buildFootprintGeometry(
     }
 
     // 2. JST XH (2.50mm) or JST PH (2.00mm)
-    if (/\bjst\b|\bxh\b|\bph\b/.test(connText)) {
-      const isPh = /\bph\b|2\.00?mm/.test(connText);
+    if (explicitJst || (!explicitTerminal && !explicitBarrel && /\bjst\b|\bxh\b|\bph\b/.test(primaryText))) {
+      const isPh = /\bph\b|2\.00?mm/.test(primaryText);
       const pitch = isPh ? 2.0 : 2.5;
       const pads: PcbFootprintPad[] = [];
       for (let i = 0; i < pinCount; i++) {
@@ -515,7 +556,7 @@ function buildFootprintGeometry(
     }
 
     // 3. Barrel Jack
-    if (/\bbarrel\b/.test(connText)) {
+    if (explicitBarrel || (!explicitTerminal && /\bbarrel\b/.test(primaryText))) {
       return {
         footprintName: fp || "Connector_BarrelJack:BarrelJack_Horizontal",
         bodyW: 9.0,
@@ -528,8 +569,8 @@ function buildFootprintGeometry(
     }
 
     // 4. Compact 3.50mm / 3.81mm Terminal Block
-    if (/\b3\.5\b|\b3\.81\b/.test(connText)) {
-      const pitch = /\b3\.81\b/.test(connText) ? 3.81 : 3.5;
+    if (/\b3\.5\b|\b3\.81\b|p3\.50mm|p3\.81mm/.test(primaryText)) {
+      const pitch = /\b3\.81\b/.test(primaryText) ? 3.81 : 3.5;
       const pads: PcbFootprintPad[] = [];
       for (let i = 0; i < pinCount; i++) {
         pads.push({
@@ -571,6 +612,78 @@ function buildFootprintGeometry(
       footprintName: fp || `TerminalBlock:TerminalBlock_bornier-${pinCount}_P5.08mm`,
       bodyW: 7.6,
       bodyH: rMm(pinCount * pitch),
+      pads,
+    };
+  }
+
+  // Complex multi-pin IC packages (LQFP/QFP/QFN/DIP) for larger multi-component boards
+  if (fpLower.includes("lqfp") || fpLower.includes("tqfp") || fpLower.includes("qfn")) {
+    const pinM = fpLower.match(/(?:lqfp|tqfp|qfn)-(\d+)/);
+    const totalPins = Math.max(16, Math.min(64, Number(pinM?.[1] || 32) || 32));
+    const perSide = Math.max(4, Math.floor(totalPins / 4));
+    const pitch = totalPins >= 48 ? 0.5 : 0.8;
+    const sideLen = rMm(Math.max(5.0, perSide * pitch + 2.0));
+    const padEdge = rMm(sideLen / 2 + 0.6);
+    const pads: PcbFootprintPad[] = [];
+    let pNum = 1;
+    // Left side (top to bottom)
+    for (let i = 0; i < perSide; i++) {
+      pads.push({ num: String(pNum++), type: "smd", shape: "roundrect", x: -padEdge, y: rMm((i - (perSide - 1) / 2) * pitch), w: 1.2, h: Math.max(0.28, pitch * 0.55) });
+    }
+    // Bottom side (left to right)
+    for (let i = 0; i < perSide; i++) {
+      pads.push({ num: String(pNum++), type: "smd", shape: "roundrect", x: rMm((i - (perSide - 1) / 2) * pitch), y: padEdge, w: Math.max(0.28, pitch * 0.55), h: 1.2 });
+    }
+    // Right side (bottom to top)
+    for (let i = 0; i < perSide; i++) {
+      pads.push({ num: String(pNum++), type: "smd", shape: "roundrect", x: padEdge, y: rMm(((perSide - 1) / 2 - i) * pitch), w: 1.2, h: Math.max(0.28, pitch * 0.55) });
+    }
+    // Top side (right to left)
+    for (let i = 0; i < perSide; i++) {
+      pads.push({ num: String(pNum++), type: "smd", shape: "roundrect", x: rMm(((perSide - 1) / 2 - i) * pitch), y: -padEdge, w: Math.max(0.28, pitch * 0.55), h: 1.2 });
+    }
+    return {
+      footprintName: fp,
+      bodyW: rMm(sideLen + 2.2),
+      bodyH: rMm(sideLen + 2.2),
+      pads,
+    };
+  }
+
+  if (fpLower.includes("dip-")) {
+    const pinM = fpLower.match(/dip-(\d+)/);
+    const totalPins = Math.max(4, Math.min(40, Number(pinM?.[1] || 8) || 8));
+    const perSide = Math.ceil(totalPins / 2);
+    const rowSpan = totalPins >= 24 ? 15.24 : 7.62;
+    const pads: PcbFootprintPad[] = [];
+    for (let i = 0; i < perSide; i++) {
+      pads.push({
+        num: String(i + 1),
+        type: "thru_hole",
+        shape: i === 0 ? "rect" : "circle",
+        x: rMm(-rowSpan / 2),
+        y: rMm((i - (perSide - 1) / 2) * 2.54),
+        w: 1.6,
+        h: 1.6,
+        drill: 0.85,
+      });
+    }
+    for (let i = 0; i < perSide; i++) {
+      pads.push({
+        num: String(totalPins - i),
+        type: "thru_hole",
+        shape: "circle",
+        x: rMm(rowSpan / 2),
+        y: rMm((i - (perSide - 1) / 2) * 2.54),
+        w: 1.6,
+        h: 1.6,
+        drill: 0.85,
+      });
+    }
+    return {
+      footprintName: fp,
+      bodyW: rMm(rowSpan + 2.2),
+      bodyH: rMm(perSide * 2.54 + 1.0),
       pads,
     };
   }
@@ -1302,12 +1415,184 @@ function placeComponentsOpenPlaneAndFitBoard(
     if (role === "led_resistor") return { x: 55, y: 5.5, rot: 0, side: "F.Cu" };
     if (role === "status_led") return { x: 60, y: 5.5, rot: 0, side: "F.Cu" };
 
+    // Wrap extra/generic components into a compact 2D cluster grid (never a single long horizontal line!)
+    const col = extraIdx % 3;
+    const row = Math.floor(extraIdx / 3);
     return {
-      x: 20 + (extraIdx % 4) * 9,
-      y: 26,
+      x: 18 + col * 14,
+      y: 28 + row * 12,
       rot: 0,
       side: "F.Cu",
     };
+  };
+
+  /**
+   * Compact 2D Square-Aspect Netlist-Aware Packing Engine (scales cleanly from 15 to 200+ components!).
+   * Groups components by netlist connectivity, anchors connectors on opposite edges, and packs all
+   * internal ICs & passives into wrapped 2D shelves targeting a ~1.15:1 square aspect ratio —
+   * NEVER laying out 100 components into a 300mm horizontal line!
+   */
+  const packComponentsSquare2D = (fps: PcbPlacedFootprint[], gapMm: number) => {
+    const isConnFp = (f: PcbPlacedFootprint) =>
+      f.role === "input_conn" ||
+      f.role === "output_conn" ||
+      /^J\d+/i.test(f.ref) ||
+      f.footprintName.toLowerCase().includes("connector") ||
+      f.footprintName.toLowerCase().includes("terminalblock");
+
+    const leftConns: PcbPlacedFootprint[] = [];
+    const rightConns: PcbPlacedFootprint[] = [];
+    const interior: PcbPlacedFootprint[] = [];
+
+    let connIdx = 0;
+    for (const f of fps) {
+      if (f.role === "input_conn") {
+        leftConns.push(f);
+      } else if (f.role === "output_conn") {
+        rightConns.push(f);
+      } else if (isConnFp(f)) {
+        if (connIdx % 2 === 0) leftConns.push(f);
+        else rightConns.push(f);
+        connIdx++;
+      } else {
+        interior.push(f);
+      }
+    }
+
+    // Build netlist adjacency graph (excluding global GND to keep functional clusters tight)
+    const netToRefs = new Map<string, string[]>();
+    for (const f of interior) {
+      const seenNets = new Set<string>();
+      for (const pad of f.pads) {
+        const net = (pad.netName || "").trim();
+        if (!net || /^gnd$/i.test(net) || seenNets.has(net)) continue;
+        seenNets.add(net);
+        const list = netToRefs.get(net) || [];
+        list.push(f.ref);
+        netToRefs.set(net, list);
+      }
+    }
+    const adj = new Map<string, Set<string>>();
+    for (const refs of netToRefs.values()) {
+      if (refs.length > 12) continue; // skip global broadcast rails
+      for (let i = 0; i < refs.length; i++) {
+        for (let j = i + 1; j < refs.length; j++) {
+          if (!adj.has(refs[i])) adj.set(refs[i], new Set());
+          if (!adj.has(refs[j])) adj.set(refs[j], new Set());
+          adj.get(refs[i])!.add(refs[j]);
+          adj.get(refs[j])!.add(refs[i]);
+        }
+      }
+    }
+
+    // Sort interior by area descending (anchors like ICs/Inductors/Heatsinks first),
+    // then BFS-cluster each anchor's directly-connected passives immediately adjacent to it!
+    const byRef = new Map(interior.map((f) => [f.ref, f]));
+    const sortedSeeds = [...interior].sort(
+      (a, b) => b.bodyW * b.bodyH - a.bodyW * a.bodyH
+    );
+    const ordered: PcbPlacedFootprint[] = [];
+    const visited = new Set<string>();
+    for (const seed of sortedSeeds) {
+      if (visited.has(seed.ref)) continue;
+      const queue: PcbPlacedFootprint[] = [seed];
+      visited.add(seed.ref);
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        ordered.push(curr);
+        const neighbors = [...(adj.get(curr.ref) || [])]
+          .map((r) => byRef.get(r))
+          .filter((x): x is PcbPlacedFootprint => Boolean(x && !visited.has(x.ref)))
+          .sort((a, b) => b.bodyW * b.bodyH - a.bodyW * a.bodyH);
+        for (const nb of neighbors) {
+          visited.add(nb.ref);
+          queue.push(nb);
+        }
+      }
+    }
+
+    // Compute exact square-aspect target interior width from total courtyard area
+    const padCell = gapMm + 1.4;
+    let totalArea = 0;
+    let maxSingleW = 0;
+    for (const f of ordered) {
+      const cw = f.bodyW + padCell;
+      const ch = f.bodyH + padCell;
+      totalArea += cw * ch;
+      if (cw > maxSingleW) maxSingleW = cw;
+    }
+    const targetAspect = 1.15; // compact square-ish form factor
+    const targetInteriorW = Math.max(
+      maxSingleW + 4,
+      Math.sqrt(totalArea * 1.18 * targetAspect)
+    );
+
+    // 2D Shelf / Row Packer (wraps strictly to new Y rows so aspect ratio stays ~square!)
+    let curX = 0;
+    let curY = 0;
+    let rowMaxH = 0;
+    let actualMaxX = 0;
+    const rows: Array<{ items: PcbPlacedFootprint[]; width: number; yMid: number }> = [];
+    let currentRowItems: PcbPlacedFootprint[] = [];
+
+    const flushRow = () => {
+      if (currentRowItems.length === 0) return;
+      const yMid = curY + rowMaxH / 2;
+      for (const item of currentRowItems) {
+        item.y = rMm(yMid);
+      }
+      rows.push({ items: currentRowItems, width: curX, yMid });
+      if (curX > actualMaxX) actualMaxX = curX;
+      curY += rowMaxH + gapMm + 1.1;
+      curX = 0;
+      rowMaxH = 0;
+      currentRowItems = [];
+    };
+
+    for (const f of ordered) {
+      const cw = f.bodyW + padCell;
+      const ch = f.bodyH + padCell;
+      if (currentRowItems.length > 0 && curX + cw > targetInteriorW) {
+        flushRow();
+      }
+      f.x = rMm(curX + cw / 2);
+      currentRowItems.push(f);
+      curX += cw;
+      if (ch > rowMaxH) rowMaxH = ch;
+    }
+    flushRow();
+
+    // Center each row horizontally inside actualMaxX for balanced space utilization
+    for (const row of rows) {
+      const shift = (actualMaxX - row.width) / 2;
+      if (shift > 0.5) {
+        for (const item of row.items) {
+          item.x = rMm(item.x + shift);
+        }
+      }
+    }
+
+    const totalH = Math.max(16, curY - (gapMm + 1.1));
+
+    // Place left-edge connectors evenly along X < 0 and right-edge connectors along X > actualMaxX
+    if (leftConns.length > 0) {
+      const maxLw = Math.max(...leftConns.map((c) => c.bodyW));
+      const lx = rMm(-maxLw / 2 - gapMm - 1.6);
+      const stepY = totalH / (leftConns.length + 1);
+      leftConns.forEach((c, idx) => {
+        c.x = lx;
+        c.y = rMm(stepY * (idx + 1));
+      });
+    }
+    if (rightConns.length > 0) {
+      const maxRw = Math.max(...rightConns.map((c) => c.bodyW));
+      const rx = rMm(actualMaxX + maxRw / 2 + gapMm + 1.6);
+      const stepY = totalH / (rightConns.length + 1);
+      rightConns.forEach((c, idx) => {
+        c.x = rx;
+        c.y = rMm(stepY * (idx + 1));
+      });
+    }
   };
 
   const footprints: PcbPlacedFootprint[] = [];
@@ -1316,11 +1601,15 @@ function placeComponentsOpenPlaneAndFitBoard(
   const userLockedRefs = new Set<string>();
 
   let extraIdx = 0;
+  let genericCount = 0;
   for (const part of realParts) {
     const role = inferRoleForPart(part, plan);
     const geom = buildFootprintGeometry(part, role);
     const def = clusterDefaults(role, extraIdx);
-    if (role === "generic") extraIdx++;
+    if (role === "generic") {
+      extraIdx++;
+      genericCount++;
+    }
 
     const ov = overrides[part.ref.toUpperCase()] || overrides[part.ref];
     let x = def.x;
@@ -1384,6 +1673,16 @@ function placeComponentsOpenPlaneAndFitBoard(
   // Are ALL (or almost all) footprints positioned in absolute world KiCad coordinates (synced from disk / user layout)?
   const hasExactWorldLayout = userExactRefs.size > 0;
 
+  // For complex / multi-component boards (>15 parts or >=4 generic/non-buck parts),
+  // use the 2D Square-Aspect Netlist-Aware Packer instead of buck-only presets so 100 components pack into a tight square!
+  const useSquare2DPacker =
+    !hasExactWorldLayout &&
+    userLockedRefs.size === 0 &&
+    (footprints.length > 15 || genericCount >= 4);
+  if (useSquare2DPacker) {
+    packComponentsSquare2D(footprints, spacing);
+  }
+
   // If mixed (e.g. a brand-new schematic component added after user dragged existing parts),
   // anchor non-exact footprints relative to the user's canvas centroid so they land nearby!
   if (hasExactWorldLayout && userExactRefs.size < footprints.length) {
@@ -1410,8 +1709,25 @@ function placeComponentsOpenPlaneAndFitBoard(
 
   // OPEN-PLANE pairwise courtyard separation ONLY for auto-placed (non-userExact) components!
   // User-positioned components (from KiCad mouse drags or explicit voice placement) are NEVER silently moved!
-  for (let iter = 0; iter < 80; iter++) {
+  const maxSepIters = footprints.length > 30 ? 120 : 80;
+  for (let iter = 0; iter < maxSepIters; iter++) {
     let anyMoved = false;
+    // Track live span to keep aspect ratio balanced (square-ish, never stretched into a long strip!)
+    let spanMinX = Infinity;
+    let spanMaxX = -Infinity;
+    let spanMinY = Infinity;
+    let spanMaxY = -Infinity;
+    if (useSquare2DPacker) {
+      for (const f of footprints) {
+        if (f.x < spanMinX) spanMinX = f.x;
+        if (f.x > spanMaxX) spanMaxX = f.x;
+        if (f.y < spanMinY) spanMinY = f.y;
+        if (f.y > spanMaxY) spanMaxY = f.y;
+      }
+    }
+    const tooWide = useSquare2DPacker && spanMaxX - spanMinX > (spanMaxY - spanMinY) * 1.35;
+    const tooTall = useSquare2DPacker && spanMaxY - spanMinY > (spanMaxX - spanMinX) * 1.35;
+
     for (let i = 0; i < footprints.length; i++) {
       for (let j = i + 1; j < footprints.length; j++) {
         const a = footprints[i];
@@ -1431,7 +1747,9 @@ function placeComponentsOpenPlaneAndFitBoard(
         if (overlapX > 0 && overlapY > 0) {
           const aLocked = aExact || userLockedRefs.has(a.ref.toUpperCase());
           const bLocked = bExact || userLockedRefs.has(b.ref.toUpperCase());
-          const pushH = overlapX <= overlapY;
+          let pushH = overlapX <= overlapY;
+          if (tooWide && overlapY < overlapX * 1.6) pushH = false;
+          else if (tooTall && overlapX < overlapY * 1.6) pushH = true;
           const amount = (pushH ? overlapX : overlapY) + 0.2;
           const dir = pushH ? (a.x <= b.x ? -1 : 1) : a.y <= b.y ? -1 : 1;
 
@@ -3617,12 +3935,14 @@ function listLocal3dShapesDir(baseDir: string, libFolder: string): string[] {
   }
 }
 
-function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
+function resolveStock3dCandidateForFootprint(fp: Footprint3dInput): {
+  existsOnDisk: boolean;
   modelPath: string;
   offsetX: number;
   offsetY: number;
   offsetZ: number;
   rotateZ: number;
+  relCandidates: string[];
 } | null {
   if (fp.role === "mounting_hole") return null;
   const colonIdx = fp.footprintName.indexOf(":");
@@ -3634,8 +3954,6 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
   const fpLower = fp.footprintName.toLowerCase();
   const padCount = Math.max(1, fp.pads.length);
 
-  // Determine EXACT KiCad 3D alignment (KiCad applies Rotate FIRST around model origin, then Offset in 3D +X=right, +Y=PCB-up, +Z=up).
-  // Positive rotateZ = CCW looking down from +Z; negative rotateZ = CW looking down from +Z.
   let offsetX = 0;
   let offsetY = 0;
   let offsetZ = 0;
@@ -3648,8 +3966,12 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
     relCandidates.push(`${lib}.3dshapes/${name}.step`, `${lib}.3dshapes/${name}.wrl`);
   }
 
-  // 1. Single-inline 2.54mm Pin Headers (our pads are centered along Y, KiCad 3D model has Pin 1 at (0,0) going along +Y_pcb / -Y_3d)
-  if (fpLower.includes("pinheader")) {
+  if (fpLower.includes("heatsink") || /^hs\d+/i.test(fp.ref)) {
+    fuzzySearchLibs.push({
+      libFolder: "Heatsink.3dshapes",
+      patterns: [/SK104/i, /Heatsink_/i],
+    });
+  } else if (fpLower.includes("pinheader")) {
     const nMatch = name.match(/1x0?(\d+)/i);
     const nPins = Math.max(1, Number(nMatch?.[1] || padCount) || 2);
     const nPad = String(nPins).padStart(2, "0");
@@ -3695,15 +4017,12 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
     const is35 = /3\.5|3\.81/.test(name);
     const pitch = /3\.81/.test(name) ? 3.81 : is35 ? 3.5 : 5.08;
     const nPad = String(padCount).padStart(2, "0");
-    // KiCad TerminalBlock 3D models have Pin 1 at (0,0) and Pin 2 at (+pitch, 0) along +X;
-    // rotateZ = -90 (CW) aligns +X -> +Y_pcb (-Y_3d), then offsetY = +((N-1)/2)*pitch centers pins on our pads!
     offsetY = rMm(((padCount - 1) / 2) * pitch);
     rotateZ = -90;
     if (is35) {
       relCandidates.push(
         `TerminalBlock_Phoenix.3dshapes/TerminalBlock_Phoenix_MC-1,5-${padCount}-G-3.5_1x${nPad}_P3.50mm_Horizontal.step`,
-        `TerminalBlock_Phoenix.3dshapes/TerminalBlock_Phoenix_MC-1,5-${padCount}-G-3.5_1x${nPad}_P3.50mm_Horizontal.wrl`,
-        `TerminalBlock_Phoenix.3dshapes/TerminalBlock_Phoenix_MKDS-1,5-${padCount}_1x${nPad}_P5.00mm_Horizontal.step`
+        `TerminalBlock_Phoenix.3dshapes/TerminalBlock_Phoenix_MC-1,5-${padCount}-G-3.5_1x${nPad}_P3.50mm_Horizontal.wrl`
       );
     } else {
       relCandidates.push(
@@ -3724,7 +4043,6 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
       }
     );
   } else if (fp.role === "inductor" || fpLower.includes("inductor_")) {
-    // Our inductor pads are horizontal along X (-4.5, +4.5) matching KiCad Inductor_SMD & Inductor_THT orientation
     const isTht = fpLower.includes("_tht");
     if (isTht) {
       offsetX = -2.5;
@@ -3748,9 +4066,7 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
         "Inductor_SMD.3dshapes/L_12x12mm_H8mm.wrl",
         "Inductor_SMD.3dshapes/L_Bourns_SRR1260.step",
         "Inductor_SMD.3dshapes/L_Bourns_SRR1260.wrl",
-        "Inductor_SMD.3dshapes/L_Bourns_SRR1210A.step",
-        "Inductor_SMD.3dshapes/L_Wuerth_WE-PD-1260.step",
-        "Inductor_SMD.3dshapes/L_Wuerth_WE-PD-1280.step"
+        "Inductor_SMD.3dshapes/L_Wuerth_WE-PD-1260.step"
       );
       fuzzySearchLibs.push({
         libFolder: "Inductor_SMD.3dshapes",
@@ -3758,27 +4074,20 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
       });
     }
   } else if (fp.role === "fuse" || fpLower.includes("fuse")) {
-    // Our SMD fuse pads are horizontal along X (-2.0, +2.0) -> rotateZ = 0!
     const isTht = fpLower.includes("radial") || fpLower.includes("_tht");
     if (isTht) {
       offsetX = -2.5;
       rotateZ = 0;
       relCandidates.push(
         "Fuse.3dshapes/Fuse_Littelfuse-LVR100.step",
-        "Fuse.3dshapes/Fuse_Littelfuse-LVR100.wrl",
-        "Capacitor_THT.3dshapes/C_Disc_D7.5mm_W4.4mm_P5.00mm.step"
+        "Fuse.3dshapes/Fuse_Littelfuse-LVR100.wrl"
       );
-      fuzzySearchLibs.push({
-        libFolder: "Fuse.3dshapes",
-        patterns: [/Radial|P5\.0|LVR/i, /Fuse_/i],
-      });
+      fuzzySearchLibs.push({ libFolder: "Fuse.3dshapes", patterns: [/Radial|P5\.0|LVR/i, /Fuse_/i] });
     } else {
       rotateZ = 0;
-      // KiCad 8/9 often ships Fuse_1812 or equivalent 1812 SMD body in Resistor_SMD / Capacitor_SMD!
       relCandidates.push(
         "Fuse.3dshapes/Fuse_1812_4532Metric.step",
         "Fuse.3dshapes/Fuse_1812_4532Metric.wrl",
-        "Fuse.3dshapes/Fuse_1206_3216Metric.step",
         "Resistor_SMD.3dshapes/R_1812_4532Metric.step",
         "Resistor_SMD.3dshapes/R_1812_4532Metric.wrl",
         "Capacitor_SMD.3dshapes/C_1812_4532Metric.step",
@@ -3789,27 +4098,17 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
         { libFolder: "Resistor_SMD.3dshapes", patterns: [/R_1812_4532Metric/i] }
       );
     }
-  } else if (
-    fp.role === "tvs" ||
-    fp.role === "diode_catch" ||
-    fpLower.includes("diode_")
-  ) {
+  } else if (fp.role === "tvs" || fp.role === "diode_catch" || fpLower.includes("diode_")) {
     const isTht = fpLower.includes("_tht");
     if (isTht) {
       offsetY = 4.5;
       rotateZ = -90;
       relCandidates.push(
         "Diode_THT.3dshapes/D_DO-201AD_P12.70mm_Horizontal.step",
-        "Diode_THT.3dshapes/D_DO-201AD_P12.70mm_Horizontal.wrl",
-        "Diode_THT.3dshapes/D_DO-201AD_P15.24mm_Horizontal.step"
+        "Diode_THT.3dshapes/D_DO-201AD_P12.70mm_Horizontal.wrl"
       );
-      fuzzySearchLibs.push({
-        libFolder: "Diode_THT.3dshapes",
-        patterns: [/DO-201AD/i, /DO-41/i],
-      });
+      fuzzySearchLibs.push({ libFolder: "Diode_THT.3dshapes", patterns: [/DO-201AD/i, /DO-41/i] });
     } else {
-      // Our SMD diodes have Pin 1 (K) at (0, -3.2) and Pin 2 (A) at (0, +3.2) — VERTICAL!
-      // KiCad Diode_SMD models are HORIZONTAL with Pin 1 (K) at -X -> rotateZ = -90 (CW) puts K at +Y_3d (-Y_pcb = top)!
       rotateZ = -90;
       relCandidates.push(
         `Diode_SMD.3dshapes/${name}.step`,
@@ -3818,8 +4117,7 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
         "Diode_SMD.3dshapes/D_SMC.wrl",
         "Diode_SMD.3dshapes/D_SMB.step",
         "Diode_SMD.3dshapes/D_SMB.wrl",
-        "Diode_SMD.3dshapes/D_SMA.step",
-        "Diode_SMD.3dshapes/D_SMA.wrl"
+        "Diode_SMD.3dshapes/D_SMA.step"
       );
       fuzzySearchLibs.push({
         libFolder: "Diode_SMD.3dshapes",
@@ -3830,8 +4128,6 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
     const isTht = fpLower.includes("_tht") || fpLower.includes("radial");
     if (isTht) {
       const pitch = /3\.50/.test(name) ? 3.5 : 2.5;
-      // KiCad CP_Radial THT has Pin 1 at (0,0) and Pin 2 at (+pitch, 0) along +X;
-      // rotateZ = -90 aligns +X -> +Y_pcb, then offsetY = +pitch/2 centers both leads!
       offsetY = rMm(pitch / 2);
       rotateZ = -90;
       relCandidates.push(
@@ -3845,8 +4141,6 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
         patterns: [/CP_Radial_D8\.0mm_P3\.50mm/i, /CP_Radial_D6\.3mm_P2\.50mm/i, /CP_Radial_D/i],
       });
     } else {
-      // Our SMD electrolytic caps have Pin 1 (+) at (0, -padOff) and Pin 2 (-) at (0, +padOff) — VERTICAL!
-      // KiCad CP_Elec models are HORIZONTAL with Pin 1 at -X -> rotateZ = -90 (CW) aligns + at top!
       rotateZ = -90;
       if (/8x10/i.test(name)) {
         relCandidates.push(
@@ -3855,80 +4149,47 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
           "Capacitor_SMD.3dshapes/CP_Elec_8x10.step",
           "Capacitor_SMD.3dshapes/CP_Elec_8x10.wrl"
         );
-        fuzzySearchLibs.push({
-          libFolder: "Capacitor_SMD.3dshapes",
-          patterns: [/CP_Elec_8x10/i, /CP_Elec_8x/i],
-        });
+        fuzzySearchLibs.push({ libFolder: "Capacitor_SMD.3dshapes", patterns: [/CP_Elec_8x10/i, /CP_Elec_8x/i] });
       } else {
         relCandidates.push(
           "Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.step",
-          "Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.wrl",
-          "Capacitor_SMD.3dshapes/CP_Elec_6.3x5.8.step"
+          "Capacitor_SMD.3dshapes/CP_Elec_6.3x7.7.wrl"
         );
-        fuzzySearchLibs.push({
-          libFolder: "Capacitor_SMD.3dshapes",
-          patterns: [/CP_Elec_6\.3x7\.7/i, /CP_Elec_6\.3x/i],
-        });
+        fuzzySearchLibs.push({ libFolder: "Capacitor_SMD.3dshapes", patterns: [/CP_Elec_6\.3x7\.7/i, /CP_Elec_6\.3x/i] });
       }
     }
   } else if (fp.role === "status_led" || fpLower.includes("led_")) {
     const isTht = fpLower.includes("_tht");
     if (isTht) {
-      // Pin 2 (A) at (0, -1.27), Pin 1 (K) at (0, +1.27); KiCad LED_D3.0mm has K at (0,0), A at (+2.54,0)
       offsetY = -1.27;
       rotateZ = 90;
-      relCandidates.push(
-        "LED_THT.3dshapes/LED_D3.0mm.step",
-        "LED_THT.3dshapes/LED_D3.0mm.wrl"
-      );
+      relCandidates.push("LED_THT.3dshapes/LED_D3.0mm.step", "LED_THT.3dshapes/LED_D3.0mm.wrl");
       fuzzySearchLibs.push({ libFolder: "LED_THT.3dshapes", patterns: [/LED_D3\.0mm/i, /LED_D5\.0mm/i] });
     } else {
-      // Our LED_0805 has Pin 2 (A) at (0, -1.0) and Pin 1 (K) at (0, +1.0);
-      // KiCad LED_0805_2012Metric has K at -X, A at +X -> rotateZ = +90 (CCW) puts K at -Y_3d (+Y_pcb bottom)!
       rotateZ = 90;
-      relCandidates.push(
-        "LED_SMD.3dshapes/LED_0805_2012Metric.step",
-        "LED_SMD.3dshapes/LED_0805_2012Metric.wrl"
-      );
+      relCandidates.push("LED_SMD.3dshapes/LED_0805_2012Metric.step", "LED_SMD.3dshapes/LED_0805_2012Metric.wrl");
       fuzzySearchLibs.push({ libFolder: "LED_SMD.3dshapes", patterns: [/LED_0805_2012Metric/i, /LED_0805/i] });
     }
   } else if (fp.role === "buck_ic" || fpLower.includes("to-263") || fpLower.includes("to-220") || fpLower.includes("soic") || fpLower.includes("sot-23")) {
     if (fpLower.includes("to-263")) {
-      // Our TO-263-5 has 5 leads at +Y_pcb (bottom) and tab at -Y_pcb (top);
-      // KiCad TO-263-5_TabPin3 has leads at -X and tab at +X -> rotateZ = +90 (CCW) puts leads at bottom & tab at top!
       rotateZ = 90;
-      relCandidates.push(
-        "Package_TO_SOT_SMD.3dshapes/TO-263-5_TabPin3.step",
-        "Package_TO_SOT_SMD.3dshapes/TO-263-5_TabPin3.wrl"
-      );
+      relCandidates.push("Package_TO_SOT_SMD.3dshapes/TO-263-5_TabPin3.step", "Package_TO_SOT_SMD.3dshapes/TO-263-5_TabPin3.wrl");
       fuzzySearchLibs.push({ libFolder: "Package_TO_SOT_SMD.3dshapes", patterns: [/TO-263-5/i] });
     } else if (fpLower.includes("to-220")) {
-      // KiCad TO-220-3_Vertical has Pin 1 at (0,0), Pin 2 at (+2.54,0), Pin 3 at (+5.08,0)
       offsetX = -2.54;
       rotateZ = 0;
-      relCandidates.push(
-        "Package_TO_SOT_THT.3dshapes/TO-220-3_Vertical.step",
-        "Package_TO_SOT_THT.3dshapes/TO-220-3_Vertical.wrl"
-      );
+      relCandidates.push("Package_TO_SOT_THT.3dshapes/TO-220-3_Vertical.step", "Package_TO_SOT_THT.3dshapes/TO-220-3_Vertical.wrl");
       fuzzySearchLibs.push({ libFolder: "Package_TO_SOT_THT.3dshapes", patterns: [/TO-220-3_Vertical/i] });
     } else if (fpLower.includes("sot-23-6")) {
       rotateZ = 0;
-      relCandidates.push(
-        "Package_TO_SOT_SMD.3dshapes/SOT-23-6.step",
-        "Package_TO_SOT_SMD.3dshapes/SOT-23-6.wrl"
-      );
+      relCandidates.push("Package_TO_SOT_SMD.3dshapes/SOT-23-6.step", "Package_TO_SOT_SMD.3dshapes/SOT-23-6.wrl");
       fuzzySearchLibs.push({ libFolder: "Package_TO_SOT_SMD.3dshapes", patterns: [/SOT-23-6\./i] });
     } else {
-      // SOIC-8: our pins are left (-2.5) and right (+2.5), matching KiCad SOIC-8 directly!
       rotateZ = 0;
-      relCandidates.push(
-        "Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.step",
-        "Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.wrl"
-      );
+      relCandidates.push("Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.step", "Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.wrl");
       fuzzySearchLibs.push({ libFolder: "Package_SO.3dshapes", patterns: [/SOIC-8_3\.9x4\.9mm_P1\.27mm/i, /SOIC-8/i] });
     }
   } else if (fpLower.includes("_tht") || fpLower.includes("axial")) {
-    // Our THT axial resistors have pads vertically at (0, -2.54) and (0, +2.54)
     offsetY = 2.54;
     rotateZ = -90;
     relCandidates.push(
@@ -3937,16 +4198,11 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
     );
     fuzzySearchLibs.push({ libFolder: "Resistor_THT.3dshapes", patterns: [/R_Axial_DIN0207.*P7\.62mm/i, /R_Axial_DIN0207/i] });
   } else {
-    // Standard 2-pin SMD passive (R_0805, C_0805, 0603, 1206):
-    // Our pads are VERTICAL at (0, -1.0) and (0, +1.0); KiCad 3D models are HORIZONTAL along X -> rotateZ = -90!
     rotateZ = -90;
     const isCap = fpLower.includes("capacitor_") || fp.ref.toUpperCase().startsWith("C");
     const defaultLib = isCap ? "Capacitor_SMD" : "Resistor_SMD";
     const defaultName = isCap ? "C_0805_2012Metric" : "R_0805_2012Metric";
-    relCandidates.push(
-      `${defaultLib}.3dshapes/${defaultName}.step`,
-      `${defaultLib}.3dshapes/${defaultName}.wrl`
-    );
+    relCandidates.push(`${defaultLib}.3dshapes/${defaultName}.step`, `${defaultLib}.3dshapes/${defaultName}.wrl`);
     fuzzySearchLibs.push({
       libFolder: `${defaultLib}.3dshapes`,
       patterns: [new RegExp(defaultName, "i"), /0805_2012Metric/i],
@@ -3959,13 +4215,13 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
       const full = path.join(dir, rel);
       try {
         if (fs.existsSync(full)) {
-          return { modelPath: `${envVar}/${rel}`, offsetX, offsetY, offsetZ, rotateZ };
+          return { existsOnDisk: true, modelPath: `${envVar}/${rel}`, offsetX, offsetY, offsetZ, rotateZ, relCandidates };
         }
       } catch {
         // ignore
       }
     }
-    // 2. Dynamic fuzzy scan inside the user's real KiCad 3dmodels folders so NO part is ever missing a 3D model!
+    // 2. Dynamic fuzzy scan inside the user's real KiCad 3dmodels folders
     for (const search of fuzzySearchLibs) {
       const files = listLocal3dShapesDir(dir, search.libFolder);
       if (files.length === 0) continue;
@@ -3973,29 +4229,86 @@ function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
         const hit = files.find((f) => pat.test(f));
         if (hit) {
           return {
+            existsOnDisk: true,
             modelPath: `${envVar}/${search.libFolder}/${hit}`,
             offsetX,
             offsetY,
             offsetZ,
             rotateZ,
+            relCandidates,
           };
         }
       }
     }
   }
 
-  // 3. Fallback when running headless (non-Windows preview): pick the best verified KiCad 8/9 standard .step path
   const verifiedFallback =
     relCandidates.find((c) => !/L_12x12mm_H6mm|bornier/i.test(c) && /\.step$/i.test(c)) ||
     relCandidates[0] ||
     `${lib || "Resistor_SMD"}.3dshapes/${name}.step`;
   return {
+    existsOnDisk: false,
     modelPath: `${envVar}/${verifiedFallback}`,
     offsetX,
     offsetY,
     offsetZ,
     rotateZ,
+    relCandidates,
   };
+}
+
+function resolveKicad3dModelForFootprint(fp: PcbPlacedFootprint): {
+  modelPath: string;
+  offsetX: number;
+  offsetY: number;
+  offsetZ: number;
+  rotateZ: number;
+} | null {
+  if (fp.role === "mounting_hole") return null;
+  // 1. Prefer verified/installed model from Maverick's permanent KiCad 3D library installer cache
+  const cached = getCachedInstalled3dModel(fp);
+  if (cached) {
+    return {
+      modelPath: cached.modelPath,
+      offsetX: cached.offsetX,
+      offsetY: cached.offsetY,
+      offsetZ: cached.offsetZ,
+      rotateZ: cached.rotateZ,
+    };
+  }
+  // 2. Otherwise check stock local KiCad installation
+  const stock = resolveStock3dCandidateForFootprint(fp);
+  if (!stock) return null;
+  return {
+    modelPath: stock.modelPath,
+    offsetX: stock.offsetX,
+    offsetY: stock.offsetY,
+    offsetZ: stock.offsetZ,
+    rotateZ: stock.rotateZ,
+  };
+}
+
+/**
+ * Ensures 100% of footprints on the active PCB have a real, physically installed 3D model
+ * (local KiCad stock -> Maverick permanent user 3D library -> KiCad GitLab download ->
+ * realistic parametric VRML 2.0 permanently installed into KiCad's user 3dmodels folder),
+ * then re-renders and saves `.kicad_pcb` if any newly installed 3D models were added.
+ */
+export async function ensurePcbBoard3dModels(
+  board: PcbBoardState,
+  options?: { allowNetworkDownload?: boolean }
+): Promise<Board3dInstallReport> {
+  const report = await ensureBoard3dModelsInstalled(
+    board.footprints,
+    resolveStock3dCandidateForFootprint,
+    options
+  );
+  if (board.pcbPath) {
+    const pcbContent = renderKicadPcbFile(board);
+    fs.mkdirSync(path.dirname(board.pcbPath), { recursive: true });
+    fs.writeFileSync(board.pcbPath, pcbContent, "utf8");
+  }
+  return report;
 }
 
 function formatCompactSilkValue(rawValue: string): string {

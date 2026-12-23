@@ -1964,7 +1964,9 @@ export function updateKicadProject(params: {
           : 0,
         notes: input.notes?.trim()
           ? input.notes.trim().slice(0, 80)
-          : prevPart?.notes,
+          : prevPart && prevPart.footprint === defaults.footprint
+          ? prevPart.notes
+          : undefined,
       };
       if (existingIdx >= 0) {
         active.parts[existingIdx] = placed;

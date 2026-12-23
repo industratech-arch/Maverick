@@ -54,6 +54,32 @@ export interface DesignPlanNet {
   connections: Array<{ ref: string; pin: string }>;
 }
 
+export type PlanParameterKey =
+  | "electrical_specs"
+  | "package_technology"
+  | "connector_pitch"
+  | "thermal_heatsink"
+  | "protection_circuitry"
+  | "board_constraints";
+
+export interface DesignPlanParameterItem {
+  key: PlanParameterKey;
+  label: string;
+  status: "confirmed" | "unanswered";
+  value: string;
+  question: string;
+}
+
+export interface DesignPlanGate {
+  phase: "outline" | "parameters_pending" | "cleared_for_build";
+  clearedForBuild: boolean;
+  confirmedCount: number;
+  totalCount: number;
+  unansweredKeys: PlanParameterKey[];
+  nextQuestions: string[];
+  parameters: DesignPlanParameterItem[];
+}
+
 export interface DesignPlanSpecs {
   inputVoltageMinV?: number;
   inputVoltageMaxV?: number;
@@ -62,6 +88,10 @@ export interface DesignPlanSpecs {
   switchingFreqKhz?: number;
   targetEfficiencyPct?: number;
   packagePreference: "SMD" | "THT" | "Mixed";
+  connectorType?: string;
+  connectorPitchMm?: number;
+  heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+  boardConstraints?: string;
   protectionSummary: string;
   notes: string[];
 }
@@ -82,6 +112,7 @@ export interface EngineeringDesignPlan {
   parts: DesignPlanPart[];
   nets: DesignPlanNet[];
   openQuestions: string[];
+  planningGate?: DesignPlanGate;
   researchSources: Array<{ title: string; url: string }>;
   createdAt: number;
   updatedAt: number;
@@ -203,6 +234,199 @@ function roundNiceCapRatingV(vinMax: number): number {
   return 100;
 }
 
+function resolvePlanConnectorSpec(
+  connectorType?: string,
+  connectorPitchMm?: number
+): {
+  label: string;
+  partNumber: string;
+  pkg: string;
+  footprint: string;
+  kicadSymbol: string;
+  ratings: string;
+  lcscPart: string;
+  approxUsd: string;
+  pitchMm: number;
+  typeKey: string;
+} {
+  const raw = `${connectorType || ""} ${connectorPitchMm || ""}`.toLowerCase();
+  const pitch = Number.isFinite(connectorPitchMm) ? Number(connectorPitchMm) : undefined;
+
+  if (
+    /\b(pin\s*header|pinheader|sil|single\s*inline|inline|header)\b/.test(raw) ||
+    (pitch != null && Math.abs(pitch - 2.54) < 0.08 && !/terminal|screw|jst|barrel/.test(raw))
+  ) {
+    return {
+      label: "2.54mm Single-Inline Pin Header",
+      partNumber: "PinHeader 1x02 2.54mm",
+      pkg: "THT 1x02 2.54mm SIL Header",
+      footprint: "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      kicadSymbol: "Connector:Conn_01x02_Pin",
+      ratings: "250V / 3A 2.54mm header",
+      lcscPart: "C2337",
+      approxUsd: "$0.02",
+      pitchMm: 2.54,
+      typeKey: "PinHeader_2.54mm",
+    };
+  }
+  if (/\bjst\b|\bph\b|\bxh\b/.test(raw) || (pitch != null && (Math.abs(pitch - 2.0) < 0.08 || Math.abs(pitch - 2.5) < 0.08))) {
+    const isPh = /\bph\b/.test(raw) || (pitch != null && Math.abs(pitch - 2.0) < 0.08);
+    return isPh
+      ? {
+          label: "JST-PH 2.00mm Connector",
+          partNumber: "B2B-PH-K-S 2.00mm",
+          pkg: "THT JST-PH 2-Pin 2.00mm",
+          footprint: "Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical",
+          kicadSymbol: "Connector:Conn_01x02_Pin",
+          ratings: "100V / 2A JST-PH",
+          lcscPart: "C131337",
+          approxUsd: "$0.04",
+          pitchMm: 2.0,
+          typeKey: "JST_PH_2.00mm",
+        }
+      : {
+          label: "JST-XH 2.50mm Connector",
+          partNumber: "B2B-XH-A 2.50mm",
+          pkg: "THT JST-XH 2-Pin 2.50mm",
+          footprint: "Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical",
+          kicadSymbol: "Connector:Conn_01x02_Pin",
+          ratings: "250V / 3A JST-XH",
+          lcscPart: "C157986",
+          approxUsd: "$0.05",
+          pitchMm: 2.5,
+          typeKey: "JST_XH_2.50mm",
+        };
+  }
+  if (/\bbarrel\b|\bdc\s*jack\b/.test(raw)) {
+    return {
+      label: "DC Barrel Jack 5.5x2.1mm",
+      partNumber: "DC-005 5.5x2.1mm",
+      pkg: "THT Barrel Jack",
+      footprint: "Connector_BarrelJack:BarrelJack_Horizontal",
+      kicadSymbol: "Connector:Conn_01x02_Pin",
+      ratings: "30V / 5A barrel jack",
+      lcscPart: "C319134",
+      approxUsd: "$0.09",
+      pitchMm: 5.5,
+      typeKey: "BarrelJack",
+    };
+  }
+  if (/\b3\.5\b|\b3\.81\b/.test(raw) || (pitch != null && (Math.abs(pitch - 3.5) < 0.1 || Math.abs(pitch - 3.81) < 0.1))) {
+    const p = Math.abs((pitch ?? 3.5) - 3.81) < 0.1 || /3\.81/.test(raw) ? 3.81 : 3.5;
+    return {
+      label: `${p}mm Screw Terminal Block`,
+      partNumber: `KF350-2P ${p}mm`,
+      pkg: `THT 2-Pin ${p}mm Terminal`,
+      footprint: `TerminalBlock_Phoenix:TerminalBlock_Phoenix_MC-1,5-2-G-3.5_1x02_P${p.toFixed(2)}mm_Horizontal`,
+      kicadSymbol: "Connector:Screw_Terminal_01x02",
+      ratings: "300V / 8A screw terminal",
+      lcscPart: "C8464",
+      approxUsd: "$0.08",
+      pitchMm: p,
+      typeKey: `TerminalBlock_${p}mm`,
+    };
+  }
+  return {
+    label: "5.08mm Screw Terminal Block",
+    partNumber: "KF301-2P 5.08mm",
+    pkg: "THT 2-Pin 5.08mm",
+    footprint: "TerminalBlock:TerminalBlock_bornier-2_P5.08mm",
+    kicadSymbol: "Connector:Screw_Terminal_01x02",
+    ratings: "300V / 10A screw terminal",
+    lcscPart: "C8465",
+    approxUsd: "$0.08",
+    pitchMm: 5.08,
+    typeKey: "TerminalBlock_5.08mm",
+  };
+}
+
+export function evaluateDesignPlanGate(
+  confirmed: Partial<Record<PlanParameterKey, string>>,
+  specs: DesignPlanSpecs,
+  isApprovedByUser: boolean
+): DesignPlanGate {
+  const definitions: Array<{
+    key: PlanParameterKey;
+    label: string;
+    question: string;
+  }> = [
+    {
+      key: "electrical_specs",
+      label: "Electrical Input/Output Specs",
+      question:
+        "Electrical specs: Confirm your exact input voltage range, output voltage(s), and max load current.",
+    },
+    {
+      key: "package_technology",
+      label: "Component Package Style (SMD vs DIP/THT)",
+      question:
+        "Package style: Do you want SMD components, through-hole DIP/THT components, or a Mixed build?",
+    },
+    {
+      key: "connector_pitch",
+      label: "Connector Type & Pin Pitch",
+      question:
+        "Connector type & pitch: What exact connectors and pin pitch do you want (e.g. 2.54mm SIL pin header, 3.5mm or 5.08mm screw terminal, JST-XH 2.5mm, or barrel jack)?",
+    },
+    {
+      key: "thermal_heatsink",
+      label: "Heatsink / Thermal Management",
+      question:
+        "Thermal & heatsink: Does the board need a built-in heatsink, copper thermal pad with thermal vias, an external TO-220 heatsink, or no heatsink?",
+    },
+    {
+      key: "protection_circuitry",
+      label: "Built-In Protection Circuitry",
+      question:
+        "Protection circuitry: Do you want built-in input protection (resettable fuse, TVS surge clamp, reverse-polarity protection), or a minimal bare circuit?",
+    },
+    {
+      key: "board_constraints",
+      label: "Board Form Factor & Mechanical Constraints",
+      question:
+        "Board constraints: Any target size/enclosure limits, mounting holes (e.g. 4x M3), or preferred connector edges? (Say 'compact square, no special limits' if none.)",
+    },
+  ];
+
+  const parameters: DesignPlanParameterItem[] = definitions.map((d) => {
+    const val = confirmed[d.key]?.trim();
+    return {
+      key: d.key,
+      label: d.label,
+      status: val ? "confirmed" : "unanswered",
+      value: val || "TBD (Awaiting user decision — do NOT guess)",
+      question: d.question,
+    };
+  });
+
+  const unanswered = parameters.filter((p) => p.status === "unanswered");
+  const confirmedCount = parameters.length - unanswered.length;
+  const allConfirmed = unanswered.length === 0;
+  const clearedForBuild = allConfirmed && isApprovedByUser;
+  const phase: DesignPlanGate["phase"] = clearedForBuild
+    ? "cleared_for_build"
+    : confirmedCount <= 1
+    ? "outline"
+    : "parameters_pending";
+
+  const nextQuestions = unanswered.slice(0, 3).map((u) => u.question);
+  if (allConfirmed && !isApprovedByUser) {
+    nextQuestions.push(
+      `All ${parameters.length} engineering parameters are confirmed (${specs.packagePreference}, ${specs.connectorType || "connector set"}, ${specs.heatsinkRequirement || "thermal set"}). Say 'approve plan' to clear this design for KiCad schematic build.`
+    );
+  }
+
+  return {
+    phase,
+    clearedForBuild,
+    confirmedCount,
+    totalCount: parameters.length,
+    unansweredKeys: unanswered.map((u) => u.key),
+    nextQuestions,
+    parameters,
+  };
+}
+
 export function buildBuckConverterDesignBaseline(params: {
   projectName: string;
   vinMin: number;
@@ -213,6 +437,10 @@ export function buildBuckConverterDesignBaseline(params: {
   icChoice?: string;
   includeProtection?: boolean;
   includeLed?: boolean;
+  connectorType?: string;
+  connectorPitchMm?: number;
+  heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+  boardConstraints?: string;
 }): {
   topology: string;
   summary: string;
@@ -229,6 +457,8 @@ export function buildBuckConverterDesignBaseline(params: {
   const pkgPref = params.packagePreference || "SMD";
   const includeProtection = params.includeProtection !== false;
   const includeLed = params.includeLed !== false;
+  const connSpec = resolvePlanConnectorSpec(params.connectorType, params.connectorPitchMm);
+  const heatsinkReq = params.heatsinkRequirement;
 
   // Choose an ultra-common, low-cost, robust China/LCSC buck IC rated comfortably above VinMax
   const wantThroughHole = pkgPref === "THT";
@@ -346,18 +576,18 @@ export function buildBuckConverterDesignBaseline(params: {
   const parts: DesignPlanPart[] = [];
   parts.push({
     ref: "J1",
-    name: "DC Power Input Terminal",
-    partNumber: "KF301-2P 5.08mm",
+    name: `DC Power Input (${connSpec.label})`,
+    partNumber: connSpec.partNumber,
     value: `VIN_${vinMin}-${vinMax}V`,
-    package: "THT 2-Pin 5.08mm",
-    footprint: "TerminalBlock:TerminalBlock_bornier-2_P5.08mm",
-    kicadSymbol: "Connector:Screw_Terminal_01x02",
-    ratings: "300V / 10A screw terminal",
-    deratingMargin: ">10x voltage & current margin",
+    package: connSpec.pkg,
+    footprint: connSpec.footprint,
+    kicadSymbol: connSpec.kicadSymbol,
+    ratings: connSpec.ratings,
+    deratingMargin: ">3x voltage & current margin",
     chinaSource: "LCSC / JLCPCB Basic",
-    lcscPart: "C8465",
-    approxUsd: "$0.08",
-    purpose: `Main ${vinMin}V-${vinMax}V DC input`,
+    lcscPart: connSpec.lcscPart,
+    approxUsd: connSpec.approxUsd,
+    purpose: `Main ${vinMin}V-${vinMax}V DC input (${connSpec.pitchMm}mm pitch)`,
     role: "input_conn",
   });
 
@@ -611,20 +841,42 @@ export function buildBuckConverterDesignBaseline(params: {
 
   parts.push({
     ref: "J2",
-    name: "Regulated Output Terminal",
-    partNumber: "KF301-2P 5.08mm",
+    name: `Regulated Output (${connSpec.label})`,
+    partNumber: connSpec.partNumber,
     value: `VOUT_${vout}V_${iout}A`,
-    package: "THT 2-Pin 5.08mm",
-    footprint: "TerminalBlock:TerminalBlock_bornier-2_P5.08mm",
-    kicadSymbol: "Connector:Screw_Terminal_01x02",
-    ratings: "300V / 10A screw terminal",
-    deratingMargin: ">10x current margin",
+    package: connSpec.pkg,
+    footprint: connSpec.footprint,
+    kicadSymbol: connSpec.kicadSymbol,
+    ratings: connSpec.ratings,
+    deratingMargin: ">3x current margin",
     chinaSource: "LCSC / JLCPCB Basic",
-    lcscPart: "C8465",
-    approxUsd: "$0.08",
-    purpose: `Regulated ${vout}V / ${iout}A output`,
+    lcscPart: connSpec.lcscPart,
+    approxUsd: connSpec.approxUsd,
+    purpose: `Regulated ${vout}V / ${iout}A output (${connSpec.pitchMm}mm pitch)`,
     role: "output_conn",
   });
+
+  if (heatsinkReq === "builtin_heatsink" || heatsinkReq === "external_to220") {
+    parts.push({
+      ref: "HS1",
+      name: heatsinkReq === "external_to220" ? "TO-220 Clip-On Aluminum Heatsink" : "Built-In Finned SMD/Board Heatsink",
+      partNumber: heatsinkReq === "external_to220" ? "HS-TO220-15x10x20" : "HS-ALU-14x14x8",
+      value: "HEATSINK_ALU",
+      package: heatsinkReq === "external_to220" ? "Heatsink TO-220 15x10mm" : "Heatsink 14x14mm",
+      footprint:
+        heatsinkReq === "external_to220"
+          ? "Heatsink:Heatsink_Fischer_SK104-STC-STIC_35x13mm_2xDrill2.5mm"
+          : "Heatsink:Heatsink_14x14mm_ThermalPad",
+      kicadSymbol: "Mechanical:Heatsink",
+      ratings: "Anodized aluminum, Rth ~14 C/W",
+      deratingMargin: "Thermal dissipation margin for continuous load",
+      chinaSource: "LCSC / China",
+      lcscPart: "C2891704",
+      approxUsd: "$0.18",
+      purpose: "Dedicated thermal dissipation for regulator IC",
+      role: "generic",
+    });
+  }
 
   const ledResRef = adjustable ? "R3" : "R1";
   const nets: DesignPlanNet[] = [
@@ -738,7 +990,7 @@ export function buildBuckConverterDesignBaseline(params: {
 
   return {
     topology: `Non-Synchronous Buck DC-DC Converter (${icPart})`,
-    summary: `Low-cost, robust ${vinMin}V-${vinMax}V input to ${vout}V ${iout}A output buck converter using ${icPart} (${pkgPref}, China/LCSC high-stock parts, ~${effEst}% est. efficiency).`,
+    summary: `Low-cost, robust ${vinMin}V-${vinMax}V input to ${vout}V ${iout}A output buck converter using ${icPart} (${pkgPref}, ${connSpec.label}, China/LCSC high-stock parts, ~${effEst}% est. efficiency).`,
     specs: {
       inputVoltageMinV: vinMin,
       inputVoltageMaxV: vinMax,
@@ -747,6 +999,10 @@ export function buildBuckConverterDesignBaseline(params: {
       switchingFreqKhz: fSwKhz,
       targetEfficiencyPct: effEst,
       packagePreference: pkgPref,
+      connectorType: params.connectorType ? connSpec.typeKey : undefined,
+      connectorPitchMm: params.connectorPitchMm ?? (params.connectorType ? connSpec.pitchMm : undefined),
+      heatsinkRequirement: heatsinkReq,
+      boardConstraints: params.boardConstraints,
       protectionSummary: includeProtection
         ? `${fuseRatingA}A PTC Polyfuse + ${tvsPart} + ${cinVoltRating}V derated input caps`
         : `${cinVoltRating}V derated input caps`,
@@ -754,6 +1010,12 @@ export function buildBuckConverterDesignBaseline(params: {
         "All parts selected for high stock & low cost on LCSC / JLCPCB China.",
         "Minimum 33-50% voltage derating and >=80% inductor saturation current headroom.",
         "Keep SW node trace short and wide; place C2 (100nF) within 2mm of U1 VIN/GND.",
+        ...(heatsinkReq
+          ? [`Thermal management: ${heatsinkReq.replace(/_/g, " ")}.`]
+          : []),
+        ...(params.boardConstraints
+          ? [`Board constraints: ${params.boardConstraints}.`]
+          : []),
       ],
     },
     calculations,
@@ -1754,6 +2016,10 @@ export async function createDesignPlan(
     icChoice?: string;
     includeProtection?: boolean;
     includeLed?: boolean;
+    connectorType?: string;
+    connectorPitchMm?: number;
+    heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+    boardConstraints?: string;
   }
 ): Promise<EngineeringDesignPlan> {
   const cleanName = String(params.projectName || "DC to DC Converter 5V 1A").trim();
@@ -1765,6 +2031,11 @@ export async function createDesignPlan(
     throw new Error("Invalid project path.");
   }
   fs.mkdirSync(projectDir, { recursive: true });
+
+  const hasExplicitElectrical =
+    Number.isFinite(params.inputVoltageMaxV) &&
+    Number.isFinite(params.outputVoltageV) &&
+    Number.isFinite(params.outputCurrentA);
 
   const vinMin = Number.isFinite(params.inputVoltageMinV) ? Number(params.inputVoltageMinV) : 8;
   const vinMax = Number.isFinite(params.inputVoltageMaxV) ? Number(params.inputVoltageMaxV) : 30;
@@ -1781,12 +2052,42 @@ export async function createDesignPlan(
     icChoice: params.icChoice,
     includeProtection: params.includeProtection,
     includeLed: params.includeLed,
+    connectorType: params.connectorType,
+    connectorPitchMm: params.connectorPitchMm,
+    heatsinkRequirement: params.heatsinkRequirement,
+    boardConstraints: params.boardConstraints,
   });
+
+  // ZERO-ASSUMPTIONS GATE: Only mark a parameter confirmed if the user EXPLICITLY provided it!
+  const confirmed: Partial<Record<PlanParameterKey, string>> = {};
+  if (hasExplicitElectrical) {
+    confirmed.electrical_specs = `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
+  }
+  if (params.packagePreference) {
+    confirmed.package_technology = params.packagePreference;
+  }
+  if (params.connectorType || Number.isFinite(params.connectorPitchMm)) {
+    const cs = resolvePlanConnectorSpec(params.connectorType, params.connectorPitchMm);
+    confirmed.connector_pitch = `${cs.label} (${cs.pitchMm}mm pitch)`;
+  }
+  if (params.heatsinkRequirement) {
+    confirmed.thermal_heatsink = params.heatsinkRequirement.replace(/_/g, " ");
+  }
+  if (typeof params.includeProtection === "boolean") {
+    confirmed.protection_circuitry = params.includeProtection
+      ? baseline.specs.protectionSummary
+      : "No input protection (minimal circuit)";
+  }
+  if (params.boardConstraints?.trim()) {
+    confirmed.board_constraints = params.boardConstraints.trim();
+  }
+
+  const planningGate = evaluateDesignPlanGate(confirmed, baseline.specs, false);
 
   // Live China / LCSC web research grounding
   const research = await enrichWithWebResearch(
     ai,
-    `${cleanName} (${params.description || `${vinMin}V to ${vinMax}V input, ${vout}V ${iout}A output buck converter`}), package ${params.packagePreference || "SMD"}, candidate IC ${params.icChoice || "XL1509-5.0E1 or LM2596S-5.0"}, low-cost China LCSC/JLCPCB parts.`
+    `${cleanName} (${params.description || `${vinMin}V to ${vinMax}V input, ${vout}V ${iout}A output buck converter`}), package ${params.packagePreference || "TBD"}, candidate IC ${params.icChoice || "XL1509-5.0E1 or LM2596S-5.0"}, low-cost China LCSC/JLCPCB parts.`
   );
   if (research.notes.length > 0) {
     baseline.specs.notes = [...baseline.specs.notes, ...research.notes].slice(0, 6);
@@ -1808,7 +2109,8 @@ export async function createDesignPlan(
     calculations: baseline.calculations,
     parts: baseline.parts,
     nets: baseline.nets,
-    openQuestions: baseline.openQuestions,
+    openQuestions: planningGate.nextQuestions,
+    planningGate,
     researchSources: research.sources,
     createdAt: now,
     updatedAt: now,
@@ -1831,17 +2133,39 @@ export async function updateDesignPlan(
     icChoice?: string;
     includeProtection?: boolean;
     includeLed?: boolean;
+    connectorType?: string;
+    connectorPitchMm?: number;
+    heatsinkRequirement?: "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220";
+    boardConstraints?: string;
+    confirmElectricalSpecs?: boolean;
     addNote?: string;
     approve?: boolean;
     changeNotes?: string;
   }
-): Promise<{ ok: boolean; plan?: EngineeringDesignPlan; message: string }> {
+): Promise<{
+  ok: boolean;
+  plan?: EngineeringDesignPlan;
+  clearedForBuild?: boolean;
+  unansweredParameters?: string[];
+  nextQuestions?: string[];
+  message: string;
+}> {
   const active = getActiveDesignPlan();
   if (!active) {
     return {
       ok: false,
       message: "No active design plan yet. Start by creating a design plan first.",
     };
+  }
+
+  // Carry forward previously confirmed parameters from the gate
+  const confirmed: Partial<Record<PlanParameterKey, string>> = {};
+  if (active.planningGate?.parameters) {
+    for (const item of active.planningGate.parameters) {
+      if (item.status === "confirmed") {
+        confirmed[item.key] = item.value;
+      }
+    }
   }
 
   const vinMin = Number.isFinite(params.inputVoltageMinV)
@@ -1857,6 +2181,12 @@ export async function updateDesignPlan(
     ? Number(params.outputCurrentA)
     : active.specs.outputCurrentA ?? 1;
   const pkgPref = params.packagePreference || active.specs.packagePreference;
+  const connectorType = params.connectorType || active.specs.connectorType;
+  const connectorPitchMm = Number.isFinite(params.connectorPitchMm)
+    ? Number(params.connectorPitchMm)
+    : active.specs.connectorPitchMm;
+  const heatsinkRequirement = params.heatsinkRequirement || active.specs.heatsinkRequirement;
+  const boardConstraints = params.boardConstraints?.trim() || active.specs.boardConstraints;
   const hasProt =
     typeof params.includeProtection === "boolean"
       ? params.includeProtection
@@ -1876,7 +2206,42 @@ export async function updateDesignPlan(
     icChoice: params.icChoice || active.parts.find((p) => p.role === "buck_ic")?.partNumber,
     includeProtection: hasProt,
     includeLed: hasLed,
+    connectorType,
+    connectorPitchMm,
+    heatsinkRequirement,
+    boardConstraints,
   });
+
+  // Record newly answered/confirmed parameters (ONLY from explicit user-provided inputs!)
+  if (
+    params.confirmElectricalSpecs ||
+    Number.isFinite(params.inputVoltageMinV) ||
+    Number.isFinite(params.inputVoltageMaxV) ||
+    Number.isFinite(params.outputVoltageV) ||
+    Number.isFinite(params.outputCurrentA)
+  ) {
+    confirmed.electrical_specs = `${vinMin}-${vinMax}V -> ${vout}V @ ${iout}A`;
+  }
+  if (params.packagePreference) {
+    confirmed.package_technology = params.packagePreference;
+  }
+  if (params.connectorType || Number.isFinite(params.connectorPitchMm)) {
+    const cs = resolvePlanConnectorSpec(connectorType, connectorPitchMm);
+    confirmed.connector_pitch = `${cs.label} (${cs.pitchMm}mm pitch)`;
+  }
+  if (params.heatsinkRequirement) {
+    confirmed.thermal_heatsink = params.heatsinkRequirement.replace(/_/g, " ");
+  }
+  if (typeof params.includeProtection === "boolean") {
+    confirmed.protection_circuitry = params.includeProtection
+      ? rebuilt.specs.protectionSummary
+      : "No input protection (minimal circuit)";
+  }
+  if (params.boardConstraints?.trim()) {
+    confirmed.board_constraints = params.boardConstraints.trim();
+  }
+
+  const gate = evaluateDesignPlanGate(confirmed, rebuilt.specs, Boolean(params.approve));
 
   active.topology = rebuilt.topology;
   active.summary = rebuilt.summary;
@@ -1884,7 +2249,8 @@ export async function updateDesignPlan(
   active.calculations = rebuilt.calculations;
   active.parts = rebuilt.parts;
   active.nets = rebuilt.nets;
-  active.openQuestions = params.approve ? [] : rebuilt.openQuestions;
+  active.planningGate = gate;
+  active.openQuestions = gate.nextQuestions;
 
   if (params.title?.trim()) active.title = params.title.trim();
   if (params.addNote?.trim()) active.specs.notes.push(params.addNote.trim());
@@ -1906,19 +2272,43 @@ export async function updateDesignPlan(
   if (revMatch) {
     active.revision = `${revMatch[1]}.${Number(revMatch[2]) + 1}`;
   }
-  if (params.approve) {
+
+  // ONLY mark approved/cleared when ALL required parameters have been explicitly answered!
+  if (gate.clearedForBuild) {
     active.status = "approved";
+  } else {
+    active.status = "draft";
   }
   active.updatedAt = Date.now();
 
   await generateDesignPlanPdf(active);
   saveActiveDesignPlan(active);
 
+  const unansweredLabels = gate.parameters
+    .filter((p) => p.status === "unanswered")
+    .map((p) => p.label);
+
+  if (params.approve && !gate.clearedForBuild) {
+    return {
+      ok: true,
+      plan: active,
+      clearedForBuild: false,
+      unansweredParameters: unansweredLabels,
+      nextQuestions: gate.nextQuestions,
+      message:
+        `CANNOT CLEAR FOR BUILD YET (${gate.confirmedCount}/${gate.totalCount} parameters confirmed). ` +
+        `Missing: ${unansweredLabels.join(", ")}. Ask the user the remaining questions — do NOT guess or fill in blanks!`,
+    };
+  }
+
   return {
     ok: true,
     plan: active,
-    message: params.approve
-      ? `Approved design plan "${active.title}" (Rev ${active.revision}) and updated ${path.basename(active.pdfPath)}. Ready to build the wired KiCad schematic.`
-      : `Updated design plan "${active.title}" (Rev ${active.revision}) and refreshed ${path.basename(active.pdfPath)}.`,
+    clearedForBuild: gate.clearedForBuild,
+    unansweredParameters: unansweredLabels,
+    nextQuestions: gate.nextQuestions,
+    message: gate.clearedForBuild
+      ? `ALL ${gate.totalCount}/${gate.totalCount} parameters confirmed! Design plan "${active.title}" (Rev ${active.revision}) is CLEARED FOR BOARD BUILD. Ready to generate the KiCad schematic.`
+      : `Updated design plan "${active.title}" (Rev ${active.revision}) — ${gate.confirmedCount}/${gate.totalCount} parameters confirmed. Still unanswered: ${unansweredLabels.join(", ") || "final user approval"}.`,
   };
 }

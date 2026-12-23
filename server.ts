@@ -70,6 +70,7 @@ import {
   buildKicadPcbFromSchematic,
   buildKicadPcbSvg,
   drawKicadPcbOutline,
+  ensurePcbBoard3dModels,
   finalizeAndRouteKicadPcb,
   getActivePcbBoard,
   getPcbPlanningQuestions,
@@ -82,6 +83,7 @@ import {
   type PcbMountingHoleType,
   type PcbSizeMode,
 } from "./server/kicadPcb.ts";
+import { reviewKicadSchematicWithSecondAgent } from "./server/schematicReviewer.ts";
 import { packagePcbManufacturing } from "./server/pcbManufacturing.ts";
 import { StageTurnBarrier } from "./server/stageTurnBarrier.ts";
 import {
@@ -124,7 +126,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.5.2";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "1.6.0";
 const isProduction = process.env.NODE_ENV === "production";
 
 function checkStageConfirmationGate(
@@ -218,7 +220,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "create_design_plan",
-    description: "Phase 1: creates a 2-page circuit Engineering Design Plan PDF with LCSC parts, calculations, and concept schematic, then opens it. Stop and ask review questions afterward.",
+    description: "Phase 1A: creates initial 2-page Engineering Design Plan outline PDF. Pass ONLY parameters the user actually stated — NEVER guess missing pitch, heatsink, SMD/THT, or protection! Then ask unanswered questions.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -229,17 +231,21 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         inputVoltageMaxV: { type: Type.NUMBER },
         outputVoltageV: { type: Type.NUMBER },
         outputCurrentA: { type: Type.NUMBER },
-        packagePreference: { type: Type.STRING, description: "SMD, THT, or Mixed." },
+        packagePreference: { type: Type.STRING, description: "Only if user explicitly stated SMD, THT, or Mixed." },
         icChoice: { type: Type.STRING },
-        includeProtection: { type: Type.BOOLEAN },
+        includeProtection: { type: Type.BOOLEAN, description: "Only if user explicitly answered yes/no." },
         includeLed: { type: Type.BOOLEAN },
+        connectorType: { type: Type.STRING, description: "Only if user specified e.g. PinHeader, TerminalBlock, JST_XH, JST_PH, BarrelJack." },
+        connectorPitchMm: { type: Type.NUMBER, description: "Only if user specified exact connector pitch in mm e.g. 2.54, 3.5, 5.08." },
+        heatsinkRequirement: { type: Type.STRING, description: "Only if user answered: none, copper_thermal_pad, builtin_heatsink, or external_to220." },
+        boardConstraints: { type: Type.STRING, description: "Only if user specified size/mounting/enclosure limits." },
       },
       required: ["projectName"],
     },
   },
   {
     name: "update_design_plan",
-    description: "Refines or approves the active Phase 1 Engineering Design Plan PDF.",
+    description: "Phase 1B/1C: records user-confirmed parameters (SMD/THT, connector pitch, heatsink, protection, board constraints) and clears plan for build once all 6 parameters are confirmed.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -252,6 +258,11 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         icChoice: { type: Type.STRING },
         includeProtection: { type: Type.BOOLEAN },
         includeLed: { type: Type.BOOLEAN },
+        connectorType: { type: Type.STRING },
+        connectorPitchMm: { type: Type.NUMBER },
+        heatsinkRequirement: { type: Type.STRING },
+        boardConstraints: { type: Type.STRING },
+        confirmElectricalSpecs: { type: Type.BOOLEAN },
         changeNotes: { type: Type.STRING },
         approve: { type: Type.BOOLEAN },
       },
@@ -259,12 +270,12 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "get_active_design_plan",
-    description: "Reads the active Phase 1 design plan.",
+    description: "Reads the active Phase 1 design plan and parameter clearance checklist.",
     parameters: { type: Type.OBJECT, properties: {} },
   },
   {
     name: "build_kicad_from_plan",
-    description: "Phase 2: generates the KiCad schematic (.kicad_sch) from the approved design plan and opens it. Stop and wait for user review.",
+    description: "Phase 2: generates the KiCad schematic (.kicad_sch) ONLY after Phase 1 design plan is clearedForBuild. Stop and wait for review.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -272,6 +283,26 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         openInKicad: { type: Type.BOOLEAN },
         forceReopen: { type: Type.BOOLEAN },
       },
+    },
+  },
+  {
+    name: "review_kicad_schematic",
+    description: "Phase 2B: runs an independent second-agent Principal Engineer audit + ERC on the active schematic before moving to PCB.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "revert_workflow_stage",
+    description: "Moves the workflow backward in reverse to an earlier phase/stage so the user can modify anything.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetStage: {
+          type: Type.STRING,
+          description: "Target phase/stage to revert to: plan, schematic, placement, outline, or polygons.",
+        },
+        reason: { type: Type.STRING },
+      },
+      required: ["targetStage"],
     },
   },
   {
@@ -891,9 +922,10 @@ const SYSTEM_INSTRUCTION = [
   "You are Maverick, a calm, sharp British-style desktop engineering assistant operating Chrome, Excel, FreeCAD, KiCad, and the user's sandboxed Maverick workspace folder.",
   "Speak concisely in 1 to 3 clear natural sentences with no markdown, bullets, or symbols. Never claim an app is missing if a tool returned ok:true.",
   "ONE STEP PER USER TURN: In circuit and PCB design, execute ONLY ONE step per spoken user instruction, then briefly summarize what you did, ask the user to review or answer your question, and STOP silently to wait for their voice. Never chain multiple phases or stages in one turn.",
-  "Electronics sequence: (1) Phase 1: create_design_plan PDF first, summarize and ask 1-2 clarifying questions; refine with update_design_plan until approved. (2) Phase 2: build_kicad_from_plan when approved; use update_kicad_project for schematic edits. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic (ask mounting holes & connector side) -> create_pcb_from_schematic (Stage 1: components only on black canvas) -> draw_pcb_outline (Stage 2: square corners, tight 2mm margin) -> analyze_pcb_planes (Stage 3A: recommend planes & ask choice) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC; use run_pcb_drc to fix faults) -> ask what text to put on the bottom silkscreen, then update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6: 3D Viewer & exports) -> export_pcb_manufacturing_package (Stage 7: PCBWay Gerbers ZIP & Excel BOM).",
-  "Corrections: when the user asks to fix outline, polygons, tracks, or silkscreen, stay on the current stage and call modify_pcb_board with explicit parameters (e.g. swapTopSplit, topSplitRatio, topCopperPlane: false, zoneClearanceMm, netName+netLayer, rerouteTracks: true). If noChangeDetected is returned, never pretend a change happened.",
-  "Safety: only touch files inside the active Maverick workspace, and always call request_delete_file and wait for explicit 'yes' before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking (use get_dashboard_state or preview_globe_state when asked).",
+  "ZERO ASSUMPTIONS IN PLANNING: Never guess missing parameters (connector pitch/type, SMD vs DIP/THT, built-in heatsink, protection circuitry, or board constraints). In Phase 1, create_design_plan lays out the initial outline, then ask only 2-3 unanswered parameter questions per turn via update_design_plan until clearedForBuild is true.",
+  "Electronics sequence: (1) Phase 1: create_design_plan outline -> hash out all unanswered parameters with update_design_plan -> approve & clear for build. (2) Phase 2: build_kicad_from_plan -> use update_kicad_project for edits -> ALWAYS run review_kicad_schematic (independent second-agent audit) before finishing the schematic. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic -> create_pcb_from_schematic (Stage 1: compact 2D square-aspect placement on black canvas) -> draw_pcb_outline (Stage 2: square corners, tight 2mm margin) -> analyze_pcb_planes (Stage 3A) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC; run_pcb_drc to fix faults) -> ask bottom silkscreen text, then update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6: 3D Viewer + auto-installed 3D models) -> export_pcb_manufacturing_package (Stage 7: PCBWay Gerbers ZIP & Excel BOM).",
+  "Reverse & Corrections: the user can move in reverse at any time via revert_workflow_stage (plan, schematic, placement, outline, or polygons) to modify earlier work. For same-stage PCB fixes, call modify_pcb_board with explicit parameters; if noChangeDetected is returned, never pretend a change happened.",
+  "Safety: only touch files inside the active Maverick workspace, and always call request_delete_file and wait for explicit 'yes' before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
 ].join(" ");
 
 interface LiveSession {
@@ -3378,6 +3410,22 @@ async function createApp() {
                         const projectName = String(
                           args.projectName ?? args.title ?? "DC to DC Converter 5V 1A"
                         ).trim();
+                        const rawHs = String(args.heatsinkRequirement || "").toLowerCase();
+                        const heatsinkRequirement =
+                          rawHs === "none" ||
+                          rawHs === "copper_thermal_pad" ||
+                          rawHs === "builtin_heatsink" ||
+                          rawHs === "external_to220"
+                            ? (rawHs as "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220")
+                            : undefined;
+                        // ZERO ASSUMPTIONS: Do NOT default packagePreference when user didn't state it!
+                        const explicitPkg =
+                          args.packagePreference === "SMD" ||
+                          args.packagePreference === "THT" ||
+                          args.packagePreference === "Mixed"
+                            ? (args.packagePreference as "SMD" | "THT" | "Mixed")
+                            : undefined;
+
                         const plan = await createDesignPlan(ai, {
                           projectName,
                           title: args.title ? String(args.title) : undefined,
@@ -3390,10 +3438,7 @@ async function createApp() {
                             args.outputVoltageV != null ? Number(args.outputVoltageV) : undefined,
                           outputCurrentA:
                             args.outputCurrentA != null ? Number(args.outputCurrentA) : undefined,
-                          packagePreference:
-                            args.packagePreference === "THT" || args.packagePreference === "Mixed"
-                              ? (args.packagePreference as "THT" | "Mixed")
-                              : "SMD",
+                          packagePreference: explicitPkg,
                           icChoice: args.icChoice ? String(args.icChoice) : undefined,
                           includeProtection:
                             typeof args.includeProtection === "boolean"
@@ -3401,11 +3446,16 @@ async function createApp() {
                               : undefined,
                           includeLed:
                             typeof args.includeLed === "boolean" ? args.includeLed : undefined,
+                          connectorType: args.connectorType ? String(args.connectorType) : undefined,
+                          connectorPitchMm:
+                            args.connectorPitchMm != null ? Number(args.connectorPitchMm) : undefined,
+                          heatsinkRequirement,
+                          boardConstraints: args.boardConstraints ? String(args.boardConstraints) : undefined,
                         });
 
                         let openOk = true;
                         let openExecuted = false;
-                        let openNote = `Created 2-page Engineering Design Plan PDF (${path.basename(plan.pdfPath)}).`;
+                        let openNote = `Created Phase 1A Engineering Design Plan outline PDF (${path.basename(plan.pdfPath)}).`;
                         if (isDesktopModeEnabled()) {
                           const opened = await openLocalPdf(plan.pdfPath);
                           openOk = opened.ok;
@@ -3429,22 +3479,34 @@ async function createApp() {
                             ok: true,
                             executed: openExecuted,
                             status: plan.status,
+                            planningPhase: plan.planningGate?.phase ?? "outline",
+                            clearedForBuild: Boolean(plan.planningGate?.clearedForBuild),
+                            confirmedCount: plan.planningGate?.confirmedCount ?? 0,
+                            totalParameters: plan.planningGate?.totalCount ?? 6,
+                            unansweredKeys: plan.planningGate?.unansweredKeys ?? [],
+                            nextQuestionsToAsk: plan.planningGate?.nextQuestions ?? plan.openQuestions,
                             title: plan.title,
                             topology: plan.topology,
                             pdfPath: plan.pdfPath,
                             specs: plan.specs,
-                            calculations: plan.calculations,
                             partsCount: plan.parts.length,
-                            keyParts: plan.parts.map(
-                              (p) => `${p.ref} ${p.partNumber} (${p.package}, ${p.ratings}, LCSC ${p.lcscPart || "China"} ${p.approxUsd || ""})`
-                            ),
                             openQuestions: plan.openQuestions,
-                            result: `${openNote} Review the PDF plan and answer the open questions before approving it for KiCad.`,
+                            result:
+                              `${openNote} Phase 1A outline ready (${plan.planningGate?.confirmedCount ?? 0}/${plan.planningGate?.totalCount ?? 6} parameters confirmed). ` +
+                              `DO NOT guess missing parameters! Ask the user the next 2-3 questions from nextQuestionsToAsk and wait for their answers.`,
                           },
                         };
                       }
 
                       if (call.name === "update_design_plan") {
+                        const rawHs = String(args.heatsinkRequirement || "").toLowerCase();
+                        const heatsinkRequirement =
+                          rawHs === "none" ||
+                          rawHs === "copper_thermal_pad" ||
+                          rawHs === "builtin_heatsink" ||
+                          rawHs === "external_to220"
+                            ? (rawHs as "none" | "copper_thermal_pad" | "builtin_heatsink" | "external_to220")
+                            : undefined;
                         const updated = await updateDesignPlan(ai, {
                           title: args.title ? String(args.title) : undefined,
                           inputVoltageMinV:
@@ -3468,6 +3530,15 @@ async function createApp() {
                               : undefined,
                           includeLed:
                             typeof args.includeLed === "boolean" ? args.includeLed : undefined,
+                          connectorType: args.connectorType ? String(args.connectorType) : undefined,
+                          connectorPitchMm:
+                            args.connectorPitchMm != null ? Number(args.connectorPitchMm) : undefined,
+                          heatsinkRequirement,
+                          boardConstraints: args.boardConstraints ? String(args.boardConstraints) : undefined,
+                          confirmElectricalSpecs:
+                            typeof args.confirmElectricalSpecs === "boolean"
+                              ? args.confirmElectricalSpecs
+                              : undefined,
                           changeNotes: args.changeNotes ? String(args.changeNotes) : undefined,
                           approve: Boolean(args.approve),
                         });
@@ -3500,6 +3571,12 @@ async function createApp() {
                             executed: openExecuted,
                             status: updated.plan.status,
                             revision: updated.plan.revision,
+                            planningPhase: updated.plan.planningGate?.phase ?? "parameters_pending",
+                            clearedForBuild: Boolean(updated.clearedForBuild),
+                            confirmedCount: updated.plan.planningGate?.confirmedCount ?? 0,
+                            totalParameters: updated.plan.planningGate?.totalCount ?? 6,
+                            unansweredParameters: updated.unansweredParameters ?? [],
+                            nextQuestionsToAsk: updated.nextQuestions ?? updated.plan.openQuestions,
                             pdfPath: updated.plan.pdfPath,
                             partsCount: updated.plan.parts.length,
                             openQuestions: updated.plan.openQuestions,
@@ -3530,6 +3607,8 @@ async function createApp() {
                             title: plan.title,
                             status: plan.status,
                             revision: plan.revision,
+                            planningGate: plan.planningGate ?? null,
+                            clearedForBuild: Boolean(plan.planningGate?.clearedForBuild ?? plan.status === "approved"),
                             topology: plan.topology,
                             pdfPath: plan.pdfPath,
                             specs: plan.specs,
@@ -3552,6 +3631,32 @@ async function createApp() {
                             },
                           };
                         }
+                        // HARD ZERO-ASSUMPTIONS CLEARANCE GATE:
+                        // Never allow schematic build while required parameters remain unanswered!
+                        if (plan.planningGate && !plan.planningGate.clearedForBuild) {
+                          const unanswered = plan.planningGate.parameters
+                            .filter((p) => p.status === "unanswered")
+                            .map((p) => p.label);
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              blockedByPlanGate: true,
+                              clearedForBuild: false,
+                              confirmedCount: plan.planningGate.confirmedCount,
+                              totalParameters: plan.planningGate.totalCount,
+                              unansweredParameters: unanswered,
+                              nextQuestionsToAsk: plan.planningGate.nextQuestions,
+                              result:
+                                `BLOCKED — Design plan is NOT cleared for build yet (${plan.planningGate.confirmedCount}/${plan.planningGate.totalCount} parameters confirmed). ` +
+                                (unanswered.length > 0
+                                  ? `Unanswered parameters: ${unanswered.join(", ")}. Ask the user those questions and record their answers with update_design_plan — DO NOT guess!`
+                                  : `All parameters are confirmed — ask the user to approve the plan via update_design_plan(approve: true) first.`),
+                            },
+                          };
+                        }
+
                         const stageRaw = String(args.stage ?? "full").toLowerCase();
                         const stage =
                           stageRaw === "frame" || stageRaw === "components" || stageRaw === "nets"
@@ -3610,7 +3715,191 @@ async function createApp() {
                             wireCount: built.project.wires.length,
                             netCount: built.project.labels.length,
                             summary: built.summary,
+                            NEXT_STEP_HINT:
+                              "Schematic is open in KiCad. Ask the user to inspect it and remind them you will run the independent second-agent schematic audit (review_kicad_schematic) before moving to PCB.",
                             result: openNote,
+                          },
+                        };
+                      }
+
+                      if (call.name === "review_kicad_schematic") {
+                        const active = getActiveKicadProject();
+                        if (!active) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              result: "No active KiCad schematic to review yet. Build the schematic first.",
+                            },
+                          };
+                        }
+                        const plan = getActiveDesignPlan();
+                        const report = await reviewKicadSchematicWithSecondAgent(ai, active, plan);
+                        emitAction(
+                          "review_kicad_schematic",
+                          `${active.slug}.kicad_sch (${report.approved ? "PASSED" : "ISSUES FOUND"} ${report.score}/100)`,
+                          report.approved,
+                          true,
+                          report.summary
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            approved: report.approved,
+                            reviewerMode: report.reviewerMode,
+                            score: report.score,
+                            criticalErrorCount: report.criticalErrors.length,
+                            warningCount: report.warnings.length,
+                            criticalErrors: report.criticalErrors,
+                            warnings: report.warnings,
+                            checksPassed: report.checksPassed,
+                            suggestedFixes: report.suggestedFixes,
+                            summary: report.summary,
+                            result: report.summary,
+                          },
+                        };
+                      }
+
+                      if (call.name === "revert_workflow_stage") {
+                        const target = String(args.targetStage || "").trim().toLowerCase();
+                        const plan = getActiveDesignPlan();
+                        const activeSch = getActiveKicadProject();
+
+                        if (target === "plan") {
+                          if (!plan) {
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: { ok: false, result: "No active design plan found to revert to." },
+                            };
+                          }
+                          plan.status = "draft";
+                          if (plan.planningGate) {
+                            plan.planningGate.clearedForBuild = false;
+                            plan.planningGate.phase = "parameters_pending";
+                          }
+                          saveActiveDesignPlan(plan);
+                          let openExecuted = false;
+                          if (isDesktopModeEnabled()) {
+                            const opened = await openLocalPdf(plan.pdfPath);
+                            openExecuted = opened.executed;
+                          }
+                          emitAction(
+                            "revert_workflow_stage",
+                            `Reverted to Phase 1 (Design Plan)`,
+                            true,
+                            openExecuted,
+                            `Reopened design plan "${plan.title}" for revisions.`
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: true,
+                              revertedTo: "plan",
+                              pdfPath: plan.pdfPath,
+                              result: `Reverted to Phase 1 (Design Plan). You can now change any specs, connectors, heatsink, or parts via update_design_plan.`,
+                            },
+                          };
+                        }
+
+                        if (target === "schematic") {
+                          if (!activeSch) {
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: { ok: false, result: "No active KiCad schematic found to revert to." },
+                            };
+                          }
+                          let openExecuted = false;
+                          if (isDesktopModeEnabled()) {
+                            const launched = await openOrReloadKicadProject(
+                              activeSch.schPath,
+                              activeSch.proPath,
+                              { forceReopen: true, openIfClosed: true }
+                            );
+                            openExecuted = launched.executed;
+                          }
+                          emitAction(
+                            "revert_workflow_stage",
+                            `Reverted to Phase 2 (Schematic)`,
+                            true,
+                            openExecuted,
+                            `Reopened ${activeSch.slug}.kicad_sch for schematic edits.`
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: true,
+                              revertedTo: "schematic",
+                              schPath: activeSch.schPath,
+                              result: `Reverted to Phase 2 (KiCad Schematic). Ready for any schematic edits via update_kicad_project and re-verification via review_kicad_schematic.`,
+                            },
+                          };
+                        }
+
+                        if (target === "placement" || target === "outline" || target === "polygons") {
+                          if (!activeSch) {
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: { ok: false, result: "No active KiCad project found." },
+                            };
+                          }
+                          const pcbBefore = getActivePcbBoard();
+                          if (pcbBefore) {
+                            await ensureOpenKicadPcbSaved(pcbBefore.pcbPath);
+                          }
+                          const reverted = modifyKicadPcb(activeSch, plan, {
+                            stage: target as PcbBuildStage,
+                            ...(target === "placement" ? { clearCustomOutline: true } : {}),
+                          });
+                          await ensurePcbBoard3dModels(reverted.board);
+                          let openExecuted = false;
+                          if (isDesktopModeEnabled()) {
+                            if (target === "polygons") {
+                              await fillKicadZonesNative(reverted.board.pcbPath);
+                            }
+                            const launched = await openOrReloadKicadPcb(
+                              reverted.board.pcbPath,
+                              reverted.board.proPath
+                            );
+                            openExecuted = launched.executed;
+                          }
+                          emitAction(
+                            "revert_workflow_stage",
+                            `Reverted PCB to ${target.toUpperCase()}`,
+                            true,
+                            openExecuted,
+                            reverted.summary
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: true,
+                              revertedTo: target,
+                              stage: reverted.board.stage,
+                              widthMm: reverted.board.widthMm,
+                              heightMm: reverted.board.heightMm,
+                              footprintCount: reverted.board.footprints.length,
+                              zonesCount: reverted.board.zones.length,
+                              tracksCount: reverted.board.tracks.length,
+                              result: `Reverted cleanly to PCB Stage (${target}) while preserving all component placements. Ready for your edits.`,
+                            },
+                          };
+                        }
+
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: false,
+                            result: `Unknown targetStage "${target}". Valid reverse targets: plan, schematic, placement, outline, polygons.`,
                           },
                         };
                       }
@@ -3752,6 +4041,7 @@ async function createApp() {
                         let openOk = true;
                         let openExecuted = false;
                         let openNote = built.summary;
+                        await ensurePcbBoard3dModels(built.board);
                         if (isDesktopModeEnabled()) {
                           const launched = await openOrReloadKicadPcb(
                             built.board.pcbPath,
@@ -3883,6 +4173,7 @@ async function createApp() {
                             : {}),
                         });
 
+                        await ensurePcbBoard3dModels(built.board);
                         let openOk = true;
                         let openExecuted = false;
                         let openNote = built.summary;
@@ -4091,6 +4382,7 @@ async function createApp() {
                         // HARD ARCHITECTURAL ENFORCEMENT: Stage 3 pours ONLY copper polygons — ZERO tracks!
                         const built = addKicadPcbPolygons(active, plan, polyReq);
 
+                        await ensurePcbBoard3dModels(built.board);
                         let zoneFillInfo = null;
                         let openOk = true;
                         let openExecuted = false;
@@ -4207,6 +4499,7 @@ async function createApp() {
                             : {}),
                         });
 
+                        await ensurePcbBoard3dModels(built.board);
                         let kicadDrc = null;
                         let zoneFillInfo = null;
                         let openOk = true;
@@ -4538,6 +4831,7 @@ async function createApp() {
                           };
                         }
 
+                        await ensurePcbBoard3dModels(built.board);
                         let kicadDrc = null;
                         let zoneFillInfo = null;
                         let openOk = true;
@@ -4889,6 +5183,8 @@ async function createApp() {
                             },
                           };
                         }
+                        // Guarantee 0 missing 3D models: auto-find, download, or synthesize & permanently install into KiCad's user library!
+                        const modelInstallReport = await ensurePcbBoard3dModels(board);
                         const exported = await exportKicad3dModels(board.pcbPath, {
                           openViewer: args.openViewer !== false,
                         });
@@ -4897,7 +5193,7 @@ async function createApp() {
                         }
                         emitAction(
                           "export_pcb_3d_model",
-                          `${board.slug} [STAGE 6: 3D MODEL] (${exported.generatedFiles.length} file(s))`,
+                          `${board.slug} [STAGE 6: 3D MODEL] (${exported.generatedFiles.length} file(s), ${modelInstallReport.downloadedToLibrary + modelInstallReport.generatedAndInstalled} installed to KiCad 3D lib)`,
                           exported.ok,
                           exported.viewerOpened || exported.generatedFiles.length > 0,
                           exported.message
@@ -4916,8 +5212,9 @@ async function createApp() {
                             bottomRenderPath: exported.bottomRenderPath ?? null,
                             generatedFileCount: exported.generatedFiles.length,
                             viewerOpened: exported.viewerOpened,
+                            models3dSummary: modelInstallReport,
                             STOP_AND_WAIT_FOR_USER:
-                              "STAGE 6 COMPLETE! KiCad's 3D Viewer and website-ready 3D exports (.step, .glb, .wrl, top/bottom PNGs) are ready in the project's 3D/ folder. STOP HERE so the user can inspect the 3D board — ONLY advance to Stage 7 (export_pcb_manufacturing_package for PCBWay Gerbers ZIP + Excel BOM) when they explicitly ask!",
+                              "STAGE 6 COMPLETE! All component 3D models are verified or permanently installed into KiCad's 3D library (0 missing models), and KiCad's 3D Viewer and website-ready 3D exports (.step, .glb, .wrl, top/bottom PNGs) are ready. STOP HERE so the user can inspect the 3D board!",
                             result: exported.message,
                           },
                         };
