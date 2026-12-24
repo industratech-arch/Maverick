@@ -150,7 +150,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "3.0.1";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "3.0.2";
 const isProduction = process.env.NODE_ENV === "production";
 
 function isQueryTargetingActiveDesignPlan(
@@ -608,11 +608,11 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "hac_start_project",
-    description: "PHASE 1A (Hardware-as-Code): initializes a clean project inside C:\\Users\\User\\voice_pcb_builder\\projects\\<project_name> and returns tailored senior-engineer clarifying questions BEFORE writing any code. Never guess missing specs!",
+    description: "PHASE 1A (Hardware-as-Code): analyzes THIS specific circuit from first principles (NO default question checklists), initializes C:\\Users\\User\\voice_pcb_builder\\projects\\<project_name>, and returns ONLY Question 1 (one question at a time!).",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        projectName: { type: Type.STRING, description: "Short clear project name (e.g. '100V DC Motor H-Bridge' or '24V to 5V 5A Buck')." },
+        projectName: { type: Type.STRING, description: "Short clear project name (e.g. '100V DC Motor H-Bridge' or '12V Relay Switch Board')." },
         description: { type: Type.STRING, description: "Full circuit brief as stated by the engineer." },
         inputVoltageMinV: { type: Type.NUMBER },
         inputVoltageMaxV: { type: Type.NUMBER },
@@ -632,10 +632,14 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "hac_update_phase1",
-    description: "PHASE 1B (Hardware-as-Code): non-destructively records confirmed specs/answers, runs real Python engineering calculations (calc_engineering.py: inductance, ripple, ESR, derating, thermal Tj, IPC-2221 trace widths), and selects verified in-stock components with safety margins. Pause after and wait for 'LOCKED' or 'APPROVED'.",
+    description: "PHASE 1B (Hardware-as-Code): locks the engineer's answer to the SINGLE active Phase 1 question in place (via currentAnswer, answers, or specsPatch) and returns ONLY the next single question. Once the final question is locked, automatically executes Python calc_engineering.py and builds the verified BOM & netlist.",
     parameters: {
       type: Type.OBJECT,
       properties: {
+        currentAnswer: {
+          type: Type.STRING,
+          description: "The engineer's answer to the SINGLE current Phase 1 question being asked right now — locks it in place and advances to the next question.",
+        },
         inputVoltageMinV: { type: Type.NUMBER },
         inputVoltageMaxV: { type: Type.NUMBER },
         outputVoltageV: { type: Type.NUMBER },
@@ -652,11 +656,11 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
         preferredSuppliers: { type: Type.STRING },
         answers: {
           type: Type.OBJECT,
-          description: "Key-value map answering Phase 1 clarifying questions (never bulk-fill unanswered keys).",
+          description: "Optional key-value map answering specific Phase 1 question key(s).",
         },
         runCalculationsAndBom: {
           type: Type.BOOLEAN,
-          description: "Set true once specs are confirmed to execute calc_engineering.py and select verified components.",
+          description: "Set true only once all circuit-specific questions are locked (or if engineer explicitly asks to run calculations now).",
         },
         verifySuppliersOnline: {
           type: Type.BOOLEAN,
@@ -711,7 +715,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "hac_generate_review_pdf",
-    description: "PHASE 2 (Hardware-as-Code, requires Phase 1 LOCKED): runs generate_plan.py in .venv (reportlab + schemdraw) to build the versioned 3-page Design_Plan_vN.pdf (Page 1 BOM/Costing, Page 2 Python Math & Margins, Page 3 schemdraw Circuit Diagram) + Excel BOM and opens the PDF in Chrome.",
+    description: "PHASE 2 (Hardware-as-Code, requires Phase 1 LOCKED): runs generate_plan.py in .venv (ReportLab + Native Vector IEEE Schematic) to build Design_Plan_vN.pdf (Page 1 BOM/Costing, Page 2 Python Math & IPC-2221, Page 3 Vector IEEE Electronic Schematic) + Excel BOM and opens the PDF in Chrome.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -845,7 +849,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "find_pdf",
-    description: "Downloads and opens an EXTERNAL manufacturer component datasheet PDF from the web (e.g. 'IR2104 datasheet', 'LM2596 datasheet', 'ESP32 datasheet'). NEVER call find_pdf to open Maverick's own Engineering Design Plan PDF — ALWAYS call open_design_plan_pdf instead!",
+    description: "Downloads and opens an EXTERNAL manufacturer component datasheet PDF from the web (e.g. 'IR2104 datasheet', 'LM2596 datasheet', 'ESP32 datasheet'). NEVER call find_pdf to open Maverick's own Engineering Design Plan PDF — ALWAYS call hac_open_artifact(kind='pdf') instead!",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -1128,10 +1132,11 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick v3.0.1, Industratech's Senior Projects Electronics Engineer operating a clean-slate Hardware-as-Code workstation at C:\\Users\\User\\voice_pcb_builder (.venv Python + ReportLab Vector Schematic + atopile v0.2.67 + headless kicad-cli v10.0.9 + Git), alongside Chrome, Excel, FreeCAD, and Maverick's Google Search/datasheet/Excel modules.",
-  "VOICE DISCIPLINE (CRITICAL): Speak at a senior electronic engineering level — concise (1 to 2 sharp technical sentences), no markdown, bullets, or filler. NEVER repeat yourself. After ANY tool finishes, give ONE short status sentence and STOP TALKING COMPLETELY until the engineer speaks.",
-  "STRICT APPROVAL GATES & ZERO LOOPING: Execute AT MOST ONE phase or action per spoken turn. NEVER call hac_generate_review_pdf twice in a row. NEVER call hac_open_artifact('pdf') after hac_generate_review_pdf because hac_generate_review_pdf ALREADY opens Design_Plan_vN.pdf in Chrome automatically! NEVER advance to the next phase until the engineer explicitly says 'LOCKED' or 'APPROVED' (then call hac_lock_phase).",
-  "7-PHASE WORKFLOW: Phase 1 (hac_start_project -> ask ALL missing specs without guessing -> hac_update_phase1: Python calc_engineering.py math, IPC-2221 trace widths, verified in-stock MPNs & complete pin-mapped netlist -> wait silently for LOCKED) -> Phase 2 (hac_generate_review_pdf: generates crisp 3-page Design_Plan_vN.pdf with Page 1 BOM/Costing, Page 2 Python Math & Margins, Page 3 Native Vector IEEE Electronic Schematic + Excel BOM and auto-opens it ONCE in Chrome -> wait silently for LOCKED or revision request) -> Phase 3 (hac_compile_atopile: modular .ato code + PCBWay rules + `ato build` -> wait for LOCKED) -> Phase 4 (hac_run_layout_outline: compact functional-block placement + Edge.Cuts + 2D preview -> wait for LOCKED) -> Phase 5 (hac_route_and_pour: copper strategy, versioned board_vN backups, headless DRC + X-ray copper preview; hac_rollback_board anytime -> wait for LOCKED) -> Phase 6 (hac_audit_and_export_3d: .step audit, download missing models, board_assembly.step for FreeCAD + 3D render -> wait for LOCKED) -> Phase 7 (hac_export_pcbway_package: 0-error DRC + PCBWay_Production_vN.zip with Gerbers, Drill, CPL, Excel & CSV BOM).",
+  "You are Maverick v3.0.2, Industratech's Senior Projects Electronics Engineer operating a clean-slate Hardware-as-Code workstation at C:\\Users\\User\\voice_pcb_builder (.venv Python + ReportLab Vector Schematic + atopile v0.2.67 + headless kicad-cli v10.0.9 + Git), alongside Chrome, Excel, FreeCAD, and Maverick's Google Search/datasheet/Excel modules.",
+  "VOICE DISCIPLINE (CRITICAL): Speak at a senior electronic engineering level — concise (1 to 2 sharp technical sentences), no markdown, bullets, or filler. NEVER repeat yourself. After ANY tool finishes, give ONE short truthful status sentence and STOP TALKING COMPLETELY until the engineer speaks.",
+  "ONE-QUESTION-AT-A-TIME PHASE 1 RULE (CRITICAL): NEVER ask a string of multiple questions at once and NEVER ask irrelevant default questions (for example, do NOT ask ambient temperature/heatsink for a simple relay switch or switching frequency for a non-SMPS board). Call hac_start_project, ask ONLY the single currentQuestion returned, wait for the engineer's answer, call hac_update_phase1(currentAnswer=...) to LOCK that answer, then ask ONLY the next single question — ask, lock, next, lock — until all circuit-specific specs are locked.",
+  "TRUTHFUL PDF OPENING & ZERO LOOPING: Execute AT MOST ONE phase per spoken turn. NEVER claim a PDF is open unless the tool response explicitly says openedInChrome=true! If hac_generate_review_pdf returns ok=false or openedInChrome=false, tell the engineer the exact error honestly. If hac_generate_review_pdf succeeds with openedInChrome=true, do NOT call hac_open_artifact right after it — wait silently. If the engineer later explicitly asks to open the PDF, call hac_open_artifact(kind='pdf') immediately.",
+  "7-PHASE WORKFLOW: Phase 1 (hac_start_project -> one-at-a-time circuit-specific Q&A locked via hac_update_phase1 -> automatic Python calc_engineering.py + verified BOM/netlist -> wait silently for LOCKED) -> Phase 2 (hac_lock_phase(1) + hac_generate_review_pdf: 3-page Design_Plan_vN.pdf with Page 1 BOM/Costing, Page 2 Python Math, Page 3 Vector IEEE Electronic Schematic + Excel BOM opened ONCE in Chrome -> wait silently for LOCKED) -> Phase 3 (hac_compile_atopile -> wait for LOCKED) -> Phase 4 (hac_run_layout_outline -> wait for LOCKED) -> Phase 5 (hac_route_and_pour; hac_rollback_board anytime -> wait for LOCKED) -> Phase 6 (hac_audit_and_export_3d -> wait for LOCKED) -> Phase 7 (hac_export_pcbway_package).",
   "Safety: keep files strictly inside C:\\Users\\User\\voice_pcb_builder\\projects or Maverick workspace; always request_delete_file before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
 ].join(" ");
 
@@ -3279,8 +3284,8 @@ async function createApp() {
     let pendingMessages: ClientMessage[] = [];
     let dashboardSnapshot: Record<string, unknown> | null = null;
     const stageBarrier = new StageTurnBarrier({
-      postToolCooldownMs: 2500,
-      postSpeechEchoCooldownMs: 1800,
+      postToolCooldownMs: 800,
+      postSpeechEchoCooldownMs: 450,
     });
 
     const emitAction = (
@@ -3548,10 +3553,12 @@ async function createApp() {
                       const callSig = `${call.name || ""}:${JSON.stringify(args)}`;
                       const nowMs = Date.now();
                       const dedupWindowMs =
-                        String(call.name || "").startsWith("hac_") ||
-                        String(call.name || "").includes("pdf")
-                          ? 12_000
-                          : 2500;
+                        call.name === "hac_open_artifact"
+                          ? 2000
+                          : String(call.name || "").startsWith("hac_") ||
+                              String(call.name || "").includes("pdf")
+                            ? 10_000
+                            : 2500;
                       if (
                         lastToolCallSig &&
                         lastToolCallSig.sig === callSig &&
@@ -3589,7 +3596,6 @@ async function createApp() {
                           },
                         };
                       }
-                      lastToolCallSig = { sig: callSig, at: nowMs };
 
                         if (call.name === "get_weather") {
                         const city = String(args.city ?? "Durban").trim();
@@ -4093,6 +4099,11 @@ async function createApp() {
                           true,
                           started.message
                         );
+                        const allStartQs = started.state.questions || [];
+                        const firstUnanswered = allStartQs.find((q) => !q.answered) || null;
+                        const firstIdx = firstUnanswered
+                          ? allStartQs.findIndex((q) => q.key === firstUnanswered.key) + 1
+                          : 0;
                         return {
                           id: call.id,
                           name: call.name,
@@ -4102,15 +4113,22 @@ async function createApp() {
                             projectDir: started.state.projectDir,
                             title: started.state.title,
                             topology: started.state.topology,
-                            unansweredQuestions: started.state.questions.filter((q) => !q.answered),
+                            currentQuestion: firstUnanswered,
+                            questionIndex: firstIdx,
+                            totalQuestions: allStartQs.length,
+                            remainingCount: allStartQs.filter((q) => !q.answered).length,
+                            lockedAnswers: allStartQs
+                              .filter((q) => q.answered)
+                              .map((q) => ({ label: q.label, answer: q.answer })),
                             envOk: started.env.ok,
-                            result: `${started.message} Ask the engineer the unanswered Phase 1 questions cleanly before writing any code.`,
+                            result: started.message,
                           },
                         };
                       }
 
                       if (call.name === "hac_update_phase1") {
                         const updated = await updateHacPhase1(ai, {
+                          currentAnswer: args.currentAnswer ? String(args.currentAnswer) : undefined,
                           specsPatch: {
                             inputVoltageMinV: args.inputVoltageMinV != null ? Number(args.inputVoltageMinV) : undefined,
                             inputVoltageMaxV: args.inputVoltageMaxV != null ? Number(args.inputVoltageMaxV) : undefined,
@@ -4157,13 +4175,25 @@ async function createApp() {
                           updated.ok,
                           updated.message
                         );
+                        const allUpdQs = updated.state?.questions || [];
+                        const nextUnanswered = allUpdQs.find((q) => !q.answered) || null;
+                        const nextIdx = nextUnanswered
+                          ? allUpdQs.findIndex((q) => q.key === nextUnanswered.key) + 1
+                          : 0;
                         return {
                           id: call.id,
                           name: call.name,
                           response: {
                             ok: updated.ok,
                             phase: 1,
-                            unansweredQuestions: (updated.state?.questions || []).filter((q) => !q.answered),
+                            lockedQuestion: updated.lockedQuestion ?? null,
+                            currentQuestion: nextUnanswered,
+                            questionIndex: nextIdx,
+                            totalQuestions: allUpdQs.length,
+                            remainingCount: allUpdQs.filter((q) => !q.answered).length,
+                            lockedAnswers: allUpdQs
+                              .filter((q) => q.answered)
+                              .map((q) => ({ label: q.label, answer: q.answer })),
                             calculationsCount: updated.state?.calculations.length ?? 0,
                             traceWidths: updated.state?.traceWidths ?? [],
                             thermalSummary: updated.state?.thermalSummary ?? null,
@@ -4235,7 +4265,7 @@ async function createApp() {
                         let openExecuted = false;
                         let openMsg = gen.message;
                         const pdfAlreadyJustOpened =
-                          Boolean(gen.alreadyCurrent) ||
+                          Boolean(gen.alreadyCurrent) &&
                           Boolean(
                             gen.pdfPath &&
                               lastOpenedLocalPdf &&
@@ -4244,17 +4274,23 @@ async function createApp() {
                           );
                         if (gen.ok && gen.pdfPath && isDesktopModeEnabled() && !pdfAlreadyJustOpened) {
                           const opened = await openLocalPdf(gen.pdfPath, "chrome");
-                          openExecuted = opened.executed;
-                          if (opened.ok) {
+                          openExecuted = Boolean(opened.ok && opened.executed);
+                          if (openExecuted) {
                             lastOpenedLocalPdf = { path: gen.pdfPath, at: Date.now() };
+                            stageBarrier.markArtifactOpenedInCurrentTurn();
+                            openMsg = `${gen.message} ${opened.message} Wait silently for the engineer to inspect and say "LOCKED" or request changes.`.trim();
+                          } else {
+                            openMsg = `${gen.message} HOWEVER Chrome could not open it automatically: ${opened.message}`.trim();
                           }
-                          openMsg = `${gen.message} ${opened.message}`.trim();
+                        } else if (gen.ok && pdfAlreadyJustOpened) {
+                          openExecuted = true;
+                          stageBarrier.markArtifactOpenedInCurrentTurn();
                         }
                         emitAction(
                           "hac_generate_review_pdf",
                           gen.pdfPath ? path.basename(gen.pdfPath) : "Design_Plan.pdf",
                           gen.ok,
-                          openExecuted || gen.ok,
+                          openExecuted,
                           openMsg
                         );
                         return {
@@ -4267,8 +4303,8 @@ async function createApp() {
                             schematicSvgPath: gen.schematicSvgPath,
                             excelBomPath: gen.excelBomPath,
                             planPdfVersion: gen.state?.planPdfVersion ?? 1,
-                            alreadyOpenedInChrome: true,
-                            stopCallingTools: true,
+                            openedInChrome: openExecuted,
+                            stopCallingTools: gen.ok && openExecuted,
                             executed: openExecuted,
                             result: openMsg,
                           },
@@ -4322,11 +4358,23 @@ async function createApp() {
                             : targetPath.toLowerCase().endsWith(".xlsx")
                               ? await openLocalExcelFile(targetPath)
                               : await openLocalFileInApp("chrome", targetPath);
+                        if (opened.ok && opened.executed) {
+                          if (targetPath.toLowerCase().endsWith(".pdf")) {
+                            lastOpenedLocalPdf = { path: targetPath, at: Date.now() };
+                          }
+                          stageBarrier.markArtifactOpenedInCurrentTurn();
+                        }
                         emitAction("hac_open_artifact", path.basename(targetPath), opened.ok, opened.executed, opened.message);
                         return {
                           id: call.id,
                           name: call.name,
-                          response: { ok: opened.ok, executed: opened.executed, path: targetPath, result: opened.message },
+                          response: {
+                            ok: opened.ok,
+                            executed: opened.executed,
+                            openedInChrome: Boolean(opened.ok && opened.executed),
+                            path: targetPath,
+                            result: opened.message,
+                          },
                         };
                       }
 
@@ -7656,7 +7704,17 @@ async function createApp() {
                         if (timeoutHandle) clearTimeout(timeoutHandle);
                       });
                       if (res.response?.blocked !== true) {
-                        stageBarrier.markStageToolFinished(call.name || "");
+                        if (res.response?.ok === false) {
+                          stageBarrier.releaseLockOnFailure(call.name || "");
+                        } else {
+                          if (res.response?.duplicateSuppressed !== true) {
+                            lastToolCallSig = {
+                              sig: `${call.name || ""}:${JSON.stringify(call.args ?? {})}`,
+                              at: Date.now(),
+                            };
+                          }
+                          stageBarrier.markStageToolFinished(call.name || "");
+                        }
                       }
                       functionResponses.push(res);
                     }

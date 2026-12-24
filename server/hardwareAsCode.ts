@@ -27,6 +27,7 @@ export interface HacClarifyingQuestion {
   question: string;
   answer?: string;
   answered: boolean;
+  locked?: boolean;
 }
 
 export interface HacCalculationItem {
@@ -411,7 +412,8 @@ export async function startHacProject(
     customParams: { ...(params.specs?.customParams || {}) },
   };
 
-  // Ask Gemini (senior electronics engineer) for the exact tailored Phase 1 clarifying questions (ZERO guessing!)
+  // Ask Gemini (senior electronics engineer) to analyze THIS specific circuit from first principles
+  // and produce ONLY the circuit-specific questions that genuinely apply (ZERO default checklist!).
   const analysis = await callGeminiHacJson<{
     title?: string;
     topology?: string;
@@ -419,17 +421,22 @@ export async function startHacProject(
   }>(
     ai,
     [
-      "You are Industratech's Senior Projects Electronics Engineer starting Phase 1 of a clean-slate Hardware-as-Code PCB project (Python math + schemdraw/reportlab + atopile + headless kicad-cli).",
-      "NEVER assume or guess missing specs. Identify EVERY critical missing electrical, thermal, mechanical, and supplier specification needed before writing code.",
-      "Always cover where not already stated: (1) input voltage min/max & output voltage, (2) continuous & peak/stall load current, (3) ripple / noise tolerance & switching frequency (if switching/PWM), (4) max ambient temperature & cooling/heatsink strategy, (5) max board dimensions, mounting holes & connector type/pitch, (6) preferred component supplier (LCSC / DigiKey / Mouser) & SMD/THT assembly constraints, plus 2-3 circuit-specific parameters unique to THIS topology.",
-      'Return minified JSON ONLY: {"title":"string","topology":"string","questions":[{"key":"snake_case","label":"Short Label","question":"Sharp senior-engineer question","alreadyAnswered":"optional string ONLY if explicitly stated"}]}',
+      "You are Industratech's Senior Projects Electronics Engineer starting Phase 1 of a custom Hardware-as-Code PCB project.",
+      "CRITICAL RULE — NO DEFAULT QUESTION TEMPLATES! First analyze the exact physics and topology of THIS specific circuit before writing any question.",
+      "ONLY ask questions that genuinely affect component selection, schematic topology, or PCB layout for THIS circuit:",
+      "- Example: For a simple relay driver / switch board, DO NOT ask about ambient temperature, heatsinks, ripple voltage, or switching frequency!",
+      "- Example: For a non-SMPS linear/logic/relay/sensor circuit, DO NOT ask about switching frequency or output ripple!",
+      "- Only ask about thermal/ambient temperature if significant power dissipation (> 1W MOSFETs, linear regulators, motor drives, power resistors) or a harsh thermal environment genuinely dictates sizing/heatsinking.",
+      "- NEVER re-ask any parameter the engineer already stated in the project name, brief, or provided specs.",
+      "Produce a tight, prioritized list of 2 to 6 sharp, single-topic questions (one clear parameter per question — NEVER bundle 3 topics into one question!) ordered from most fundamental electrical requirement to mechanical/connector details.",
+      'Return minified JSON ONLY: {"title":"string","topology":"string","questions":[{"key":"snake_case","label":"Short Label","question":"One concise, direct senior-engineer question","alreadyAnswered":"optional string ONLY if explicitly stated"}]}',
     ].join("\n"),
     `Project Name: ${params.projectName}\nBrief: ${params.description || "(not provided)"}\nExplicitly Provided Specs: ${JSON.stringify(initialSpecs)}`
   );
 
   const questions: HacClarifyingQuestion[] = (analysis.questions || [])
     .filter((q) => q && q.key && q.question)
-    .slice(0, 10)
+    .slice(0, 6)
     .map((q) => {
       const ans = q.alreadyAnswered?.trim();
       return {
@@ -438,6 +445,7 @@ export async function startHacProject(
         question: String(q.question).trim(),
         answer: ans || undefined,
         answered: Boolean(ans),
+        locked: Boolean(ans),
       };
     });
 
@@ -473,13 +481,15 @@ export async function startHacProject(
   saveHacProjectState(state);
 
   const unanswered = questions.filter((q) => !q.answered);
+  const firstQ = unanswered[0] || null;
+  const firstIdx = firstQ ? questions.findIndex((q) => q.key === firstQ.key) + 1 : 0;
   return {
     ok: true,
     state,
     env,
-    message:
-      `Initialized clean Hardware-as-Code workspace at ${projectDir}. ` +
-      `Phase 1 has ${unanswered.length} clarifying engineering question(s) to confirm before running Python calculations and component selection.`,
+    message: firstQ
+      ? `Initialized ${state.title} (${state.topology}) at ${projectDir}. Ask ONLY Question ${firstIdx} of ${questions.length}: "${firstQ.question}" — ONE question only, then STOP and wait silently for the engineer's answer so we can lock it in place.`
+      : `Initialized ${state.title} at ${projectDir}. All circuit-specific specs are already provided — ready to run Phase 1 calculations and BOM selection.`,
   };
 }
 
@@ -491,6 +501,7 @@ export async function updateHacPhase1(
   ai: GoogleGenAI | null,
   params: {
     specsPatch?: Partial<HacSpecs>;
+    currentAnswer?: string;
     answers?: Record<string, string>;
     runCalculationsAndBom?: boolean;
     verifySuppliersOnline?: boolean;
@@ -511,6 +522,7 @@ export async function updateHacPhase1(
   ok: boolean;
   state: HacProjectState | null;
   pythonOutput?: string;
+  lockedQuestion?: { key: string; label: string; answer: string } | null;
   message: string;
 }> {
   const state = getActiveHacProject();
@@ -521,6 +533,8 @@ export async function updateHacPhase1(
       message: "No active Hardware-as-Code project. Call hac_start_project first.",
     };
   }
+
+  let justLockedQuestion: { key: string; label: string; answer: string } | null = null;
 
   // Non-destructive spec merge — never wipe existing confirmed specs!
   if (params.specsPatch) {
@@ -549,53 +563,99 @@ export async function updateHacPhase1(
     }
   }
 
-  // Record individual clarifying question answers
+  // Lock the active single question when currentAnswer is provided (one-at-a-time Q&A!)
+  if (params.currentAnswer && params.currentAnswer.trim()) {
+    const activeQ = state.questions.find((q) => !q.answered);
+    const val = params.currentAnswer.trim();
+    if (activeQ) {
+      activeQ.answer = val;
+      activeQ.answered = true;
+      activeQ.locked = true;
+      state.specs.customParams[activeQ.key] = val;
+      justLockedQuestion = { key: activeQ.key, label: activeQ.label, answer: val };
+    } else {
+      state.specs.additionalNotes = state.specs.additionalNotes
+        ? `${state.specs.additionalNotes}; ${val}`
+        : val;
+    }
+  }
+
+  // Record individual clarifying question answers by key (with fuzzy fallback to active question!)
   if (params.answers && typeof params.answers === "object") {
     for (const [k, rawVal] of Object.entries(params.answers)) {
       const val = String(rawVal || "").trim();
       if (!val) continue;
       state.specs.customParams[k] = val;
-      const match = state.questions.find(
-        (q) => q.key.toLowerCase() === k.toLowerCase() || q.label.toLowerCase() === k.toLowerCase()
+      const kNorm = k.toLowerCase().replace(/[^a-z0-9]+/g, "");
+      let match = state.questions.find(
+        (q) =>
+          q.key.toLowerCase() === k.toLowerCase() ||
+          q.label.toLowerCase() === k.toLowerCase() ||
+          q.key.toLowerCase().replace(/[^a-z0-9]+/g, "") === kNorm
       );
+      if (!match && Object.keys(params.answers).length === 1) {
+        // Single answer passed with a paraphrased key -> lock the current unanswered question!
+        match = state.questions.find((q) => !q.answered);
+      }
       if (match) {
         match.answer = val;
         match.answered = true;
+        match.locked = true;
+        state.specs.customParams[match.key] = val;
+        justLockedQuestion = { key: match.key, label: match.label, answer: val };
       }
     }
   }
 
-  // Auto-mark matching standard questions as answered if numeric specs were filled
+  // Auto-mark matching standard questions as answered & locked if numeric specs were filled
   for (const q of state.questions) {
     if (q.answered) continue;
     const kl = `${q.key} ${q.label}`.toLowerCase();
     if (/input.*volt|vin|supply/.test(kl) && state.specs.inputVoltageMaxV != null) {
       q.answer = `${state.specs.inputVoltageMinV ?? state.specs.inputVoltageMaxV}V - ${state.specs.inputVoltageMaxV}V`;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/output.*volt|vout/.test(kl) && state.specs.outputVoltageV != null) {
       q.answer = `${state.specs.outputVoltageV}V`;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/current|load|amp/.test(kl) && state.specs.maxLoadCurrentA != null) {
       q.answer = `${state.specs.maxLoadCurrentA}A`;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/ripple/.test(kl) && state.specs.rippleToleranceMv != null) {
       q.answer = `${state.specs.rippleToleranceMv}mV`;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/freq|pwm/.test(kl) && state.specs.switchingFreqKhz != null) {
       q.answer = `${state.specs.switchingFreqKhz}kHz`;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/ambient|temp/.test(kl) && state.specs.ambientTempC != null) {
       q.answer = `${state.specs.ambientTempC}C`;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/size|dim|mount|outline/.test(kl) && (state.specs.boardWidthMm != null || state.specs.mountingHoles)) {
       q.answer = `${state.specs.boardWidthMm ?? "?"}x${state.specs.boardHeightMm ?? "?"}mm ${state.specs.mountingHoles || ""}`.trim();
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/supplier|lcsc|digikey|mouser/.test(kl) && state.specs.preferredSuppliers) {
       q.answer = state.specs.preferredSuppliers;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     } else if (/connector|pitch/.test(kl) && state.specs.connectorSpec) {
       q.answer = state.specs.connectorSpec;
       q.answered = true;
+      q.locked = true;
+      justLockedQuestion = justLockedQuestion || { key: q.key, label: q.label, answer: q.answer };
     }
   }
 
@@ -665,7 +725,7 @@ export async function updateHacPhase1(
         "1. ZERO hardcoded default templates — engineer strictly from first principles for the exact confirmed specs.",
         "2. STRICT INDUSTRIAL DERATING: Semiconductors >= 1.5x max bus voltage & >= 1.5x peak current; electrolytic/ceramic bus capacitors >= 1.35x-1.5x voltage; resistors >= 2x power derating.",
         "3. VERIFIED IN-STOCK COMPONENTS ONLY: Use real, widely stocked MPNs (TI, Infineon, ST, Onsemi, Murata, Yageo, Bourns, Wurth, Phoenix Contact, JST) with real supplier stock codes (e.g. LCSC C-codes or DigiKey/Mouser SKUs) and realistic unit USD pricing. NEVER pick 'on request' or obsolete parts.",
-        "4. Include a clean self-contained Python 3 script `pythonCalcScript` (standard library `math` & `json` only) that calculates all circuit equations (inductance/ripple/ESR/losses/thermal Tj rise/IPC-2221 trace widths) and writes `calc_results.json` matching `{\"calculations\":[{\"name\",\"formula\",\"substituted\",\"result\",\"unit\",\"marginNote\",\"pass\":true}],\"thermalSummary\":\"...\"}`.",
+        "4. Include a clean self-contained Python 3 script `pythonCalcScript` (standard library `math` & `json` only) that calculates ONLY the real engineering equations that apply to THIS specific circuit (e.g. coil current/base resistor/flyback ratings & IPC-2221 contact trace width for a relay board; inductance/ripple/losses/Tj for a power converter — NEVER invent irrelevant formulas) and writes `calc_results.json` matching `{\"calculations\":[{\"name\",\"formula\",\"substituted\",\"result\",\"unit\",\"marginNote\",\"pass\":true}],\"thermalSummary\":\"...\"}`.",
         "5. Every component in `bom` MUST have: real KiCad footprint name, `stage` ('input'|'control'|'power'|'output'), `symbolType` ('resistor'|'capacitor'|'capacitor_pol'|'inductor'|'diode'|'schottky'|'zener'|'tvs'|'led'|'fuse'|'nfet'|'pfet'|'npn'|'pnp'|'opamp'|'connector'|'ic'|'relay'|'switch'), AND for every IC/connector explicit datasheet `pins` (`[{\"num\":\"1\",\"name\":\"VIN\",\"side\":\"left\"},...]`). Every component MUST appear in `nets` using exact `REF.PIN_NUM` or `REF.PIN_NAME` syntax (including power and GND nets).",
         'Return minified JSON ONLY: {"topology":"string","thermalSummary":"string","pythonCalcScript":"python source","calculations":[{"name":"...","formula":"...","substituted":"...","result":"...","unit":"...","marginNote":"...","pass":true}],"bom":[{"ref":"U1","mpn":"...","manufacturer":"...","description":"...","ratings":"...","deratingMargin":"...","packageName":"...","footprint":"...","supplier":"LCSC","stockCode":"C...","qty":1,"unitCostUsd":1.25,"value":"...","tolerance":"1%","atoType":"IC","stage":"control","symbolType":"ic","pins":[{"num":"1","name":"VDD","side":"top"}]}],"nets":[{"name":"GND","netClass":"gnd","description":"...","connections":["J1.2","U1.4"]}]}',
       ].join("\n"),
@@ -810,17 +870,20 @@ export async function updateHacPhase1(
   saveHacProjectState(state);
 
   const unanswered = state.questions.filter((q) => !q.answered);
+  const nextQ = unanswered[0] || null;
+  const nextIdx = nextQ ? state.questions.findIndex((q) => q.key === nextQ.key) + 1 : 0;
+  const lockedPrefix = justLockedQuestion
+    ? `LOCKED ${justLockedQuestion.label} = ${justLockedQuestion.answer}. `
+    : "Recorded your spec update. ";
   return {
     ok: true,
     state,
     pythonOutput: pythonOutput.slice(0, 1200),
+    lockedQuestion: justLockedQuestion,
     message:
-      unanswered.length > 0 && state.bom.length === 0
-        ? `Recorded your answers. Still need ${unanswered.length} Phase 1 detail(s) before running Python calculations: ${unanswered
-            .slice(0, 3)
-            .map((q) => q.label)
-            .join(", ")}.`
-        : `Phase 1 Python calculations (${state.calculations.length} formulas) and verified BOM (${state.bom.length} components) are complete. Review the specs and parts and say "LOCKED" or "APPROVED" to unlock Phase 2 (3-Page Engineering Review PDF).`,
+      nextQ && state.bom.length === 0
+        ? `${lockedPrefix}Now ask ONLY Question ${nextIdx} of ${state.questions.length}: "${nextQ.question}" — ONE question only, then STOP and wait silently for the engineer's answer.`
+        : `${lockedPrefix}All circuit-specific requirements are locked. Phase 1 Python calculations (${state.calculations.length} formulas) and verified BOM (${state.bom.length} components) are complete. Summarize the locked specs and BOM concisely and ask the engineer to say "LOCKED" to generate and open the 3-page Design Plan PDF.`,
   };
 }
 
@@ -1956,7 +2019,7 @@ def draw_header(c, W: float, H: float, page_num: int, subtitle: str):
     c.drawRightString(W - 16*mm, H - 16.5*mm, f"REV v{STATE.get('planPdfVersion', 1)}  |  PAGE {page_num} OF 3")
     c.setFont("Helvetica", 7.4)
     c.setFillColor(colors.HexColor("#CBD5E1"))
-    c.drawRightString(W - 16*mm, H - 21.5*mm, "Maverick v3.0.1 Hardware-as-Code (Vector Schematic + atopile + kicad-cli)")
+    c.drawRightString(W - 16*mm, H - 21.5*mm, "Maverick v3.0.2 Hardware-as-Code (Vector Schematic + atopile + kicad-cli)")
     c.setStrokeColor(colors.HexColor("#1E3A5F"))
     c.setLineWidth(1.0)
     c.rect(12*mm, 10*mm, W - 24*mm, H - 20*mm, fill=0, stroke=1)
@@ -1980,6 +2043,19 @@ def build_pdf():
     from reportlab.pdfgen import canvas
     from reportlab.platypus import Table, TableStyle, Paragraph
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+
+    def p_esc(val, max_len=None) -> str:
+        s = str("" if val is None else val).replace("\\r", " ").replace("\\n", " ").strip()
+        if max_len is not None:
+            s = s[:max_len]
+        return xml_escape(s)
+
+    def safe_para(markup: str, style) -> Paragraph:
+        try:
+            return Paragraph(markup, style)
+        except Exception:
+            plain = re.sub(r"<[^>]+>", " ", str(markup))
+            return Paragraph(xml_escape(plain), style)
 
     W, H = landscape(A4)
     c = canvas.Canvas(PDF_OUT, pagesize=(W, H))
@@ -2011,15 +2087,15 @@ def build_pdf():
     draw_header(c, W, H, 1, "PAGE 1: VERIFIED BILL OF MATERIALS & COSTING")
 
     table_data = [[
-        Paragraph("#", hdr_style),
-        Paragraph("Ref", hdr_style),
-        Paragraph("MPN", hdr_style),
-        Paragraph("Description / Ratings & Derating Margin", hdr_style),
-        Paragraph("Package / KiCad Footprint", hdr_style),
-        Paragraph("Supplier / Stock", hdr_style),
-        Paragraph("Qty", hdr_style),
-        Paragraph("Unit ($)", hdr_style),
-        Paragraph("Ext ($)", hdr_style),
+        safe_para("#", hdr_style),
+        safe_para("Ref", hdr_style),
+        safe_para("MPN", hdr_style),
+        safe_para("Description / Ratings &amp; Derating Margin", hdr_style),
+        safe_para("Package / KiCad Footprint", hdr_style),
+        safe_para("Supplier / Stock", hdr_style),
+        safe_para("Qty", hdr_style),
+        safe_para("Unit ($)", hdr_style),
+        safe_para("Ext ($)", hdr_style),
     ]]
 
     total_1x = 0.0
@@ -2028,19 +2104,21 @@ def build_pdf():
         unit = float(item.get("unitCostUsd", 0.0) or 0.0)
         ext = qty * unit
         total_1x += ext
-        desc_full = f"{item.get('description', '')} [{item.get('ratings', '')} | {item.get('deratingMargin', '')}]"
-        fp_full = f"{item.get('packageName', '')}<br/>{str(item.get('footprint', ''))[-36:]}"
-        sup_full = f"{item.get('supplier', 'LCSC')}: <b>{item.get('stockCode', '')}</b>"
+        desc_raw = f"{item.get('description', '')} [{item.get('ratings', '')} | {item.get('deratingMargin', '')}]"
+        fp_pkg = p_esc(item.get("packageName", ""), 26)
+        fp_kic = p_esc(str(item.get("footprint", ""))[-36:])
+        fp_full = f"{fp_pkg}<br/>{fp_kic}"
+        sup_full = f"{p_esc(item.get('supplier', 'LCSC'), 18)}: <b>{p_esc(item.get('stockCode', ''), 20)}</b>"
         table_data.append([
-            Paragraph(str(idx), cell_style),
-            Paragraph(f"<b>{item.get('ref', '')}</b>", cell_style),
-            Paragraph(str(item.get("mpn", ""))[:26], cell_style),
-            Paragraph(desc_full[:108], cell_style),
-            Paragraph(fp_full, cell_style),
-            Paragraph(sup_full, cell_style),
-            Paragraph(str(qty), cell_style),
-            Paragraph(f"{unit:.2f}", cell_style),
-            Paragraph(f"{ext:.2f}", cell_style),
+            safe_para(str(idx), cell_style),
+            safe_para(f"<b>{p_esc(item.get('ref', ''), 12)}</b>", cell_style),
+            safe_para(p_esc(item.get("mpn", ""), 26), cell_style),
+            safe_para(p_esc(desc_raw, 108), cell_style),
+            safe_para(fp_full, cell_style),
+            safe_para(sup_full, cell_style),
+            safe_para(str(qty), cell_style),
+            safe_para(f"{unit:.2f}", cell_style),
+            safe_para(f"{ext:.2f}", cell_style),
         ])
 
     col_widths = [8*mm, 13*mm, 37*mm, 78*mm, 54*mm, 35*mm, 11*mm, 16*mm, 17*mm]
@@ -2071,16 +2149,30 @@ def build_pdf():
     # =========================================================================
     # PAGE 2: ENGINEERING MATH, IPC-2221 TRACE WIDTHS & MARGIN VERIFICATION
     # =========================================================================
-    draw_header(c, W, H, 2, "PAGE 2: PYTHON ENGINEERING MATH, THERMAL & IPC-2221 VERIFICATION")
+    draw_header(c, W, H, 2, "PAGE 2: PYTHON ENGINEERING MATH & IPC-2221 VERIFICATION")
 
     specs = STATE.get("specs", {})
-    spec_line = (
-        f"Vin: {specs.get('inputVoltageMinV', '?')}-{specs.get('inputVoltageMaxV', '?')}V  |  "
-        f"Vout: {specs.get('outputVoltageV', '?')}V  |  Imax: {specs.get('maxLoadCurrentA', '?')}A  |  "
-        f"Ripple: {specs.get('rippleToleranceMv', '?')}mV  |  Fsw: {specs.get('switchingFreqKhz', 'N/A')}kHz  |  "
-        f"Tamb: {specs.get('ambientTempC', 45)}C  |  Board: {specs.get('boardWidthMm', 'Opt')}x{specs.get('boardHeightMm', 'Opt')}mm "
-        f"({specs.get('layerCount', 2)}L, {specs.get('copperOz', 1)}oz Cu)"
-    )
+    spec_parts = []
+    if specs.get("inputVoltageMinV") is not None or specs.get("inputVoltageMaxV") is not None:
+        vmin = specs.get("inputVoltageMinV", specs.get("inputVoltageMaxV"))
+        vmax = specs.get("inputVoltageMaxV", specs.get("inputVoltageMinV"))
+        spec_parts.append(f"Vin: {vmin}V" if vmin == vmax else f"Vin: {vmin}-{vmax}V")
+    if specs.get("outputVoltageV") is not None:
+        spec_parts.append(f"Vout: {specs.get('outputVoltageV')}V")
+    if specs.get("maxLoadCurrentA") is not None:
+        spec_parts.append(f"Imax: {specs.get('maxLoadCurrentA')}A")
+    if specs.get("rippleToleranceMv") is not None:
+        spec_parts.append(f"Ripple: {specs.get('rippleToleranceMv')}mV")
+    if specs.get("switchingFreqKhz") is not None:
+        spec_parts.append(f"Fsw: {specs.get('switchingFreqKhz')}kHz")
+    if specs.get("ambientTempC") is not None:
+        spec_parts.append(f"Tamb: {specs.get('ambientTempC')}C")
+    for ck, cv in list((specs.get("customParams") or {}).items())[:4]:
+        if len(spec_parts) < 7 and cv:
+            spec_parts.append(f"{ck}: {str(cv)[:24]}")
+    spec_parts.append(f"PCB: {specs.get('boardWidthMm', 'Opt')}x{specs.get('boardHeightMm', 'Opt')}mm ({specs.get('layerCount', 2)}L, {specs.get('copperOz', 1)}oz Cu)")
+    spec_line = "  |  ".join(spec_parts)
+
     c.setFillColor(colors.HexColor("#F1F5F9"))
     c.setStrokeColor(colors.HexColor("#94A3B8"))
     c.rect(14*mm, H - 35*mm, W - 28*mm, 8.5*mm, fill=1, stroke=1)
@@ -2090,19 +2182,19 @@ def build_pdf():
 
     calcs = STATE.get("calculations", [])
     calc_rows = [[
-        Paragraph("Engineering Calculation", hdr_style),
-        Paragraph("Formula", hdr_style),
-        Paragraph("Substituted Values", hdr_style),
-        Paragraph("Result", hdr_style),
-        Paragraph("Derating & Safety Margin", hdr_style),
+        safe_para("Engineering Calculation", hdr_style),
+        safe_para("Formula", hdr_style),
+        safe_para("Substituted Values", hdr_style),
+        safe_para("Result", hdr_style),
+        safe_para("Derating &amp; Safety Margin", hdr_style),
     ]]
     for calc in calcs[:10]:
         calc_rows.append([
-            Paragraph(f"<b>{calc.get('name', '')}</b>", cell_style),
-            Paragraph(str(calc.get("formula", "")), cell_style),
-            Paragraph(str(calc.get("substituted", "")), cell_style),
-            Paragraph(f"<b>{calc.get('result', '')} {calc.get('unit', '')}</b>", cell_style),
-            Paragraph(str(calc.get("marginNote", "")), cell_style),
+            safe_para(f"<b>{p_esc(calc.get('name', ''), 50)}</b>", cell_style),
+            safe_para(p_esc(calc.get("formula", ""), 64), cell_style),
+            safe_para(p_esc(calc.get("substituted", ""), 76), cell_style),
+            safe_para(f"<b>{p_esc(calc.get('result', ''), 20)} {p_esc(calc.get('unit', ''), 14)}</b>", cell_style),
+            safe_para(p_esc(calc.get("marginNote", ""), 96), cell_style),
         ])
     calc_tbl = Table(calc_rows, colWidths=[46*mm, 52*mm, 62*mm, 34*mm, 75*mm], repeatRows=1)
     calc_tbl.setStyle(TableStyle([
@@ -2120,21 +2212,21 @@ def build_pdf():
 
     traces = STATE.get("traceWidths", [])
     tr_rows = [[
-        Paragraph("IPC-2221 Net Class", hdr_style),
-        Paragraph("Current (A)", hdr_style),
-        Paragraph("Copper", hdr_style),
-        Paragraph("dT (C)", hdr_style),
-        Paragraph("Min Width (mm)", hdr_style),
-        Paragraph("Design Width (mm)", hdr_style),
+        safe_para("IPC-2221 Net Class", hdr_style),
+        safe_para("Current (A)", hdr_style),
+        safe_para("Copper", hdr_style),
+        safe_para("dT (C)", hdr_style),
+        safe_para("Min Width (mm)", hdr_style),
+        safe_para("Design Width (mm)", hdr_style),
     ]]
     for tr in traces[:5]:
         tr_rows.append([
-            Paragraph(f"<b>{tr.get('netClass', '')}</b>", cell_style),
-            Paragraph(f"{tr.get('currentA', 0):.2f} A", cell_style),
-            Paragraph(f"{tr.get('copperOz', 1)} oz", cell_style),
-            Paragraph(f"+{tr.get('tempRiseC', 15)} C", cell_style),
-            Paragraph(f"{tr.get('minWidthMm', 0.2):.2f} mm", cell_style),
-            Paragraph(f"<b>{tr.get('recommendedWidthMm', 0.3):.2f} mm</b>", cell_style),
+            safe_para(f"<b>{p_esc(tr.get('netClass', ''), 40)}</b>", cell_style),
+            safe_para(f"{float(tr.get('currentA', 0) or 0):.2f} A", cell_style),
+            safe_para(f"{tr.get('copperOz', 1)} oz", cell_style),
+            safe_para(f"+{tr.get('tempRiseC', 15)} C", cell_style),
+            safe_para(f"{float(tr.get('minWidthMm', 0.2) or 0.2):.2f} mm", cell_style),
+            safe_para(f"<b>{float(tr.get('recommendedWidthMm', 0.3) or 0.3):.2f} mm</b>", cell_style),
         ])
     tr_tbl = Table(tr_rows, colWidths=[64*mm, 24*mm, 20*mm, 20*mm, 34*mm, 36*mm], repeatRows=1)
     tr_tbl.setStyle(TableStyle([
@@ -2153,8 +2245,8 @@ def build_pdf():
     c.rect(216*mm, 18*mm, W - 230*mm, max(32*mm, tth), fill=1, stroke=1)
     c.setFillColor(colors.HexColor("#9A3412"))
     c.setFont("Helvetica-Bold", 8.2)
-    c.drawString(219*mm, 18*mm + max(32*mm, tth) - 6*mm, "THERMAL & COOLING SUMMARY")
-    p_th = Paragraph(str(STATE.get("thermalSummary", "Thermal dissipation verified within safe junction limits.")), cell_style)
+    c.drawString(219*mm, 18*mm + max(32*mm, tth) - 6*mm, "DESIGN &amp; OPERATING NOTES" if False else "DESIGN & OPERATING NOTES")
+    p_th = safe_para(p_esc(STATE.get("thermalSummary", "All component electrical and operating margins verified."), 280), cell_style)
     p_th.wrapOn(c, W - 236*mm, max(24*mm, tth - 8*mm))
     p_th.drawOn(c, 219*mm, 21*mm)
     c.showPage()
@@ -2334,8 +2426,7 @@ export async function generateHacReviewPdf(
     excelBomPath: state.excelBomPath,
     alreadyCurrent: false,
     message:
-      `Generated 3-page Vector Engineering Review PDF (${pdfFileName}: Page 1 BOM & Costing, Page 2 Python Math & IPC-2221 Margins, Page 3 Native Vector IEEE Electronic Schematic) and opened it in Chrome. ` +
-      `Do NOT call hac_open_artifact or regenerate it again. Report briefly and wait silently for the engineer to inspect and say "LOCKED" or request changes.`,
+      `Generated 3-page Vector Engineering Review PDF (${pdfFileName}: Page 1 BOM & Costing, Page 2 Python Math & IPC-2221 Margins, Page 3 Native Vector IEEE Electronic Schematic).`,
   };
 }
 

@@ -97,20 +97,33 @@ export function extractMeaningfulSpeech(raw: string): string {
   return words.join(" ").trim();
 }
 
-/** Detects when a mic transcript is actually Maverick's own speaker output echoing back. */
+const COMMAND_STOP_WORDS = new Set<string>([
+  "the", "and", "for", "that", "this", "with", "from", "you", "your", "are",
+  "yes", "yep", "yeah", "sure", "okay", "ok", "good", "great", "fine", "done",
+  "next", "now", "all", "stop", "please", "thanks", "thank",
+  "open", "show", "view", "pdf", "plan", "design", "chrome", "file", "sheet",
+  "lock", "locked", "approve", "approved", "phase", "step", "stage",
+  "run", "build", "make", "create", "generate", "redo", "fix", "change", "update",
+]);
+
+/**
+ * Detects when a LONG mic transcript is actually Maverick's own speaker output echoing back.
+ * NEVER classifies short direct user commands (< 6 non-command words like "open the pdf" or
+ * "yes lock phase one") as echo!
+ */
 function isLikelyAssistantEcho(userText: string, assistantText: string): boolean {
   const uWords = extractMeaningfulSpeech(userText)
     .split(/\s+/)
-    .filter((w) => w.length >= 3);
-  if (uWords.length < 2) return false;
+    .filter((w) => w.length >= 3 && !COMMAND_STOP_WORDS.has(w));
+  if (uWords.length < 6) return false;
   const aSet = new Set(
     extractMeaningfulSpeech(assistantText)
       .split(/\s+/)
-      .filter((w) => w.length >= 3)
+      .filter((w) => w.length >= 3 && !COMMAND_STOP_WORDS.has(w))
   );
   if (aSet.size === 0) return false;
   const matched = uWords.filter((w) => aSet.has(w)).length;
-  return matched / uWords.length >= 0.6;
+  return matched / uWords.length >= 0.75;
 }
 
 export interface StageBarrierDecision {
@@ -123,6 +136,7 @@ export class StageTurnBarrier {
   private lastStageTool: string | null = null;
   private lastStageCompletedAt = 0;
   private turnCompletedSinceLock = false;
+  private openedArtifactInCurrentTurn = false;
   private isAssistantSpeaking = false;
   private assistantEndedAt = 0;
   private lastAssistantOutput = "";
@@ -132,8 +146,8 @@ export class StageTurnBarrier {
   private readonly postSpeechEchoCooldownMs: number;
 
   constructor(options?: { postToolCooldownMs?: number; postSpeechEchoCooldownMs?: number }) {
-    this.postToolCooldownMs = options?.postToolCooldownMs ?? 2500;
-    this.postSpeechEchoCooldownMs = options?.postSpeechEchoCooldownMs ?? 1800;
+    this.postToolCooldownMs = options?.postToolCooldownMs ?? 800;
+    this.postSpeechEchoCooldownMs = options?.postSpeechEchoCooldownMs ?? 450;
   }
 
   /** Called whenever Maverick emits audio or outputTranscription chunks. */
@@ -147,7 +161,7 @@ export class StageTurnBarrier {
   /** Called when Gemini Live emits `serverContent.inputTranscription.text`. */
   recordUserAudioTranscript(delta: string, now = Date.now()): void {
     if (!delta) return;
-    // Ignore speaker feedback while Maverick is actively speaking or immediately after finishing!
+    // Ignore speaker feedback while Maverick is actively speaking or in the brief 450ms acoustic tail
     if (this.isAssistantSpeaking) {
       return;
     }
@@ -157,7 +171,12 @@ export class StageTurnBarrier {
     if (this.stageLockActive && now - this.lastStageCompletedAt < this.postToolCooldownMs) {
       return;
     }
-    if (this.lastAssistantOutput && isLikelyAssistantEcho(delta, this.lastAssistantOutput)) {
+    if (
+      this.lastAssistantOutput &&
+      this.assistantEndedAt > 0 &&
+      now - this.assistantEndedAt < 5000 &&
+      isLikelyAssistantEcho(delta, this.lastAssistantOutput)
+    ) {
       return;
     }
     this.userSpeechSinceLock = `${this.userSpeechSinceLock} ${delta}`.slice(-400);
@@ -169,6 +188,7 @@ export class StageTurnBarrier {
     this.userSpeechSinceLock = `${this.userSpeechSinceLock} ${text.trim()}`.slice(-400);
     this.userTypedSinceLock = true;
     this.turnCompletedSinceLock = true;
+    this.openedArtifactInCurrentTurn = false;
     this.isAssistantSpeaking = false;
   }
 
@@ -176,15 +196,30 @@ export class StageTurnBarrier {
   recordAssistantTurnComplete(now = Date.now()): void {
     this.isAssistantSpeaking = false;
     this.assistantEndedAt = now;
+    this.openedArtifactInCurrentTurn = false;
     if (this.stageLockActive) {
       this.turnCompletedSinceLock = true;
     }
   }
 
+  /** Marks that Chrome/viewer ACTUALLY opened the artifact in this turn so Gemini won't double-open it immediately. */
+  markArtifactOpenedInCurrentTurn(): void {
+    this.openedArtifactInCurrentTurn = true;
+  }
+
+  /** Releases the stage lock if a stage tool failed (ok === false) so the user isn't deadlocked. */
+  releaseLockOnFailure(toolName: string): void {
+    if (this.lastStageTool === toolName) {
+      this.stageLockActive = false;
+      this.lastStageTool = null;
+      this.openedArtifactInCurrentTurn = false;
+    }
+  }
+
   /**
    * Checks whether a tool call is allowed right now.
-   * For any stage-advancing tool (and duplicate artifact-open calls right after a stage tool),
-   * strictly allows at most ONE execution per real non-echo spoken/typed user turn.
+   * For any stage-advancing tool, allows at most ONE execution per real user turn.
+   * For hac_open_artifact, ONLY blocks a redundant same-turn auto-open when Chrome ALREADY opened the file!
    */
   checkAndConsume(toolName: string, now = Date.now()): StageBarrierDecision {
     if (STAGE_REVERTING_TOOLS.has(toolName)) {
@@ -192,6 +227,7 @@ export class StageTurnBarrier {
       this.lastStageTool = toolName;
       this.lastStageCompletedAt = now;
       this.turnCompletedSinceLock = false;
+      this.openedArtifactInCurrentTurn = false;
       this.userSpeechSinceLock = "";
       this.userTypedSinceLock = false;
       this.lastAssistantOutput = "";
@@ -199,7 +235,9 @@ export class StageTurnBarrier {
     }
 
     if (SAME_STAGE_ENGINEERING_TOOLS.has(toolName)) {
-      if (this.stageLockActive) {
+      // Allow hac_lock_phase to preserve the current user's speech authorization so
+      // "Locked, generate the PDF" can lock Phase 1 and generate Phase 2 cleanly in one turn!
+      if (toolName !== "hac_lock_phase" && this.stageLockActive) {
         this.userSpeechSinceLock = "";
         this.userTypedSinceLock = false;
         this.lastStageCompletedAt = now;
@@ -208,20 +246,15 @@ export class StageTurnBarrier {
       return { allowed: true };
     }
 
-    // Prevent Maverick from auto-calling hac_open_artifact / open_design_plan_pdf right after
-    // hac_generate_review_pdf / hac_run_layout_outline / hac_route_and_pour already opened Chrome!
+    // ONLY block hac_open_artifact if Chrome ALREADY opened the file in this exact same turn!
+    // Once Maverick finishes speaking (turnCompletedSinceLock) or if the user explicitly asks to open the PDF, ALWAYS ALLOW IT!
     if (ARTIFACT_OPEN_TOOLS.has(toolName)) {
-      if (this.stageLockActive) {
-        const meaningful = extractMeaningfulSpeech(this.userSpeechSinceLock);
-        const userAsked = this.userTypedSinceLock || (this.turnCompletedSinceLock && meaningful.length >= 2);
-        if (!userAsked) {
-          return {
-            allowed: false,
-            reason:
-              `STOP — the file is ALREADY open in Chrome! Do NOT call ${toolName} again. ` +
-              `Stay silent and wait for the engineer to review and respond.`,
-          };
-        }
+      if (this.openedArtifactInCurrentTurn && !this.turnCompletedSinceLock && !this.userTypedSinceLock) {
+        return {
+          allowed: false,
+          reason:
+            `The file was JUST opened in Chrome in this turn. Do NOT call ${toolName} a second time right now — wait for the engineer to review it.`,
+        };
       }
       return { allowed: true };
     }
@@ -256,6 +289,7 @@ export class StageTurnBarrier {
     this.lastStageTool = toolName;
     this.lastStageCompletedAt = now;
     this.turnCompletedSinceLock = false;
+    this.openedArtifactInCurrentTurn = false;
     this.userSpeechSinceLock = "";
     this.userTypedSinceLock = false;
     this.lastAssistantOutput = "";
@@ -266,9 +300,8 @@ export class StageTurnBarrier {
   markStageToolFinished(toolName: string, now = Date.now()): void {
     if (
       STAGE_ADVANCING_TOOLS.has(toolName) ||
-      SAME_STAGE_ENGINEERING_TOOLS.has(toolName) ||
-      STAGE_REVERTING_TOOLS.has(toolName) ||
-      ARTIFACT_OPEN_TOOLS.has(toolName)
+      (SAME_STAGE_ENGINEERING_TOOLS.has(toolName) && toolName !== "hac_lock_phase") ||
+      STAGE_REVERTING_TOOLS.has(toolName)
     ) {
       this.lastStageCompletedAt = now;
       this.userSpeechSinceLock = "";
@@ -282,6 +315,7 @@ export class StageTurnBarrier {
     this.lastStageTool = null;
     this.lastStageCompletedAt = 0;
     this.turnCompletedSinceLock = false;
+    this.openedArtifactInCurrentTurn = false;
     this.isAssistantSpeaking = false;
     this.assistantEndedAt = 0;
     this.lastAssistantOutput = "";
@@ -295,6 +329,7 @@ export class StageTurnBarrier {
       lastStageTool: this.lastStageTool,
       isAssistantSpeaking: this.isAssistantSpeaking,
       turnCompletedSinceLock: this.turnCompletedSinceLock,
+      openedArtifactInCurrentTurn: this.openedArtifactInCurrentTurn,
       meaningfulSpeech: extractMeaningfulSpeech(this.userSpeechSinceLock),
     };
   }

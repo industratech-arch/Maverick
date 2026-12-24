@@ -1486,8 +1486,9 @@ export async function openLocalPdf(
     };
   }
 
-  // Fast, clean Chrome launch on Windows: pass native Windows path directly to chrome.exe (no #rev= fragment, no 3.2s blocking wait!)
+  // Fast, reliable Chrome launch on Windows: open clean file:/// URI in a new Chrome tab (no #rev= fragment)
   if (viewer === "chrome") {
+    const fileUrl = localPathToFileUrl(resolved);
     if (process.platform === "win32") {
       try {
         const scanned = await scanCoreApps();
@@ -1498,11 +1499,10 @@ export async function openLocalPdf(
         }
         const chromeExe = chromeInfo?.exePath;
         if (chromeExe && safeExistsSync(chromeExe)) {
-          // Passing the clean absolute Windows path directly to chrome.exe opens local PDFs reliably in PDFium without file:/// or #rev= issues
-          await spawnDetachedExe(chromeExe, [resolved]);
+          await spawnDetachedExe(chromeExe, ["--new-tab", fileUrl]);
           scheduleMoveForegroundToWorkMonitor();
-          await new Promise((r) => setTimeout(r, 250));
-          logDesktop(`openLocalPdf [win32-chrome-exe] opened ${resolved}`);
+          await new Promise((r) => setTimeout(r, 300));
+          logDesktop(`openLocalPdf [win32-chrome-exe] opened ${fileUrl}`);
           return {
             ok: true,
             executed: true,
@@ -1511,13 +1511,24 @@ export async function openLocalPdf(
             message: `Opened ${label} directly in Google Chrome.`,
           };
         }
+        // If chrome.exe path wasn't discovered, try Windows shell `start chrome` before explorer fallback
+        await launchViaCmdStartSafe("chrome", fileUrl);
+        scheduleMoveForegroundToWorkMonitor();
+        await new Promise((r) => setTimeout(r, 300));
+        logDesktop(`openLocalPdf [win32-cmd-start-chrome] opened ${fileUrl}`);
+        return {
+          ok: true,
+          executed: true,
+          target: resolved,
+          verifiedRunning: true,
+          message: `Opened ${label} in Google Chrome.`,
+        };
       } catch (err) {
         logDesktop(
           `openLocalPdf [win32-chrome-exe] fallback after error: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     } else {
-      const fileUrl = localPathToFileUrl(resolved);
       const chromeSpec = CORE_APPS.find((s) => s.id === "chrome")!;
       const launched = await launchCoreAppInternal(chromeSpec, fileUrl);
       if (launched.ok) {
