@@ -2585,35 +2585,54 @@ function buildUniversalKicadSchematicFromPlan(
   const placeComponents = stage !== "frame";
   const placeNets = stage === "nets" || stage === "full";
 
+  // Track column centers so the orthogonal wire router places vertical channels in the open whitespace BETWEEN columns
+  const columnCentersX: number[] = [];
+  const partColIdxByRef = new Map<string, number>();
+  let lowestPartBottomY = 127.0;
+
   if (placeComponents) {
-    // Classify parts into 4 clean left-to-right functional zones
+    // Classify parts into 4 clean left-to-right functional stages:
+    // Stage 0: Input / Protection / Triggers
+    // Stage 1: Control / Drivers / Logic / Biasing
+    // Stage 2: Power Switching / Bridge / Inductors / Relays
+    // Stage 3: Output / Load Connectors / Heatsinks
     const zoneInput: typeof plan.parts = [];
-    const zoneCore: typeof plan.parts = [];
-    const zonePassives: typeof plan.parts = [];
+    const zoneControl: typeof plan.parts = [];
+    const zonePower: typeof plan.parts = [];
     const zoneOutput: typeof plan.parts = [];
 
     for (const p of plan.parts) {
       const ref = p.ref.toUpperCase();
       const desc = `${p.name} ${p.purpose}`.toLowerCase();
       if (
+        p.role === "output_conn" ||
+        ref.startsWith("HS") ||
+        (ref.startsWith("J") && /out|load|spk|motor|armature|relay|fan/i.test(desc))
+      ) {
+        zoneOutput.push(p);
+      } else if (
         p.role === "input_conn" ||
         p.role === "fuse" ||
         p.role === "tvs" ||
         p.role === "reverse_diode" ||
-        (ref.startsWith("J") && p.role !== "output_conn" && !/out|load|spk|motor|relay/i.test(desc))
+        p.role === "input_cap_bulk" ||
+        p.role === "input_cap_ceramic" ||
+        ref.startsWith("J")
       ) {
         zoneInput.push(p);
-      } else if (
-        p.role === "output_conn" ||
-        ref.startsWith("K") ||
-        (ref.startsWith("J") && /out|load|spk|motor|relay/i.test(desc))
-      ) {
-        zoneOutput.push(p);
-      } else if (ref.startsWith("U") || ref.startsWith("Q") || ref.startsWith("Y")) {
-        zoneCore.push(p);
+      } else if (ref.startsWith("Q") || ref.startsWith("K") || ref.startsWith("L")) {
+        zonePower.push(p);
+      } else if (ref.startsWith("U") || ref.startsWith("Y")) {
+        zoneControl.push(p);
+      } else if (/gate|snubber|zobel|output|armature|led|bootstrap/i.test(desc)) {
+        zonePower.push(p);
       } else {
-        zonePassives.push(p);
+        zoneControl.push(p);
       }
+    }
+
+    if (zonePower.length === 0 && zoneControl.length > 4) {
+      zonePower.push(...zoneControl.splice(Math.ceil(zoneControl.length / 2)));
     }
 
     // Resolve unique libId when a custom IC/module has its own unique pinout
@@ -2658,6 +2677,14 @@ function buildUniversalKicadSchematicFromPlan(
       return { lib, pins };
     };
 
+    const registerColumnX = (xVal: number): number => {
+      const snapped = snapGrid254(xVal);
+      const existingIdx = columnCentersX.findIndex((c) => Math.abs(c - snapped) < 1.0);
+      if (existingIdx >= 0) return existingIdx;
+      columnCentersX.push(snapped);
+      return columnCentersX.length - 1;
+    };
+
     const placeZone = (
       items: typeof plan.parts,
       startX: number,
@@ -2666,6 +2693,7 @@ function buildUniversalKicadSchematicFromPlan(
       maxY: number,
       baseRowH: number
     ) => {
+      if (items.length === 0) return startX - colSpacing;
       let cx = snapGrid254(startX);
       let cy = snapGrid254(startY);
       for (const p of items) {
@@ -2676,11 +2704,12 @@ function buildUniversalKicadSchematicFromPlan(
             : lib === "Relay:Relay_SPDT"
             ? 8.89
             : 5.08;
-        const neededStep = snapGrid254(Math.max(baseRowH, estHalfH * 2 + 17.78));
+        const neededStep = snapGrid254(Math.max(baseRowH, estHalfH * 2 + 15.24));
         if (cy + estHalfH > maxY && cy > startY) {
           cy = snapGrid254(startY);
           cx = snapGrid254(cx + colSpacing);
         }
+        const colIdx = registerColumnX(cx);
         parts.push({
           ref: p.ref,
           value: p.value,
@@ -2693,30 +2722,111 @@ function buildUniversalKicadSchematicFromPlan(
           notes: p.purpose,
           pins,
         });
+        partColIdxByRef.set(p.ref.toUpperCase(), colIdx);
+        lowestPartBottomY = Math.max(lowestPartBottomY, cy + estHalfH);
         cy = snapGrid254(cy + neededStep);
       }
       return cx;
     };
 
-    const maxY = paper === "A3" ? 248.92 : 167.64;
-    const xAfterInput = placeZone(zoneInput, 35.56, 48.26, 33.02, maxY, 27.94);
-    const coreStartX = Math.max(91.44, xAfterInput + 45.72);
-    const xAfterCore = placeZone(zoneCore, coreStartX, 55.88, 55.88, maxY, 38.1);
-    const passiveStartX = Math.max(162.56, xAfterCore + 48.26);
-    const xAfterPassives = placeZone(zonePassives, passiveStartX, 48.26, 30.48, maxY, 25.4);
-    const outputStartX = Math.max(paper === "A3" ? 330.2 : 246.38, xAfterPassives + 38.1);
-    placeZone(zoneOutput, Math.min(paper === "A3" ? 381.0 : 264.16, outputStartX), 55.88, 35.56, maxY, 33.02);
+    // Reserve clean top Power Bus + Upper Signal Highways (Y = 25.4..48.26mm) and bottom Highways + GND Bus!
+    const topStartY = 55.88;
+    const maxY = paper === "A3" ? 236.22 : 157.48;
+    const xAfterInput = placeZone(zoneInput, 35.56, topStartY, 48.26, maxY, 27.94);
+    const controlStartX = Math.max(91.44, snapGrid254(xAfterInput + 53.34));
+    const xAfterControl = placeZone(zoneControl, controlStartX, topStartY, 58.42, maxY, 33.02);
+    const powerStartX = Math.max(157.48, snapGrid254(xAfterControl + 55.88));
+    const xAfterPower = placeZone(zonePower, powerStartX, topStartY, 53.34, maxY, 33.02);
+    const outputStartX = Math.max(paper === "A3" ? 317.5 : 228.6, snapGrid254(xAfterPower + 50.8));
+    placeZone(
+      zoneOutput,
+      Math.min(paper === "A3" ? 375.92 : 259.08, outputStartX),
+      topStartY,
+      45.72,
+      maxY,
+      30.48
+    );
+    columnCentersX.sort((a, b) => a - b);
   }
 
   if (placeNets && parts.length > 0) {
     const partByRef = new Map<string, KicadPlacedPart>();
     for (const p of parts) partByRef.set(p.ref.toUpperCase(), p);
 
+    // Build open vertical routing corridors strictly in the whitespace midway between adjacent columns
+    const corridorsX: number[] = [];
+    if (columnCentersX.length <= 1) {
+      corridorsX.push(snapGrid254((columnCentersX[0] ?? 50.8) + 25.4));
+    } else {
+      for (let i = 0; i < columnCentersX.length - 1; i++) {
+        corridorsX.push(snapGrid254((columnCentersX[i] + columnCentersX[i + 1]) / 2));
+      }
+      corridorsX.push(snapGrid254(columnCentersX[columnCentersX.length - 1] + 22.86));
+    }
+    const corridorUsage = new Array<number>(corridorsX.length).fill(0);
+
+    const pickKicadCorridorX = (x1: number, x2: number): number => {
+      const mid = (x1 + x2) / 2;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < corridorsX.length; i++) {
+        const d = Math.abs(corridorsX[i] - mid);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      const slot = corridorUsage[bestIdx]++;
+      const laneOffset = ((slot % 7) - 3) * 2.54;
+      return roundMm(snapGrid254(corridorsX[bestIdx] + laneOffset));
+    };
+
+    const rawWires: KicadWireSegment[] = [];
+    const addWireSeg = (x1: number, y1: number, x2: number, y2: number) => {
+      const sx1 = roundMm(snapGrid254(x1));
+      const sy1 = roundMm(snapGrid254(y1));
+      const sx2 = roundMm(snapGrid254(x2));
+      const sy2 = roundMm(snapGrid254(y2));
+      if (Math.abs(sx1 - sx2) < 0.01 && Math.abs(sy1 - sy2) < 0.01) return;
+      rawWires.push({ x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
+    };
+
+    const isGndName = (name: string) =>
+      /^(gnd|pgnd|agnd|dgnd|vss|0v|com|return)$/i.test(name.trim());
+    const isPowerName = (name: string) =>
+      /^(\+|vcc|vdd|vin|vbus|vmot|vbat|vout|vsupply|12v|24v|5v|3v3|48v|100v)/i.test(name.trim()) &&
+      !isGndName(name);
+
+    const powerNets = plan.nets.filter((n) => isPowerName(n.name));
+    const primaryPowerNet =
+      powerNets.find((n) => /prot|vmot|vbus|vin|vcc/i.test(n.name) && !/raw/i.test(n.name)) ||
+      powerNets[0];
+    const auxPowerNet = powerNets.find((n) => n !== primaryPowerNet && /12v|5v|3v3|drv/i.test(n.name));
+
+    const yPrimaryPowerBus = 27.94;
+    const yAuxPowerBus = 33.02;
+    const upperHighwayBaseY = 38.1;
+    const lowerHighwayBaseY = snapGrid254(Math.min(paper === "A3" ? 259.08 : 175.26, lowestPartBottomY + 10.16));
+    const yGndBus = snapGrid254(Math.min(paper === "A3" ? 274.32 : 187.96, lowerHighwayBaseY + 12.7));
+    let upperHighwayIdx = 0;
+    let lowerHighwayIdx = 0;
     let pwrIdx = 1;
     const stubLen = 5.08;
 
-    for (const net of plan.nets) {
-      const isGnd = net.name.toUpperCase() === "GND";
+    interface KicadPinNode {
+      ref: string;
+      pin: string;
+      posX: number;
+      posY: number;
+      tipX: number;
+      tipY: number;
+      dx: number;
+      dy: number;
+      colIdx: number;
+    }
+
+    const collectNetNodes = (net: (typeof plan.nets)[number]): KicadPinNode[] => {
+      const nodes: KicadPinNode[] = [];
       for (const conn of net.connections) {
         const part = partByRef.get(conn.ref.toUpperCase());
         if (!part) continue;
@@ -2724,11 +2834,6 @@ function buildUniversalKicadSchematicFromPlan(
         const local = getLocalPinCoords(part.lib, conn.pin, part.pins);
         const angle = local.angle ?? 0;
 
-        // Outward stub direction from the pin tip (KiCad schematic Y grows downward!)
-        // Pin angle 0 = pin points right into body -> outward tip is LEFT (-x)
-        // Pin angle 180 = pin points left into body -> outward tip is RIGHT (+x)
-        // Pin angle 270 = pin points down into body (top pin) -> outward tip is UP (-y)
-        // Pin angle 90 = pin points up into body (bottom pin) -> outward tip is DOWN (+y)
         let dx = -1;
         let dy = 0;
         if (angle === 180) {
@@ -2742,39 +2847,283 @@ function buildUniversalKicadSchematicFromPlan(
           dy = 1;
         }
 
-        const sx = roundMm(pos.x + dx * stubLen);
-        const sy = roundMm(pos.y + dy * stubLen);
-        wires.push({ x1: pos.x, y1: pos.y, x2: sx, y2: sy });
+        const px = roundMm(snapGrid254(pos.x));
+        const py = roundMm(snapGrid254(pos.y));
+        const tx = roundMm(snapGrid254(px + dx * stubLen));
+        const ty = roundMm(snapGrid254(py + dy * stubLen));
+        addWireSeg(px, py, tx, ty);
 
-        if (isGnd && dy > 0) {
-          // Place crisp KiCad power:GND symbol directly under downward pins
-          parts.push({
-            ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
-            value: "GND",
-            footprint: "",
-            lib: "power:GND",
-            x: sx,
-            y: sy,
-            rotation: 0,
-          });
-        } else if (isGnd) {
-          // Drop a short 2.54mm vertical leg and place power:GND
-          const gx = sx;
-          const gy = roundMm(sy + 2.54);
-          wires.push({ x1: sx, y1: sy, x2: gx, y2: gy });
-          parts.push({
-            ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
-            value: "GND",
-            footprint: "",
-            lib: "power:GND",
-            x: gx,
-            y: gy,
-            rotation: 0,
-          });
-        } else {
-          // Non-GND net: attach clean KiCad Net Label at stub endpoint
-          labels.push({ name: net.name, x: sx, y: sy });
+        nodes.push({
+          ref: conn.ref.toUpperCase(),
+          pin: conn.pin,
+          posX: px,
+          posY: py,
+          tipX: tx,
+          tipY: ty,
+          dx,
+          dy,
+          colIdx: partColIdxByRef.get(conn.ref.toUpperCase()) ?? 0,
+        });
+      }
+      return nodes;
+    };
+
+    for (const net of plan.nets) {
+      const nodes = collectNetNodes(net);
+      if (nodes.length === 0) continue;
+
+      // 1. GND NET: Wire bottom-row GND pins to continuous bottom GND bus + drop clean power:GND symbols on upper pins
+      if (isGndName(net.name)) {
+        const busXs: number[] = [];
+        for (const nd of nodes) {
+          const nearBottom = yGndBus - nd.tipY <= 33.02 && nd.dy >= 0;
+          if (nearBottom) {
+            addWireSeg(nd.tipX, nd.tipY, nd.tipX, yGndBus);
+            busXs.push(nd.tipX);
+          } else if (nd.dy > 0) {
+            parts.push({
+              ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
+              value: "GND",
+              footprint: "",
+              lib: "power:GND",
+              x: nd.tipX,
+              y: nd.tipY,
+              rotation: 0,
+            });
+          } else {
+            const gy = roundMm(snapGrid254(nd.tipY + 2.54));
+            addWireSeg(nd.tipX, nd.tipY, nd.tipX, gy);
+            parts.push({
+              ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
+              value: "GND",
+              footprint: "",
+              lib: "power:GND",
+              x: nd.tipX,
+              y: gy,
+              rotation: 0,
+            });
+          }
         }
+        if (busXs.length >= 2) {
+          const minBx = Math.min(...busXs);
+          const maxBx = Math.max(...busXs);
+          addWireSeg(minBx, yGndBus, maxBx, yGndBus);
+          const midBx = roundMm(snapGrid254((minBx + maxBx) / 2));
+          parts.push({
+            ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
+            value: "GND",
+            footprint: "",
+            lib: "power:GND",
+            x: midBx,
+            y: yGndBus,
+            rotation: 0,
+          });
+        } else if (busXs.length === 1) {
+          parts.push({
+            ref: `#PWR${String(pwrIdx++).padStart(2, "0")}`,
+            value: "GND",
+            footprint: "",
+            lib: "power:GND",
+            x: busXs[0],
+            y: yGndBus,
+            rotation: 0,
+          });
+        }
+        continue;
+      }
+
+      // 2. PRIMARY & AUX POWER RAILS: Continuous top Power Bus + orthogonal risers from every power pin!
+      if (isPowerName(net.name) && (net === primaryPowerNet || net === auxPowerNet)) {
+        const railY = net === primaryPowerNet ? yPrimaryPowerBus : yAuxPowerBus;
+        const tapXs: number[] = [];
+        for (const nd of nodes) {
+          if (nd.tipY - railY <= 35.56 && nd.dy <= 0) {
+            addWireSeg(nd.tipX, nd.tipY, nd.tipX, railY);
+            tapXs.push(nd.tipX);
+          } else {
+            const cx = pickKicadCorridorX(nd.tipX, nd.tipX + (nd.dx < 0 ? -18 : 18));
+            addWireSeg(nd.tipX, nd.tipY, cx, nd.tipY);
+            addWireSeg(cx, nd.tipY, cx, railY);
+            tapXs.push(cx);
+          }
+        }
+        if (tapXs.length >= 2) {
+          const minRx = Math.min(...tapXs);
+          const maxRx = Math.max(...tapXs);
+          addWireSeg(minRx, railY, maxRx, railY);
+          labels.push({ name: net.name, x: roundMm(snapGrid254(minRx + 5.08)), y: railY });
+        } else if (tapXs.length === 1) {
+          labels.push({ name: net.name, x: tapXs[0], y: railY });
+        }
+        continue;
+      }
+
+      // 3. ALL SIGNAL / GATE / FEEDBACK / BRIDGE / OUTPUT NETS:
+      // Real MST Orthogonal Manhattan Wire Routing connecting EVERY pin physically on KiCad's 2.54mm grid!
+      if (nodes.length === 1) {
+        labels.push({ name: net.name, x: nodes[0].tipX, y: nodes[0].tipY });
+        continue;
+      }
+
+      const nCount = nodes.length;
+      const inTree = new Array<boolean>(nCount).fill(false);
+      const parent = new Array<number>(nCount).fill(-1);
+      const dist = new Array<number>(nCount).fill(Infinity);
+      dist[0] = 0;
+
+      const mstEdges: Array<[KicadPinNode, KicadPinNode]> = [];
+      for (let step = 0; step < nCount; step++) {
+        let u = -1;
+        for (let i = 0; i < nCount; i++) {
+          if (!inTree[i] && (u === -1 || dist[i] < dist[u])) u = i;
+        }
+        if (u === -1) break;
+        inTree[u] = true;
+        if (parent[u] !== -1) {
+          mstEdges.push([nodes[parent[u]], nodes[u]]);
+        }
+        for (let v = 0; v < nCount; v++) {
+          if (inTree[v]) continue;
+          const d = Math.abs(nodes[u].tipX - nodes[v].tipX) + Math.abs(nodes[u].tipY - nodes[v].tipY);
+          if (d < dist[v]) {
+            dist[v] = d;
+            parent[v] = u;
+          }
+        }
+      }
+
+      let netLabelPlaced = false;
+      for (const [a, b] of mstEdges) {
+        const colDiff = Math.abs(a.colIdx - b.colIdx);
+        if (Math.abs(a.tipY - b.tipY) < 0.01 && colDiff <= 1) {
+          // Direct clean horizontal wire
+          addWireSeg(a.tipX, a.tipY, b.tipX, b.tipY);
+          if (!netLabelPlaced) {
+            labels.push({
+              name: net.name,
+              x: roundMm(snapGrid254((a.tipX + b.tipX) / 2)),
+              y: a.tipY,
+            });
+            netLabelPlaced = true;
+          }
+        } else if (colDiff >= 2) {
+          // Cross-stage connection: 5-segment obstacle-free Manhattan route via top or bottom highway lane
+          const corA = pickKicadCorridorX(a.tipX, a.tipX < b.tipX ? a.tipX + 20 : a.tipX - 20);
+          const corB = pickKicadCorridorX(b.tipX, b.tipX < a.tipX ? b.tipX + 20 : b.tipX - 20);
+          const avgY = (a.tipY + b.tipY) / 2;
+          const midSheetY = (55.88 + lowestPartBottomY) / 2;
+          const highwayY =
+            avgY <= midSheetY
+              ? roundMm(snapGrid254(upperHighwayBaseY + (upperHighwayIdx++ % 4) * 2.54))
+              : roundMm(snapGrid254(lowerHighwayBaseY + (lowerHighwayIdx++ % 4) * 2.54));
+
+          addWireSeg(a.tipX, a.tipY, corA, a.tipY);
+          addWireSeg(corA, a.tipY, corA, highwayY);
+          addWireSeg(corA, highwayY, corB, highwayY);
+          addWireSeg(corB, highwayY, corB, b.tipY);
+          addWireSeg(corB, b.tipY, b.tipX, b.tipY);
+
+          if (!netLabelPlaced) {
+            labels.push({
+              name: net.name,
+              x: roundMm(snapGrid254((corA + corB) / 2)),
+              y: highwayY,
+            });
+            netLabelPlaced = true;
+          }
+        } else {
+          // Same-column or adjacent-column 3-segment Manhattan wire inside dedicated open vertical corridor
+          const chanX =
+            colDiff === 0
+              ? pickKicadCorridorX(a.tipX, a.tipX + (a.dx < 0 ? -18 : 18))
+              : pickKicadCorridorX(a.tipX, b.tipX);
+          addWireSeg(a.tipX, a.tipY, chanX, a.tipY);
+          addWireSeg(chanX, a.tipY, chanX, b.tipY);
+          addWireSeg(chanX, b.tipY, b.tipX, b.tipY);
+
+          if (!netLabelPlaced) {
+            labels.push({
+              name: net.name,
+              x: roundMm(snapGrid254((a.tipX + chanX) / 2)),
+              y: a.tipY,
+            });
+            netLabelPlaced = true;
+          }
+        }
+      }
+      if (!netLabelPlaced) {
+        labels.push({ name: net.name, x: nodes[0].tipX, y: nodes[0].tipY });
+      }
+    }
+
+    // Finalize orthogonal wire segments: split any segment touched internally by a T-junction endpoint,
+    // deduplicate identical segments, and emit real KiCad (junction ...) dots at every vertex with degree >= 3!
+    const allEndpoints: Array<{ x: number; y: number }> = [];
+    for (const w of rawWires) {
+      allEndpoints.push({ x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 });
+    }
+
+    const dedupSegKeys = new Set<string>();
+    const splitWires: KicadWireSegment[] = [];
+    const pushFinalSeg = (x1: number, y1: number, x2: number, y2: number) => {
+      if (Math.abs(x1 - x2) < 0.01 && Math.abs(y1 - y2) < 0.01) return;
+      const aKey = `${x1.toFixed(2)},${y1.toFixed(2)}`;
+      const bKey = `${x2.toFixed(2)},${y2.toFixed(2)}`;
+      const segKey = aKey < bKey ? `${aKey}|${bKey}` : `${bKey}|${aKey}`;
+      if (dedupSegKeys.has(segKey)) return;
+      dedupSegKeys.add(segKey);
+      splitWires.push({ x1, y1, x2, y2 });
+    };
+
+    for (const w of rawWires) {
+      const isHoriz = Math.abs(w.y1 - w.y2) < 0.01;
+      const isVert = Math.abs(w.x1 - w.x2) < 0.01;
+      if (isHoriz) {
+        const minX = Math.min(w.x1, w.x2);
+        const maxX = Math.max(w.x1, w.x2);
+        const cuts = new Set<number>([minX, maxX]);
+        for (const pt of allEndpoints) {
+          if (Math.abs(pt.y - w.y1) < 0.01 && pt.x > minX + 0.01 && pt.x < maxX - 0.01) {
+            cuts.add(pt.x);
+          }
+        }
+        const sortedCuts = Array.from(cuts).sort((a, b) => a - b);
+        for (let i = 0; i < sortedCuts.length - 1; i++) {
+          pushFinalSeg(sortedCuts[i], w.y1, sortedCuts[i + 1], w.y1);
+        }
+      } else if (isVert) {
+        const minY = Math.min(w.y1, w.y2);
+        const maxY = Math.max(w.y1, w.y2);
+        const cuts = new Set<number>([minY, maxY]);
+        for (const pt of allEndpoints) {
+          if (Math.abs(pt.x - w.x1) < 0.01 && pt.y > minY + 0.01 && pt.y < maxY - 0.01) {
+            cuts.add(pt.y);
+          }
+        }
+        const sortedCuts = Array.from(cuts).sort((a, b) => a - b);
+        for (let i = 0; i < sortedCuts.length - 1; i++) {
+          pushFinalSeg(w.x1, sortedCuts[i], w.x1, sortedCuts[i + 1]);
+        }
+      } else {
+        pushFinalSeg(w.x1, w.y1, w.x2, w.y2);
+      }
+    }
+
+    const vertexDegree = new Map<string, { x: number; y: number; count: number }>();
+    const bumpVertex = (x: number, y: number) => {
+      const k = `${x.toFixed(2)},${y.toFixed(2)}`;
+      const prev = vertexDegree.get(k);
+      if (prev) prev.count++;
+      else vertexDegree.set(k, { x, y, count: 1 });
+    };
+    for (const seg of splitWires) {
+      wires.push(seg);
+      bumpVertex(seg.x1, seg.y1);
+      bumpVertex(seg.x2, seg.y2);
+    }
+    for (const v of vertexDegree.values()) {
+      if (v.count >= 3) {
+        junctions.push({ x: v.x, y: v.y });
       }
     }
   }
@@ -2786,7 +3135,7 @@ function buildUniversalKicadSchematicFromPlan(
       ? `${paper} frame & title block created`
       : stage === "components"
       ? `Placed ${realPartCount} approved components onto ${paper} schematic`
-      : `Built complete wired KiCad schematic (${realPartCount} components, ${wires.length} wire stubs, ${plan.nets.length} nets)`;
+      : `Built complete orthogonally wired KiCad schematic (${realPartCount} components, ${wires.length} wire segments, ${junctions.length} junctions, ${plan.nets.length} nets)`;
 
   const stepLog = [
     ...(ctx.sameProject && ctx.existing && Array.isArray(ctx.existing.stepLog)

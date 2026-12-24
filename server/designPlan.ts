@@ -163,6 +163,7 @@ export interface EngineeringDesignPlan {
   summary: string;
   projectDir: string;
   pdfPath: string;
+  pdfOpenedToUser?: boolean;
   specs: DesignPlanSpecs;
   calculations: DesignPlanCalculation[];
   thermalAnalysis?: DesignPlanThermalAnalysis;
@@ -504,6 +505,7 @@ export async function createDesignPlan(
     summary: baseline.summary,
     projectDir,
     pdfPath: buildRevisionPdfPath(projectDir, slug, initialRev),
+    pdfOpenedToUser: false,
     specs: baseline.specs,
     calculations: baseline.calculations,
     thermalAnalysis,

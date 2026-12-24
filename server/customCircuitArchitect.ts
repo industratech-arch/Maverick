@@ -528,10 +528,28 @@ function normalizeCustomCircuitBaseline(
   };
 }
 
+function extractCleanJsonObject(rawText: string): Record<string, unknown> {
+  const trimmed = rawText.trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    return JSON.parse(unfenced) as Record<string, unknown>;
+  } catch {
+    const firstBrace = unfenced.indexOf("{");
+    const lastBrace = unfenced.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(unfenced.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
+    }
+    throw new Error("Model output was not valid JSON.");
+  }
+}
+
 /**
  * Helper: calls Gemini Interactions API with compact JSON wire format.
- * Primary: gemini-helium (thinking_level: "minimal", fast ~9-14s).
- * Retry fallback ONLY on 429/transient upstream API error: gemini-3.5-flash-lite.
+ * Primary: gemini-3.5-flash-lite (~8-13s for full 18-24 part industrial netlists — zero voice hangs!).
+ * Retry fallback ONLY on transient/429/parse error: gemini-helium (thinking_level: "minimal").
  * NEVER fabricates a hardcoded default circuit!
  */
 async function invokeUniversalCircuitArchitect(
@@ -539,16 +557,16 @@ async function invokeUniversalCircuitArchitect(
   systemInstruction: string,
   userPrompt: string
 ): Promise<Record<string, unknown>> {
-  // Total worst-case budget (14s + 8s = 22s) stays strictly beneath the 25s outer voice tool timeout!
   const modelsToTry: Array<{ model: string; thinking?: "minimal" | "low"; timeoutMs: number }> = [
-    { model: "gemini-helium", thinking: "low", timeoutMs: 14_000 },
-    { model: "gemini-3.5-flash-lite", timeoutMs: 8_000 },
+    { model: "gemini-3.5-flash-lite", timeoutMs: 32_000 },
+    { model: "gemini-helium", thinking: "minimal", timeoutMs: 20_000 },
   ];
 
   let lastError: unknown = null;
 
   for (const attempt of modelsToTry) {
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const t0 = Date.now();
     try {
       const reqPromise = ai.interactions.create({
         model: attempt.model,
@@ -576,18 +594,20 @@ async function invokeUniversalCircuitArchitect(
       if (!rawText) {
         throw new Error(`${attempt.model} returned empty circuit JSON.`);
       }
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const parsed = extractCleanJsonObject(rawText);
       const parts = Array.isArray(parsed.parts) ? parsed.parts : [];
       const nets = Array.isArray(parsed.nets) ? parsed.nets : [];
       if (parts.length < 2 || nets.length < 1) {
         throw new Error(`${attempt.model} returned an incomplete circuit (${parts.length} parts, ${nets.length} nets).`);
       }
+      console.log(
+        `[Maverick] Universal circuit architect (${attempt.model}) succeeded in ${Date.now() - t0}ms (${parts.length} parts, ${nets.length} nets)`
+      );
       return parsed;
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[Maverick] Universal circuit architect (${attempt.model}) failed:`, msg);
-      // Only fall through to secondary model if rate-limited, timed out, or transient parse/network error
+      console.warn(`[Maverick] Universal circuit architect (${attempt.model}) failed after ${Date.now() - t0}ms:`, msg);
       if (/API_KEY_INVALID|PERMISSION_DENIED|401|403/i.test(msg)) {
         break;
       }

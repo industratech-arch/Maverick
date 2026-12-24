@@ -1440,43 +1440,103 @@ export async function openLocalPdf(
     };
   }
 
+  // Verify the PDF on disk is a genuine, non-corrupt %PDF- document before handing it to Chrome
+  try {
+    const stat = fs.statSync(resolved);
+    if (stat.size < 512) {
+      return {
+        ok: false,
+        executed: false,
+        target: resolved,
+        message: `PDF file ${path.basename(resolved)} is too small (${stat.size} bytes) and appears incomplete.`,
+      };
+    }
+    const fd = fs.openSync(resolved, "r");
+    try {
+      const headerBuf = Buffer.alloc(5);
+      fs.readSync(fd, headerBuf, 0, 5, 0);
+      if (headerBuf.toString("ascii") !== "%PDF-") {
+        return {
+          ok: false,
+          executed: false,
+          target: resolved,
+          message: `File ${path.basename(resolved)} is not a valid PDF document (missing %PDF- header).`,
+        };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      executed: false,
+      target: resolved,
+      message: `Could not read PDF file ${path.basename(resolved)}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const label = path.basename(resolved);
+
   if (!isDesktopModeEnabled()) {
     return {
       ok: false,
       executed: false,
       target: resolved,
-      message: `Preview mode saved PDF locally (${path.basename(resolved)}). Open Maverick Desktop to view it automatically.`,
+      message: `Preview mode saved PDF locally (${label}). Open Maverick Desktop to view it automatically.`,
     };
   }
 
-  const fileUrl = localPathToFileUrl(resolved);
-  const label = path.basename(resolved);
-  let revStamp = Date.now();
-  try {
-    revStamp = Math.round(fs.statSync(resolved).mtimeMs) || revStamp;
-  } catch {
-    // Ignore stat errors; file exists check already passed.
-  }
-  const cacheBustedFileUrl = `${fileUrl}#rev=${revStamp}`;
-
+  // Fast, clean Chrome launch on Windows: pass native Windows path directly to chrome.exe (no #rev= fragment, no 3.2s blocking wait!)
   if (viewer === "chrome") {
-    const chromeSpec = CORE_APPS.find((s) => s.id === "chrome")!;
-    const launched = await launchCoreAppInternal(chromeSpec, cacheBustedFileUrl);
-    if (launched.ok) {
-      return {
-        ok: true,
-        executed: true,
-        target: resolved,
-        verifiedRunning: launched.verifiedRunning,
-        pid: launched.pid,
-        message: `Opened ${label} PDF directly in Google Chrome.`,
-      };
+    if (process.platform === "win32") {
+      try {
+        const scanned = await scanCoreApps();
+        let chromeInfo = scanned.chrome;
+        if (!chromeInfo?.installed) {
+          const refreshed = await scanCoreApps(true);
+          chromeInfo = refreshed.chrome;
+        }
+        const chromeExe = chromeInfo?.exePath;
+        if (chromeExe && safeExistsSync(chromeExe)) {
+          // Passing the clean absolute Windows path directly to chrome.exe opens local PDFs reliably in PDFium without file:/// or #rev= issues
+          await spawnDetachedExe(chromeExe, [resolved]);
+          scheduleMoveForegroundToWorkMonitor();
+          await new Promise((r) => setTimeout(r, 250));
+          logDesktop(`openLocalPdf [win32-chrome-exe] opened ${resolved}`);
+          return {
+            ok: true,
+            executed: true,
+            target: resolved,
+            verifiedRunning: true,
+            message: `Opened ${label} directly in Google Chrome.`,
+          };
+        }
+      } catch (err) {
+        logDesktop(
+          `openLocalPdf [win32-chrome-exe] fallback after error: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    } else {
+      const fileUrl = localPathToFileUrl(resolved);
+      const chromeSpec = CORE_APPS.find((s) => s.id === "chrome")!;
+      const launched = await launchCoreAppInternal(chromeSpec, fileUrl);
+      if (launched.ok) {
+        return {
+          ok: true,
+          executed: true,
+          target: resolved,
+          verifiedRunning: launched.verifiedRunning,
+          pid: launched.pid,
+          message: `Opened ${label} directly in Google Chrome.`,
+        };
+      }
     }
   }
 
   if (process.platform === "win32") {
     await launchViaExplorerSafe(resolved);
     scheduleMoveForegroundToWorkMonitor();
+    logDesktop(`openLocalPdf [win32-explorer] opened ${resolved}`);
     return {
       ok: true,
       executed: true,

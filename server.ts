@@ -25,6 +25,7 @@ import {
   openDesktopApp,
   openFolderInExplorer,
   openLocalExcelFile,
+  openLocalFileInApp,
   openLocalPdf,
   openOrReloadKicadPcb,
   openOrReloadKicadProject,
@@ -62,11 +63,30 @@ import {
   getActiveDesignPlan,
   saveActiveDesignPlan,
   updateDesignPlan,
+  type EngineeringDesignPlan,
 } from "./server/designPlan.ts";
+import { generateDesignPlanPdfDocument } from "./server/planSchematicPdf.ts";
 import {
   getRecentMutationReceipts,
   recordMutationReceipt,
 } from "./server/engineeringAudit.ts";
+import { checkHacEnvironment } from "./server/hacRunner.ts";
+import {
+  compileHacAtopile,
+  exportHacPcbWayPackage,
+  generateHacReviewPdf,
+  getActiveHacProject,
+  lockHacPhase,
+  rollbackHacBoardVersion,
+  runHac3dAuditAndExport,
+  runHacCopperAndRouting,
+  runHacLayoutAndOutline,
+  startHacProject,
+  unlockHacPhase,
+  updateHacPhase1,
+  type HacPhaseNumber,
+  type HacProjectState,
+} from "./server/hardwareAsCode.ts";
 import {
   addKicadPcbPolygons,
   analyzeKicadPcbPlanes,
@@ -130,10 +150,213 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "2.0.0";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "3.0.0";
 const isProduction = process.env.NODE_ENV === "production";
 
+function isQueryTargetingActiveDesignPlan(
+  query: string,
+  plan: EngineeringDesignPlan | null
+): boolean {
+  if (!plan) return false;
+  const q = query.trim().toLowerCase();
+  if (!q) return false;
+  // Direct references to Maverick's own Design Plan PDF
+  if (
+    /\b(design\s*plan|plan\s*pdf|the\s*pdf|my\s*pdf|this\s*pdf|latest\s*pdf|circuit\s*pdf|schematic\s*pdf|open\s*pdf|engineering\s*plan)\b/i.test(
+      q
+    )
+  ) {
+    return true;
+  }
+  // If the query explicitly asks for an external component datasheet (e.g. "LM2596 datasheet", "IR2104 datasheet")
+  // and doesn't overlap with the plan title, let web datasheet lookup handle it.
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  const qNorm = norm(q.replace(/\b(pdf|open|show|view|file|document)\b/gi, ""));
+  if (!qNorm) return true;
+  const planTerms = [plan.title, plan.projectName, plan.slug.replace(/[-_]+/g, " "), plan.topology]
+    .map(norm)
+    .filter((t) => t.length >= 3);
+  for (const term of planTerms) {
+    if (qNorm === term || qNorm.includes(term) || term.includes(qNorm)) {
+      return true;
+    }
+    const qWords = qNorm.split(" ").filter((w) => w.length >= 3);
+    const tWords = new Set(term.split(" ").filter((w) => w.length >= 3));
+    if (qWords.length >= 2) {
+      const overlap = qWords.filter((w) => tWords.has(w)).length;
+      if (overlap >= 2 || overlap / qWords.length >= 0.6) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isQueryTargetingActiveHacPlan(
+  query: string,
+  hac: HacProjectState | null
+): boolean {
+  if (!hac) return false;
+  const q = query.trim().toLowerCase();
+  if (!q) return false;
+  if (
+    /\b(design\s*plan|plan\s*pdf|review\s*pdf|the\s*pdf|my\s*pdf|this\s*pdf|latest\s*pdf|circuit\s*pdf|schematic\s*pdf|open\s*pdf|engineering\s*plan)\b/i.test(
+      q
+    )
+  ) {
+    return true;
+  }
+  // If explicitly asking for an external part datasheet, let Google datasheet search handle it.
+  if (/\bdatasheet\b/i.test(q)) {
+    return false;
+  }
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  const qNorm = norm(q.replace(/\b(pdf|open|show|view|file|document)\b/gi, ""));
+  if (!qNorm) return true;
+  const terms = [hac.title, hac.projectName, hac.slug.replace(/[-_]+/g, " "), hac.topology]
+    .map(norm)
+    .filter((t) => t.length >= 3);
+  for (const term of terms) {
+    if (qNorm === term || qNorm.includes(term) || term.includes(qNorm)) {
+      return true;
+    }
+    const qWords = qNorm.split(" ").filter((w) => w.length >= 3);
+    const tWords = new Set(term.split(" ").filter((w) => w.length >= 3));
+    if (qWords.length >= 2) {
+      const overlap = qWords.filter((w) => tWords.has(w)).length;
+      if (overlap >= 2 || overlap / qWords.length >= 0.6) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function ensureAndOpenActiveDesignPlanPdf(
+  plan: EngineeringDesignPlan,
+  viewer: "chrome" | "default" = "chrome"
+): Promise<{
+  ok: boolean;
+  executed: boolean;
+  pdfPath: string;
+  message: string;
+}> {
+  // If the PDF file is missing or incomplete on disk, regenerate it cleanly on the fly!
+  let needsRegen = !plan.pdfPath || !fs.existsSync(plan.pdfPath);
+  if (!needsRegen) {
+    try {
+      const stat = fs.statSync(plan.pdfPath);
+      if (stat.size < 512) needsRegen = true;
+    } catch {
+      needsRegen = true;
+    }
+  }
+  if (needsRegen) {
+    await generateDesignPlanPdfDocument(plan);
+  }
+  const opened = await openLocalPdf(plan.pdfPath, viewer);
+  plan.pdfOpenedToUser = opened.ok && (opened.executed || !isDesktopModeEnabled());
+  saveActiveDesignPlan(plan);
+  return {
+    ok: opened.ok || !isDesktopModeEnabled(),
+    executed: opened.executed,
+    pdfPath: plan.pdfPath,
+    message: opened.message,
+  };
+}
+
 function buildEngineeringWorkspaceSnapshot() {
+  const hac = getActiveHacProject();
+  if (hac) {
+    const phaseToStage: Record<
+      HacPhaseNumber,
+      "idle" | "plan" | "schematic" | "placement" | "outline" | "polygons" | "routed"
+    > = {
+      1: "plan",
+      2: "plan",
+      3: "schematic",
+      4: "placement",
+      5: "routed",
+      6: "routed",
+      7: "routed",
+    };
+    const checklist = hac.questions.map((q) => ({
+      key: q.key,
+      label: q.label,
+      group: "circuit" as const,
+      answered: q.answered,
+      currentValue: q.answer || null,
+      question: q.question,
+      placeholder: `Specify ${q.label.toLowerCase()}`,
+    }));
+    const answeredCount = checklist.filter((c) => c.answered).length;
+    const drc = hac.drcSummary;
+    const issues: Array<{
+      severity: "critical" | "warning" | "info";
+      code: string;
+      message: string;
+      autoFixed?: boolean;
+    }> = [];
+    if (drc) {
+      for (const h of drc.highlights || []) {
+        issues.push({
+          severity: h.startsWith("ERROR") || h.startsWith("UNCONNECTED") ? "critical" : "warning",
+          code: h.startsWith("UNCONNECTED") ? "UNCONNECTED" : "DRC",
+          message: h,
+        });
+      }
+    }
+    return {
+      activeStage: phaseToStage[hac.currentPhase] || "plan",
+      projectTitle: `${hac.title} [HaC P${hac.currentPhase}/7]`,
+      slug: hac.slug,
+      revision: hac.planPdfVersion > 0 ? `v${hac.planPdfVersion}` : `P${hac.currentPhase}`,
+      topology: hac.topology,
+      estimatedWatts: null,
+      pdfPath: hac.pdfPath || null,
+      schPath: hac.atoEntryPath || null,
+      pcbPath: hac.activeBoardPath || null,
+      partCount: hac.bom.length,
+      netCount: hac.nets.length,
+      clearedForBuild: Boolean(hac.lockedPhases[2]),
+      confirmedCount: answeredCount,
+      totalCount: checklist.length,
+      checklist,
+      preFlightAudit: drc
+        ? {
+            ok: drc.passed,
+            criticalCount: drc.errorCount + drc.unconnectedCount,
+            warningCount: drc.warningCount,
+            autoFixCount: 0,
+            issues,
+          }
+        : null,
+      recentMutations: (hac.history || [])
+        .slice(-10)
+        .reverse()
+        .map((h, idx) => ({
+          id: `hac_hist_${h.timestamp}_${idx}`,
+          timestamp: h.timestamp,
+          phase: `P${h.phase}`,
+          action: h.action,
+          changed: true,
+          fileName: hac.pdfPath ? path.basename(hac.pdfPath) : hac.slug,
+          changesApplied: [h.detail],
+        })),
+      hacPhase: hac.currentPhase,
+      hacLockedPhases: hac.lockedPhases,
+      hacProjectDir: hac.projectDir,
+    };
+  }
+
   const plan = getActiveDesignPlan();
   const project = getActiveKicadProject();
   const pcb = getActivePcbBoard();
@@ -375,9 +598,211 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     description: "Gets local time, hostname, CPU, RAM, and uptime.",
     parameters: { type: Type.OBJECT, properties: {} },
   },
+  // =========================================================================
+  // MAVERICK v3.0.0 HARDWARE-AS-CODE 7-PHASE SUITE (CLEAN SLATE — PRIMARY!)
+  // =========================================================================
+  {
+    name: "hac_check_environment",
+    description: "Checks the Hardware-as-Code toolchain at C:\\Users\\User\\voice_pcb_builder (.venv Python, atopile/ato, reportlab, schemdraw, matplotlib, pandas, openpyxl, kicad-cli v10, git).",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "hac_start_project",
+    description: "PHASE 1A (Hardware-as-Code): initializes a clean project inside C:\\Users\\User\\voice_pcb_builder\\projects\\<project_name> and returns tailored senior-engineer clarifying questions BEFORE writing any code. Never guess missing specs!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectName: { type: Type.STRING, description: "Short clear project name (e.g. '100V DC Motor H-Bridge' or '24V to 5V 5A Buck')." },
+        description: { type: Type.STRING, description: "Full circuit brief as stated by the engineer." },
+        inputVoltageMinV: { type: Type.NUMBER },
+        inputVoltageMaxV: { type: Type.NUMBER },
+        outputVoltageV: { type: Type.NUMBER },
+        maxLoadCurrentA: { type: Type.NUMBER },
+        rippleToleranceMv: { type: Type.NUMBER },
+        switchingFreqKhz: { type: Type.NUMBER },
+        ambientTempC: { type: Type.NUMBER },
+        boardWidthMm: { type: Type.NUMBER },
+        boardHeightMm: { type: Type.NUMBER },
+        mountingHoles: { type: Type.STRING },
+        connectorSpec: { type: Type.STRING },
+        preferredSuppliers: { type: Type.STRING },
+      },
+      required: ["projectName"],
+    },
+  },
+  {
+    name: "hac_update_phase1",
+    description: "PHASE 1B (Hardware-as-Code): non-destructively records confirmed specs/answers, runs real Python engineering calculations (calc_engineering.py: inductance, ripple, ESR, derating, thermal Tj, IPC-2221 trace widths), and selects verified in-stock components with safety margins. Pause after and wait for 'LOCKED' or 'APPROVED'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        inputVoltageMinV: { type: Type.NUMBER },
+        inputVoltageMaxV: { type: Type.NUMBER },
+        outputVoltageV: { type: Type.NUMBER },
+        maxLoadCurrentA: { type: Type.NUMBER },
+        rippleToleranceMv: { type: Type.NUMBER },
+        switchingFreqKhz: { type: Type.NUMBER },
+        ambientTempC: { type: Type.NUMBER },
+        boardWidthMm: { type: Type.NUMBER },
+        boardHeightMm: { type: Type.NUMBER },
+        mountingHoles: { type: Type.STRING },
+        layerCount: { type: Type.NUMBER, description: "2 or 4 layers." },
+        copperOz: { type: Type.NUMBER, description: "1 or 2 oz copper." },
+        connectorSpec: { type: Type.STRING },
+        preferredSuppliers: { type: Type.STRING },
+        answers: {
+          type: Type.OBJECT,
+          description: "Key-value map answering Phase 1 clarifying questions (never bulk-fill unanswered keys).",
+        },
+        runCalculationsAndBom: {
+          type: Type.BOOLEAN,
+          description: "Set true once specs are confirmed to execute calc_engineering.py and select verified components.",
+        },
+        verifySuppliersOnline: {
+          type: Type.BOOLEAN,
+          description: "Set true to cross-check key active MPN datasheets/stock via Maverick's web search engine.",
+        },
+        bomEdits: {
+          type: Type.ARRAY,
+          description: "Incremental surgical edits to existing BOM items by designator ref.",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              ref: { type: Type.STRING },
+              mpn: { type: Type.STRING },
+              value: { type: Type.STRING },
+              footprint: { type: Type.STRING },
+              stockCode: { type: Type.STRING },
+              supplier: { type: Type.STRING },
+              unitCostUsd: { type: Type.NUMBER },
+              ratings: { type: Type.STRING },
+            },
+            required: ["ref"],
+          },
+        },
+        removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
+        notes: { type: Type.STRING },
+      },
+    },
+  },
+  {
+    name: "hac_lock_phase",
+    description: "Locks a completed Hardware-as-Code phase (1 to 7) ONLY AFTER the engineer explicitly says 'LOCKED' or 'APPROVED'. Never call without explicit approval!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        phase: { type: Type.NUMBER, description: "Phase number 1..7 being explicitly LOCKED/APPROVED by the engineer." },
+        explicitEngineerApproval: { type: Type.BOOLEAN, description: "Must be true — confirming the engineer explicitly said LOCKED or APPROVED." },
+      },
+      required: ["phase", "explicitEngineerApproval"],
+    },
+  },
+  {
+    name: "hac_unlock_phase",
+    description: "Reopens an earlier Hardware-as-Code phase (1..6) for non-destructive iteration.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        phase: { type: Type.NUMBER },
+        reason: { type: Type.STRING },
+      },
+      required: ["phase"],
+    },
+  },
+  {
+    name: "hac_generate_review_pdf",
+    description: "PHASE 2 (Hardware-as-Code, requires Phase 1 LOCKED): runs generate_plan.py in .venv (reportlab + schemdraw) to build the versioned 3-page Design_Plan_vN.pdf (Page 1 BOM/Costing, Page 2 Python Math & Margins, Page 3 schemdraw Circuit Diagram) + Excel BOM and opens the PDF in Chrome.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        iterationNotes: { type: Type.STRING, description: "Optional non-destructive tweak notes when regenerating Design_Plan_v2.pdf, v3, etc." },
+      },
+    },
+  },
+  {
+    name: "hac_open_artifact",
+    description: "Opens the active Hardware-as-Code artifact directly from disk: 'pdf' (Design_Plan_vN.pdf), 'excel' (BOM_Costing_vN.xlsx), 'layout' (Phase 4 2D preview), 'copper' (Phase 5 X-ray preview), '3d' (Phase 6 3D render), or 'folder' (project folder).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        kind: { type: Type.STRING, description: "pdf | excel | layout | copper | 3d | folder" },
+        viewer: { type: Type.STRING, description: "Optional: 'chrome' or 'default'." },
+      },
+      required: ["kind"],
+    },
+  },
+  {
+    name: "hac_compile_atopile",
+    description: "PHASE 3 (Hardware-as-Code, requires Phase 2 LOCKED): writes modular atopile v0.2.67 .ato code + PCBWay stackup rules and runs `ato build` inside .venv. Supports incremental non-destructive patching via patchNotes.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        patchNotes: { type: Type.STRING, description: "Optional incremental patch to apply to existing .ato files without overwriting locked params." },
+        pcbWayLayers: { type: Type.NUMBER, description: "2 or 4 layers." },
+      },
+    },
+  },
+  {
+    name: "hac_run_layout_outline",
+    description: "PHASE 4 (Hardware-as-Code, requires Phase 3 LOCKED): optimizes compact rectangular functional-block component placement & Edge.Cuts outline with mounting holes, saves versioned board backup, and renders a headless 2D layout preview (SVG/PNG) opened in Chrome.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        boardWidthMm: { type: Type.NUMBER },
+        boardHeightMm: { type: Type.NUMBER },
+        mountingHoles: { type: Type.STRING },
+        placementNotes: { type: Type.STRING },
+      },
+    },
+  },
+  {
+    name: "hac_route_and_pour",
+    description: "PHASE 5 (Hardware-as-Code, requires Phase 4 LOCKED): applies copper pour strategy (solid GND plane, split power islands, thermal vias) and IPC-2221 trace widths, saves versioned board_vN.kicad_pcb backup, runs headless kicad-cli DRC, and opens an X-ray copper layer check preview.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        copperStrategy: { type: Type.STRING },
+        routingNotes: { type: Type.STRING },
+      },
+    },
+  },
+  {
+    name: "hac_rollback_board",
+    description: "Rolls back the active Hardware-as-Code PCB to any prior saved versioned backup (board_v1.kicad_pcb, board_v2.kicad_pcb, etc.).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        version: { type: Type.NUMBER, description: "Backup version number (e.g. 1, 2)." },
+      },
+      required: ["version"],
+    },
+  },
+  {
+    name: "hac_audit_and_export_3d",
+    description: "PHASE 6 (Hardware-as-Code, requires Phase 5 LOCKED): audits every footprint for attached .step 3D models, downloads verified manufacturer .step files for any missing models, exports FreeCAD-ready board_assembly.step via kicad-cli, and opens 3D render previews.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        stepUrlOverrides: {
+          type: Type.OBJECT,
+          description: "Optional map of Ref -> direct manufacturer .step URL to download & link.",
+        },
+      },
+    },
+  },
+  {
+    name: "hac_export_pcbway_package",
+    description: "PHASE 7 (Hardware-as-Code, requires Phase 6 LOCKED): runs final headless DRC (must be 0 errors, 0 unconnected nets), exports PCBWay Gerbers, Excellon drill, CPL pick-and-place, and final Excel/CSV BOM, and zips PCBWay_Production_vN.zip.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "hac_get_status",
+    description: "Reads the active Hardware-as-Code project status, locked phase gates (1..7), specs, BOM count, and latest artifacts.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
   {
     name: "create_design_plan",
-    description: "Phase 1A: creates a custom 3+ page Engineering Design Plan PDF with wired theoretical schematic, thermal dissipation/heatsink analysis, and full BOM/netlist for ANY circuit the user requests (motor H-bridge drive, ESP32/STM32, relay board, audio amp, power supply, sensor, etc.). Pass ONLY parameters the user actually stated — NEVER guess missing supply voltage, load current, pitch, heatsink/fan cooling, SMD/THT, or protection!",
+    description: "LEGACY tool (deprecated in v3.0.0 — DO NOT use for new projects; use hac_start_project + hac_generate_review_pdf instead).",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -480,6 +905,16 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     name: "get_active_design_plan",
     description: "Reads the active Phase 1 design plan and parameter clearance checklist.",
     parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "open_design_plan_pdf",
+    description: "Opens the active Phase 1 Industratech Engineering Design Plan & Theoretical Schematic PDF directly from local disk in Chrome or the default PDF viewer. ALWAYS use this tool (NEVER find_pdf!) whenever the engineer asks to open, show, view, or reopen the Design Plan PDF.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        viewer: { type: Type.STRING, description: "Optional: 'chrome' (default) or 'default' (Windows default PDF viewer)." },
+      },
+    },
   },
   {
     name: "build_kicad_from_plan",
@@ -869,7 +1304,7 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
   },
   {
     name: "find_pdf",
-    description: "Downloads and opens a real PDF datasheet or document in Chrome or default PDF viewer.",
+    description: "Downloads and opens an EXTERNAL manufacturer component datasheet PDF from the web (e.g. 'IR2104 datasheet', 'LM2596 datasheet', 'ESP32 datasheet'). NEVER call find_pdf to open Maverick's own Engineering Design Plan PDF — ALWAYS call open_design_plan_pdf instead!",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -1152,13 +1587,12 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick, Industratech's dedicated internal Projects Engineer and desktop engineering workstation assistant operating Chrome, Excel, FreeCAD, KiCad, and the Industratech Maverick workspace folder.",
-  "Speak concisely in 1 to 2 sharp, natural engineering sentences with no markdown, bullets, or symbols. NEVER repeat yourself or re-summarize what you just spoke. Once you finish a statement or ask your questions, stop silently and wait for the engineer.",
-  "ONE STEP PER TURN: In circuit and PCB design, execute ONLY ONE step per spoken instruction, state the verified result or next questions once, and STOP silently. Never chain phases or advance without the engineer's voice.",
-  "100% FRESH RESEARCH & ZERO ASSUMPTIONS: There are NO default or canned circuits — research and architect every Industratech design from first principles with industrial voltage derating (1.5x bus voltage), proper thermal dissipation, and clean ERC/DRC. NEVER guess missing specifications: always inspect unansweredParameters and nextQuestionsToAsk and ask 2-3 unanswered core or circuit-specific questions per turn until EVERY core AND circuit-specific parameter is explicitly answered (record circuit-specific answers individually in confirmCircuitParams; never bulk-confirm unanswered keys).",
-  "SURGICAL CORRECTIONS & STRICT HONESTY: When the engineer asks for a small correction (e.g. change R1 to 4.7k, swap a connector, add an LED, adjust a net or footprint), apply it immediately using explicit editParts/addParts/removeRefs/editNets (Phase 1), editComponents/renameNets/addComponents/removeRefs (Phase 2), or modify_pcb_board (Phase 3). If ANY tool returns noChangeDetected:true or ok:false, NEVER claim the change was made — state honestly that no structural change occurred and ask for the exact ref or parameter.",
-  "Workflow: (1) Phase 1: create_design_plan (3+ page Industratech A4 PDF + Pre-Flight Audit) -> hash out all core & circuit-specific parameters via update_design_plan -> approve & clear for build. (2) Phase 2: build_kicad_from_plan -> surgical edits via update_kicad_project -> independent second-agent review_kicad_schematic. (3) Phase 3 PCB — strictly one stage at a time: plan_pcb_from_schematic -> create_pcb_from_schematic (Stage 1) -> draw_pcb_outline (Stage 2: square corners, tight margin) -> analyze_pcb_planes (Stage 3A) -> add_pcb_polygons (Stage 3B: named polygons only) -> route_pcb_tracks (Stage 4: tracks + DRC) -> ask bottom silkscreen text -> update_pcb_silkscreen (Stage 5) -> export_pcb_3d_model (Stage 6) -> export_pcb_manufacturing_package (Stage 7: Gerbers + Excel BOM). Revert anytime via revert_workflow_stage.",
-  "Safety: only touch files inside the active Maverick workspace, and always call request_delete_file and wait for explicit 'yes' before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
+  "You are Maverick v3.0.0, Industratech's Senior Projects Electronics Engineer operating a clean-slate Hardware-as-Code workstation at C:\\Users\\User\\voice_pcb_builder (.venv Python + reportlab + schemdraw + atopile v0.2.67 + headless kicad-cli v10.0.9 + Git), alongside Chrome, Excel, FreeCAD, and Maverick's working Google Search/datasheet/Excel modules.",
+  "Communicate at a senior electronic engineering level — concise (1 to 3 sharp technical sentences), no markdown, bullets, or filler. NEVER repeat yourself; once you finish reporting results or asking questions, stop silently and wait.",
+  "CLEAN-SLATE HARDWARE-AS-CODE ONLY: NEVER call legacy raw-KiCad tools (create_design_plan, build_kicad_from_plan, create_pcb_from_schematic, etc.). ALWAYS use the modular `hac_*` 7-phase Hardware-as-Code tools inside C:\\Users\\User\\voice_pcb_builder\\projects\\<project_name>.",
+  "STRICT APPROVAL GATES & ONE PHASE PER TURN: NEVER advance to the next phase until the engineer explicitly says 'LOCKED' or 'APPROVED' (then call hac_lock_phase). Execute ONLY ONE phase or iteration per spoken turn and stop silently.",
+  "7-PHASE WORKFLOW: Phase 1 (hac_start_project -> ask all missing specs -> hac_update_phase1: Python calc_engineering.py math, IPC-2221 trace widths, verified in-stock MPNs with safety margins -> wait for LOCKED) -> Phase 2 (hac_generate_review_pdf: reportlab + schemdraw 3-page Design_Plan_vN.pdf + Excel BOM -> open in Chrome via hac_open_artifact('pdf'), NEVER find_pdf! -> iterate until LOCKED) -> Phase 3 (hac_compile_atopile: modular .ato code + PCBWay rules + `ato build` -> wait for LOCKED) -> Phase 4 (hac_run_layout_outline: compact functional-block placement + Edge.Cuts + 2D preview -> wait for LOCKED) -> Phase 5 (hac_route_and_pour: copper strategy, versioned board_vN backups, headless DRC + X-ray copper preview; hac_rollback_board anytime -> wait for LOCKED) -> Phase 6 (hac_audit_and_export_3d: .step audit, download missing models, board_assembly.step for FreeCAD + 3D render -> wait for LOCKED) -> Phase 7 (hac_export_pcbway_package: 0-error DRC + PCBWay_Production_vN.zip with Gerbers, Drill, CPL, Excel & CSV BOM).",
+  "Safety: keep files strictly inside C:\\Users\\User\\voice_pcb_builder\\projects or Maverick workspace; always request_delete_file before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
 ].join(" ");
 
 interface LiveSession {
@@ -2015,18 +2449,122 @@ async function createApp() {
     res.json({ ok: true, state: buildEngineeringWorkspaceSnapshot() });
   });
 
+  app.get("/api/hac/env", async (_req, res) => {
+    const env = await checkHacEnvironment();
+    res.json({ ok: env.ok, env });
+  });
+
+  app.get("/api/hac/status", (_req, res) => {
+    const state = getActiveHacProject();
+    res.json({ ok: Boolean(state), project: state });
+  });
+
+  app.get("/api/hac/pdf", (_req, res) => {
+    const hac = getActiveHacProject();
+    if (!hac || !hac.pdfPath || !fs.existsSync(hac.pdfPath)) {
+      res.status(404).json({ ok: false, message: "No Hardware-as-Code Design_Plan PDF generated yet." });
+      return;
+    }
+    const resolvedPdf = path.resolve(hac.pdfPath);
+    const resolvedDir = path.resolve(hac.projectDir);
+    if (!resolvedPdf.startsWith(resolvedDir + path.sep)) {
+      res.status(403).json({ ok: false, message: "Blocked PDF path outside active project directory." });
+      return;
+    }
+    const safeName = path.basename(resolvedPdf).replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const pdfBuf = fs.readFileSync(resolvedPdf);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.send(pdfBuf);
+  });
+
+  app.post("/api/hac/lock-phase", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    const phase = Number(req.body?.phase) as HacPhaseNumber;
+    if (![1, 2, 3, 4, 5, 6, 7].includes(phase)) {
+      res.status(400).json({ ok: false, message: "phase must be 1..7." });
+      return;
+    }
+    const r = lockHacPhase(phase, Boolean(req.body?.explicitEngineerApproval));
+    res.json(r);
+  });
+
+  app.post("/api/hac/unlock-phase", (req, res) => {
+    if (!isSameOriginLocalRequest(req)) {
+      res.status(403).json({ error: "Forbidden origin." });
+      return;
+    }
+    const phase = Number(req.body?.phase) as HacPhaseNumber;
+    if (![1, 2, 3, 4, 5, 6, 7].includes(phase)) {
+      res.status(400).json({ ok: false, message: "phase must be 1..7." });
+      return;
+    }
+    const r = unlockHacPhase(phase, typeof req.body?.reason === "string" ? req.body.reason : undefined);
+    res.json(r);
+  });
+
+  app.get("/api/engineering/plan/pdf", async (_req, res) => {
+    const hac = getActiveHacProject();
+    if (hac?.pdfPath && fs.existsSync(hac.pdfPath)) {
+      const resolvedPdf = path.resolve(hac.pdfPath);
+      const resolvedDir = path.resolve(hac.projectDir);
+      if (!resolvedPdf.startsWith(resolvedDir + path.sep)) {
+        res.status(403).json({ ok: false, message: "Blocked PDF path outside active project directory." });
+        return;
+      }
+      const safeName = path.basename(resolvedPdf).replace(/[^a-zA-Z0-9._-]+/g, "_");
+      const pdfBuf = fs.readFileSync(resolvedPdf);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+      res.setHeader("Cache-Control", "no-store, max-age=0");
+      res.send(pdfBuf);
+      return;
+    }
+    const plan = getActiveDesignPlan();
+    if (!plan || !plan.pdfPath) {
+      res.status(404).json({ ok: false, message: "No active Engineering Design Plan PDF yet." });
+      return;
+    }
+    try {
+      if (!fs.existsSync(plan.pdfPath) || fs.statSync(plan.pdfPath).size < 512) {
+        await generateDesignPlanPdfDocument(plan);
+      }
+      const pdfBuf = fs.readFileSync(plan.pdfPath);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="${path.basename(plan.pdfPath)}"`);
+      res.setHeader("Cache-Control", "no-store, max-age=0");
+      res.send(pdfBuf);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : "Could not load Design Plan PDF.",
+      });
+    }
+  });
+
   app.post("/api/engineering/open-latest-pdf", async (req, res) => {
     if (!isSameOriginLocalRequest(req)) {
       res.status(403).json({ error: "Forbidden origin." });
       return;
     }
+    const viewer = req.body?.viewer === "default" ? "default" : "chrome";
+    const hac = getActiveHacProject();
+    if (hac?.pdfPath && fs.existsSync(hac.pdfPath)) {
+      const opened = await openLocalPdf(hac.pdfPath, viewer);
+      res.json({ ok: opened.ok, executed: opened.executed, message: opened.message, pdfPath: hac.pdfPath });
+      return;
+    }
     const plan = getActiveDesignPlan();
-    if (!plan || !plan.pdfPath || !fs.existsSync(plan.pdfPath)) {
+    if (!plan || !plan.pdfPath) {
       res.status(404).json({ ok: false, message: "No generated Design Plan PDF found on disk yet." });
       return;
     }
-    const opened = await openLocalPdf(plan.pdfPath);
-    res.json({ ok: opened.ok, executed: opened.executed, message: opened.message, pdfPath: plan.pdfPath });
+    const opened = await ensureAndOpenActiveDesignPlanPdf(plan, viewer);
+    res.json({ ok: opened.ok, executed: opened.executed, message: opened.message, pdfPath: opened.pdfPath });
   });
 
   app.post("/api/engineering/reload-kicad", async (req, res) => {
@@ -3588,6 +4126,65 @@ async function createApp() {
                         if (!query && !directUrl) {
                           return { id: call.id, name: call.name, response: { ok: false, error: "Please specify which PDF or datasheet to find." } };
                         }
+                        // CRITICAL GUARD: Never Google-search when the engineer is asking to open Maverick's active Design Plan PDF!
+                        const activeHac = getActiveHacProject();
+                        if (!directUrl && activeHac && isQueryTargetingActiveHacPlan(query, activeHac)) {
+                          if (activeHac.pdfPath && fs.existsSync(activeHac.pdfPath)) {
+                            const opened = await openLocalPdf(activeHac.pdfPath, viewer);
+                            emitAction(
+                              "open_design_plan_pdf",
+                              path.basename(activeHac.pdfPath),
+                              opened.ok,
+                              opened.executed,
+                              opened.message
+                            );
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                ok: opened.ok,
+                                executed: opened.executed,
+                                localPath: activeHac.pdfPath,
+                                sourceHost: "local",
+                                method: "active_hac_design_plan",
+                                result: opened.message,
+                              },
+                            };
+                          }
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              method: "active_hac_design_plan",
+                              result:
+                                "The active Hardware-as-Code project does not have a generated Design_Plan PDF yet. Finish Phase 1 (lock Phase 1) and call hac_generate_review_pdf first — do NOT Google-search the project title.",
+                            },
+                          };
+                        }
+                        const activePlan = getActiveDesignPlan();
+                        if (!directUrl && activePlan && isQueryTargetingActiveDesignPlan(query, activePlan)) {
+                          const opened = await ensureAndOpenActiveDesignPlanPdf(activePlan, viewer);
+                          emitAction(
+                            "open_design_plan_pdf",
+                            path.basename(opened.pdfPath),
+                            opened.ok,
+                            opened.executed,
+                            opened.message
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: opened.ok,
+                              executed: opened.executed,
+                              localPath: opened.pdfPath,
+                              sourceHost: "local",
+                              method: "active_design_plan",
+                              result: opened.message,
+                            },
+                          };
+                        }
                         const pdfRes = await executePdfOpen(query || directUrl || "datasheet", {
                           directUrl,
                           viewer,
@@ -3889,6 +4486,478 @@ async function createApp() {
                         };
                       }
 
+                      // =========================================================================
+                      // MAVERICK v3.0.0 HARDWARE-AS-CODE 7-PHASE EXECUTION ROUTER
+                      // =========================================================================
+                      if (call.name === "hac_check_environment") {
+                        const env = await checkHacEnvironment();
+                        emitAction(
+                          "hac_check_environment",
+                          env.ok ? "HaC Toolchain Ready" : `Missing: ${env.missingCritical.join(", ")}`,
+                          env.ok,
+                          true,
+                          env.ok
+                            ? `Verified .venv Python (${env.pythonVersion}), atopile (${env.atoVersion}), kicad-cli (${env.kicadCliVersion}), and all Python diagram/PDF packages.`
+                            : `Toolchain check found missing items: ${env.missingCritical.join(", ")}.`
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: env.ok,
+                            env,
+                            result: env.ok
+                              ? `Hardware-as-Code environment verified at ${env.hacRoot}: ${env.pythonVersion}, ${env.atoVersion}, ${env.kicadCliVersion}, reportlab, schemdraw, matplotlib, pandas, openpyxl all ready.`
+                              : `Environment check at ${env.hacRoot}: missing ${env.missingCritical.join(", ")}.`,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_start_project") {
+                        const projectName = String(args.projectName ?? "Custom Hardware Project").trim();
+                        const started = await startHacProject(ai, {
+                          projectName,
+                          description: args.description ? String(args.description) : undefined,
+                          specs: {
+                            inputVoltageMinV: args.inputVoltageMinV != null ? Number(args.inputVoltageMinV) : undefined,
+                            inputVoltageMaxV: args.inputVoltageMaxV != null ? Number(args.inputVoltageMaxV) : undefined,
+                            outputVoltageV: args.outputVoltageV != null ? Number(args.outputVoltageV) : undefined,
+                            maxLoadCurrentA: args.maxLoadCurrentA != null ? Number(args.maxLoadCurrentA) : undefined,
+                            rippleToleranceMv: args.rippleToleranceMv != null ? Number(args.rippleToleranceMv) : undefined,
+                            switchingFreqKhz: args.switchingFreqKhz != null ? Number(args.switchingFreqKhz) : undefined,
+                            ambientTempC: args.ambientTempC != null ? Number(args.ambientTempC) : undefined,
+                            boardWidthMm: args.boardWidthMm != null ? Number(args.boardWidthMm) : undefined,
+                            boardHeightMm: args.boardHeightMm != null ? Number(args.boardHeightMm) : undefined,
+                            mountingHoles: args.mountingHoles ? String(args.mountingHoles) : undefined,
+                            connectorSpec: args.connectorSpec ? String(args.connectorSpec) : undefined,
+                            preferredSuppliers: args.preferredSuppliers ? String(args.preferredSuppliers) : undefined,
+                          },
+                        });
+                        emitAction(
+                          "hac_start_project",
+                          started.state.slug,
+                          true,
+                          true,
+                          started.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            phase: 1,
+                            projectDir: started.state.projectDir,
+                            title: started.state.title,
+                            topology: started.state.topology,
+                            unansweredQuestions: started.state.questions.filter((q) => !q.answered),
+                            envOk: started.env.ok,
+                            result: `${started.message} Ask the engineer the unanswered Phase 1 questions cleanly before writing any code.`,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_update_phase1") {
+                        const updated = await updateHacPhase1(ai, {
+                          specsPatch: {
+                            inputVoltageMinV: args.inputVoltageMinV != null ? Number(args.inputVoltageMinV) : undefined,
+                            inputVoltageMaxV: args.inputVoltageMaxV != null ? Number(args.inputVoltageMaxV) : undefined,
+                            outputVoltageV: args.outputVoltageV != null ? Number(args.outputVoltageV) : undefined,
+                            maxLoadCurrentA: args.maxLoadCurrentA != null ? Number(args.maxLoadCurrentA) : undefined,
+                            rippleToleranceMv: args.rippleToleranceMv != null ? Number(args.rippleToleranceMv) : undefined,
+                            switchingFreqKhz: args.switchingFreqKhz != null ? Number(args.switchingFreqKhz) : undefined,
+                            ambientTempC: args.ambientTempC != null ? Number(args.ambientTempC) : undefined,
+                            boardWidthMm: args.boardWidthMm != null ? Number(args.boardWidthMm) : undefined,
+                            boardHeightMm: args.boardHeightMm != null ? Number(args.boardHeightMm) : undefined,
+                            mountingHoles: args.mountingHoles ? String(args.mountingHoles) : undefined,
+                            layerCount: args.layerCount === 4 ? 4 : args.layerCount === 2 ? 2 : undefined,
+                            copperOz: args.copperOz === 2 ? 2 : args.copperOz === 1 ? 1 : undefined,
+                            connectorSpec: args.connectorSpec ? String(args.connectorSpec) : undefined,
+                            preferredSuppliers: args.preferredSuppliers ? String(args.preferredSuppliers) : undefined,
+                          },
+                          answers:
+                            args.answers && typeof args.answers === "object"
+                              ? (args.answers as Record<string, string>)
+                              : undefined,
+                          runCalculationsAndBom: Boolean(args.runCalculationsAndBom),
+                          verifySuppliersOnline: Boolean(args.verifySuppliersOnline),
+                          bomEdits: Array.isArray(args.bomEdits)
+                            ? (args.bomEdits as Array<Record<string, unknown>>).map((e) => ({
+                                ref: String(e.ref || ""),
+                                mpn: e.mpn ? String(e.mpn) : undefined,
+                                value: e.value ? String(e.value) : undefined,
+                                footprint: e.footprint ? String(e.footprint) : undefined,
+                                stockCode: e.stockCode ? String(e.stockCode) : undefined,
+                                supplier: e.supplier ? String(e.supplier) : undefined,
+                                ratings: e.ratings ? String(e.ratings) : undefined,
+                                unitCostUsd: e.unitCostUsd != null ? Number(e.unitCostUsd) : undefined,
+                              }))
+                            : undefined,
+                          removeRefs: Array.isArray(args.removeRefs)
+                            ? (args.removeRefs as unknown[]).map((r) => String(r))
+                            : undefined,
+                          notes: args.notes ? String(args.notes) : undefined,
+                        });
+                        emitAction(
+                          "hac_update_phase1",
+                          updated.state?.slug || "Phase 1",
+                          updated.ok,
+                          updated.ok,
+                          updated.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: updated.ok,
+                            phase: 1,
+                            unansweredQuestions: (updated.state?.questions || []).filter((q) => !q.answered),
+                            calculationsCount: updated.state?.calculations.length ?? 0,
+                            traceWidths: updated.state?.traceWidths ?? [],
+                            thermalSummary: updated.state?.thermalSummary ?? null,
+                            bomCount: updated.state?.bom.length ?? 0,
+                            bomSummary: (updated.state?.bom || []).map((b) => ({
+                              ref: b.ref,
+                              mpn: b.mpn,
+                              ratings: b.ratings,
+                              stockCode: b.stockCode,
+                              unitCostUsd: b.unitCostUsd,
+                            })),
+                            pythonOutput: updated.pythonOutput,
+                            result: updated.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_lock_phase") {
+                        const phase = Number(args.phase) as HacPhaseNumber;
+                        const locked = lockHacPhase(phase, Boolean(args.explicitEngineerApproval));
+                        emitAction(
+                          "hac_lock_phase",
+                          `Phase ${phase} ${locked.ok ? "LOCKED" : "Blocked"}`,
+                          locked.ok,
+                          locked.ok,
+                          locked.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: locked.ok,
+                            lockedPhases: locked.state?.lockedPhases ?? null,
+                            currentPhase: locked.state?.currentPhase ?? null,
+                            result: locked.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_unlock_phase") {
+                        const phase = Number(args.phase) as HacPhaseNumber;
+                        const unlocked = unlockHacPhase(
+                          phase,
+                          args.reason ? String(args.reason) : undefined
+                        );
+                        emitAction(
+                          "hac_unlock_phase",
+                          `Phase ${phase} Reopened`,
+                          unlocked.ok,
+                          unlocked.ok,
+                          unlocked.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: unlocked.ok,
+                            lockedPhases: unlocked.state?.lockedPhases ?? null,
+                            currentPhase: unlocked.state?.currentPhase ?? null,
+                            result: unlocked.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_generate_review_pdf") {
+                        const gen = await generateHacReviewPdf(ai, {
+                          iterationNotes: args.iterationNotes ? String(args.iterationNotes) : undefined,
+                        });
+                        let openExecuted = false;
+                        let openMsg = gen.message;
+                        if (gen.ok && gen.pdfPath && isDesktopModeEnabled()) {
+                          const opened = await openLocalPdf(gen.pdfPath, "chrome");
+                          openExecuted = opened.executed;
+                          openMsg = `${gen.message} ${opened.message}`.trim();
+                        }
+                        emitAction(
+                          "hac_generate_review_pdf",
+                          gen.pdfPath ? path.basename(gen.pdfPath) : "Design_Plan.pdf",
+                          gen.ok,
+                          openExecuted || gen.ok,
+                          openMsg
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: gen.ok,
+                            phase: 2,
+                            pdfPath: gen.pdfPath,
+                            excelBomPath: gen.excelBomPath,
+                            planPdfVersion: gen.state?.planPdfVersion ?? 1,
+                            executed: openExecuted,
+                            result: openMsg,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_open_artifact") {
+                        const hac = getActiveHacProject();
+                        if (!hac) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: { ok: false, result: "No active Hardware-as-Code project yet." },
+                          };
+                        }
+                        const kind = String(args.kind || "pdf").toLowerCase();
+                        const viewer = args.viewer === "default" ? "default" : "chrome";
+                        if (kind === "folder") {
+                          const res = await openFolderInExplorer(hac.projectDir);
+                          emitAction("hac_open_artifact", hac.slug, res.ok, res.executed, res.message);
+                          return { id: call.id, name: call.name, response: { ok: res.ok, executed: res.executed, path: hac.projectDir, result: res.message } };
+                        }
+                        if (kind === "excel") {
+                          if (!hac.excelBomPath || !fs.existsSync(hac.excelBomPath)) {
+                            return { id: call.id, name: call.name, response: { ok: false, result: "No Excel BOM generated yet." } };
+                          }
+                          const res = await openLocalExcelFile(hac.excelBomPath);
+                          emitAction("hac_open_artifact", path.basename(hac.excelBomPath), res.ok, res.executed, res.message);
+                          return { id: call.id, name: call.name, response: { ok: res.ok, executed: res.executed, path: hac.excelBomPath, result: res.message } };
+                        }
+                        const targetPath =
+                          kind === "pdf"
+                            ? hac.pdfPath
+                            : kind === "layout"
+                            ? hac.layoutPreviewPath
+                            : kind === "copper"
+                            ? hac.copperPreviewPath
+                            : kind === "3d"
+                            ? hac.stepAudit?.previewIsoPath || hac.stepAudit?.previewTopPath
+                            : hac.pdfPath;
+                        if (!targetPath || !fs.existsSync(targetPath)) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: { ok: false, result: `No ${kind} artifact generated on disk yet.` },
+                          };
+                        }
+                        const opened =
+                          targetPath.toLowerCase().endsWith(".pdf")
+                            ? await openLocalPdf(targetPath, viewer)
+                            : targetPath.toLowerCase().endsWith(".xlsx")
+                              ? await openLocalExcelFile(targetPath)
+                              : await openLocalFileInApp("chrome", targetPath);
+                        emitAction("hac_open_artifact", path.basename(targetPath), opened.ok, opened.executed, opened.message);
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: opened.ok, executed: opened.executed, path: targetPath, result: opened.message },
+                        };
+                      }
+
+                      if (call.name === "hac_compile_atopile") {
+                        const compiled = await compileHacAtopile(ai, {
+                          patchNotes: args.patchNotes ? String(args.patchNotes) : undefined,
+                          pcbWayLayers: args.pcbWayLayers === 4 ? 4 : args.pcbWayLayers === 2 ? 2 : undefined,
+                        });
+                        emitAction(
+                          "hac_compile_atopile",
+                          compiled.ok ? "ato build PASS" : "ato build error",
+                          compiled.ok,
+                          compiled.ok,
+                          compiled.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: compiled.ok,
+                            phase: 3,
+                            atoFiles: compiled.state?.atoFiles ?? [],
+                            activeBoardPath: compiled.state?.activeBoardPath ?? null,
+                            atoStdout: compiled.atoStdout,
+                            atoStderr: compiled.atoStderr,
+                            result: compiled.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_run_layout_outline") {
+                        const laid = await runHacLayoutAndOutline(ai, {
+                          boardWidthMm: args.boardWidthMm != null ? Number(args.boardWidthMm) : undefined,
+                          boardHeightMm: args.boardHeightMm != null ? Number(args.boardHeightMm) : undefined,
+                          mountingHoles: args.mountingHoles ? String(args.mountingHoles) : undefined,
+                          placementNotes: args.placementNotes ? String(args.placementNotes) : undefined,
+                        });
+                        if (laid.ok && laid.previewPath && isDesktopModeEnabled()) {
+                          await openLocalFileInApp("chrome", laid.previewPath);
+                        }
+                        emitAction(
+                          "hac_run_layout_outline",
+                          laid.previewPath ? path.basename(laid.previewPath) : "Layout",
+                          laid.ok,
+                          laid.ok,
+                          laid.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: laid.ok,
+                            phase: 4,
+                            previewPath: laid.previewPath,
+                            boardWidthMm: laid.state?.specs.boardWidthMm,
+                            boardHeightMm: laid.state?.specs.boardHeightMm,
+                            result: laid.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_route_and_pour") {
+                        const routed = await runHacCopperAndRouting(ai, {
+                          copperStrategy: args.copperStrategy ? String(args.copperStrategy) : undefined,
+                          routingNotes: args.routingNotes ? String(args.routingNotes) : undefined,
+                        });
+                        if (routed.ok && routed.previewPath && isDesktopModeEnabled()) {
+                          await openLocalFileInApp("chrome", routed.previewPath);
+                        }
+                        emitAction(
+                          "hac_route_and_pour",
+                          `DRC: ${routed.drc?.errorCount ?? 0} err / ${routed.drc?.unconnectedCount ?? 0} unc`,
+                          routed.ok,
+                          routed.ok,
+                          routed.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: routed.ok,
+                            phase: 5,
+                            drc: routed.drc,
+                            previewPath: routed.previewPath,
+                            boardVersion: routed.state?.boardVersion,
+                            result: routed.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_rollback_board") {
+                        const rb = rollbackHacBoardVersion(Number(args.version));
+                        emitAction(
+                          "hac_rollback_board",
+                          `board_v${args.version}.kicad_pcb`,
+                          rb.ok,
+                          rb.ok,
+                          rb.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: rb.ok, result: rb.message },
+                        };
+                      }
+
+                      if (call.name === "hac_audit_and_export_3d") {
+                        const res3d = await runHac3dAuditAndExport(ai, {
+                          stepUrlOverrides:
+                            args.stepUrlOverrides && typeof args.stepUrlOverrides === "object"
+                              ? (args.stepUrlOverrides as Record<string, string>)
+                              : undefined,
+                        });
+                        const preview = res3d.audit?.previewIsoPath || res3d.audit?.previewTopPath;
+                        if (preview && isDesktopModeEnabled()) {
+                          await openLocalFileInApp("chrome", preview);
+                        }
+                        emitAction(
+                          "hac_audit_and_export_3d",
+                          res3d.ok ? "board_assembly.step" : "3D Audit",
+                          res3d.ok,
+                          res3d.ok,
+                          res3d.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: res3d.ok,
+                            phase: 6,
+                            audit: res3d.audit,
+                            result: res3d.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_export_pcbway_package") {
+                        const pkg = await exportHacPcbWayPackage();
+                        if (pkg.ok && pkg.state?.projectDir && isDesktopModeEnabled()) {
+                          await openFolderInExplorer(pkg.state.projectDir);
+                        }
+                        emitAction(
+                          "hac_export_pcbway_package",
+                          pkg.zipPath ? path.basename(pkg.zipPath) : "PCBWay ZIP",
+                          pkg.ok,
+                          pkg.ok,
+                          pkg.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: pkg.ok,
+                            phase: 7,
+                            zipPath: pkg.zipPath,
+                            manifest: pkg.manifest,
+                            result: pkg.message,
+                          },
+                        };
+                      }
+
+                      if (call.name === "hac_get_status") {
+                        const hac = getActiveHacProject();
+                        if (!hac) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              hasActiveProject: false,
+                              result: "No active Hardware-as-Code project yet. Call hac_start_project to begin Phase 1.",
+                            },
+                          };
+                        }
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: true,
+                            hasActiveProject: true,
+                            title: hac.title,
+                            slug: hac.slug,
+                            projectDir: hac.projectDir,
+                            currentPhase: hac.currentPhase,
+                            lockedPhases: hac.lockedPhases,
+                            specs: hac.specs,
+                            unansweredQuestions: hac.questions.filter((q) => !q.answered),
+                            bomCount: hac.bom.length,
+                            netsCount: hac.nets.length,
+                            pdfPath: hac.pdfPath ?? null,
+                            atoBuildOk: hac.atoBuildOk,
+                            boardVersion: hac.boardVersion,
+                            drcSummary: hac.drcSummary ?? null,
+                            productionZipPath: hac.productionZipPath ?? null,
+                          },
+                        };
+                      }
+
                       if (call.name === "create_design_plan") {
                         const projectName = String(
                           args.projectName ?? args.title ?? "Custom Electronics Board"
@@ -3953,8 +5022,13 @@ async function createApp() {
                           openOk = opened.ok;
                           openExecuted = opened.executed;
                           openNote = opened.executed
-                            ? `Opened ${path.basename(plan.pdfPath)} on your other screen for review.`
-                            : opened.message;
+                            ? `Opened ${path.basename(plan.pdfPath)} directly in Google Chrome for your review.`
+                            : `PDF saved at ${plan.pdfPath}, but could not auto-open (${opened.message}). Ask me to open the PDF in your default viewer.`;
+                          plan.pdfOpenedToUser = Boolean(opened.ok && opened.executed);
+                          saveActiveDesignPlan(plan);
+                        } else {
+                          plan.pdfOpenedToUser = true;
+                          saveActiveDesignPlan(plan);
                         }
 
                         emitAction(
@@ -4141,6 +5215,13 @@ async function createApp() {
                         if (isDesktopModeEnabled()) {
                           const opened = await openLocalPdf(updated.plan.pdfPath);
                           openExecuted = opened.executed;
+                          if (opened.ok && opened.executed) {
+                            updated.plan.pdfOpenedToUser = true;
+                            saveActiveDesignPlan(updated.plan);
+                          }
+                        } else {
+                          updated.plan.pdfOpenedToUser = true;
+                          saveActiveDesignPlan(updated.plan);
                         }
                         emitAction(
                           "update_design_plan",
@@ -4209,6 +5290,75 @@ async function createApp() {
                         };
                       }
 
+                      if (call.name === "open_design_plan_pdf") {
+                        const viewer = args.viewer === "default" ? "default" : "chrome";
+                        const activeHac = getActiveHacProject();
+                        if (activeHac) {
+                          if (activeHac.pdfPath && fs.existsSync(activeHac.pdfPath)) {
+                            const opened = await openLocalPdf(activeHac.pdfPath, viewer);
+                            emitAction(
+                              "open_design_plan_pdf",
+                              path.basename(activeHac.pdfPath),
+                              opened.ok,
+                              opened.executed,
+                              opened.message
+                            );
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                ok: opened.ok,
+                                executed: opened.executed,
+                                pdfPath: activeHac.pdfPath,
+                                revision: activeHac.planPdfVersion,
+                                title: activeHac.title,
+                                result: opened.message,
+                              },
+                            };
+                          }
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              result:
+                                "No Hardware-as-Code Design_Plan PDF generated yet for this project. Lock Phase 1 and call hac_generate_review_pdf first.",
+                            },
+                          };
+                        }
+                        const plan = getActiveDesignPlan();
+                        if (!plan) {
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              result: "No active Hardware-as-Code project exists yet. Call hac_start_project first.",
+                            },
+                          };
+                        }
+                        const opened = await ensureAndOpenActiveDesignPlanPdf(plan, viewer);
+                        emitAction(
+                          "open_design_plan_pdf",
+                          path.basename(opened.pdfPath),
+                          opened.ok,
+                          opened.executed,
+                          opened.message
+                        );
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: opened.ok,
+                            executed: opened.executed,
+                            pdfPath: opened.pdfPath,
+                            revision: plan.revision,
+                            title: plan.title,
+                            result: opened.message,
+                          },
+                        };
+                      }
+
                       if (call.name === "build_kicad_from_plan") {
                         const plan = getActiveDesignPlan();
                         if (!plan) {
@@ -4221,12 +5371,8 @@ async function createApp() {
                             },
                           };
                         }
-                        // HARD ZERO-ASSUMPTIONS CLEARANCE GATE:
-                        // Never allow schematic build while required parameters remain unanswered!
-                        if (plan.planningGate && !plan.planningGate.clearedForBuild) {
-                          const unanswered = plan.planningGate.parameters
-                            .filter((p) => p.status === "unanswered")
-                            .map((p) => p.label);
+                        // HARD PHASE 1 GATE #1: Never jump to KiCad before the engineer has even seen the PDF!
+                        if (isDesktopModeEnabled() && plan.pdfOpenedToUser === false) {
                           return {
                             id: call.id,
                             name: call.name,
@@ -4234,15 +5380,42 @@ async function createApp() {
                               ok: false,
                               blockedByPlanGate: true,
                               clearedForBuild: false,
-                              confirmedCount: plan.planningGate.confirmedCount,
-                              totalParameters: plan.planningGate.totalCount,
-                              unansweredParameters: unanswered,
-                              nextQuestionsToAsk: plan.planningGate.nextQuestions,
+                              pdfPath: plan.pdfPath,
                               result:
-                                `BLOCKED — Design plan is NOT cleared for build yet (${plan.planningGate.confirmedCount}/${plan.planningGate.totalCount} parameters confirmed). ` +
-                                (unanswered.length > 0
-                                  ? `Unanswered parameters: ${unanswered.join(", ")}. Ask the user those questions and record their answers with update_design_plan — DO NOT guess!`
-                                  : `All parameters are confirmed — ask the user to approve the plan via update_design_plan(approve: true) first.`),
+                                "BLOCKED — The Design Plan PDF has not been opened for the engineer to inspect yet. Call open_design_plan_pdf first and wait for their review and explicit approval before building the KiCad schematic.",
+                            },
+                          };
+                        }
+                        // HARD PHASE 1 GATE #2 (ZERO-ASSUMPTIONS):
+                        // Never allow schematic build while required parameters remain unanswered OR plan is not explicitly approved!
+                        if (
+                          !plan.planningGate ||
+                          !plan.planningGate.clearedForBuild ||
+                          (plan.status !== "approved" && plan.status !== "built_in_kicad")
+                        ) {
+                          const unanswered = (plan.planningGate?.parameters ?? [])
+                            .filter((p) => p.status === "unanswered")
+                            .map((p) => p.label);
+                          const unansweredCircuit = (plan.planningGate?.circuitSpecificBoldParams ?? [])
+                            .filter((bp) => !bp.confirmedValue)
+                            .map((bp) => bp.label);
+                          const allUnanswered = [...unanswered, ...unansweredCircuit];
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              blockedByPlanGate: true,
+                              clearedForBuild: false,
+                              confirmedCount: plan.planningGate?.confirmedCount ?? 0,
+                              totalParameters: plan.planningGate?.totalCount ?? 6,
+                              unansweredParameters: allUnanswered,
+                              nextQuestionsToAsk: plan.planningGate?.nextQuestions ?? plan.openQuestions,
+                              result:
+                                `BLOCKED — Design plan is NOT cleared/approved for KiCad build yet (${plan.planningGate?.confirmedCount ?? 0}/${plan.planningGate?.totalCount ?? 6} parameters confirmed, status=${plan.status}). ` +
+                                (allUnanswered.length > 0
+                                  ? `Unanswered parameters: ${allUnanswered.join(", ")}. Ask the engineer those questions and record their answers with update_design_plan — DO NOT guess!`
+                                  : `All parameters are confirmed — wait for the engineer to review the PDF and explicitly approve via update_design_plan(approve: true) first.`),
                             },
                           };
                         }
@@ -6864,7 +8037,22 @@ async function createApp() {
                       response: Record<string, unknown>;
                     }> = [];
                     for (const call of calls) {
-                      const TOOL_TIMEOUT_MS = 25_000;
+                      const AI_ENGINEERING_TOOLS = new Set([
+                        "hac_start_project",
+                        "hac_update_phase1",
+                        "hac_generate_review_pdf",
+                        "hac_compile_atopile",
+                        "hac_run_layout_outline",
+                        "hac_route_and_pour",
+                        "hac_audit_and_export_3d",
+                        "hac_export_pcbway_package",
+                        "create_design_plan",
+                        "update_design_plan",
+                        "review_kicad_schematic",
+                      ]);
+                      const TOOL_TIMEOUT_MS = AI_ENGINEERING_TOOLS.has(call.name || "")
+                        ? 90_000
+                        : 25_000;
                       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
                       const res: {
                         id?: string;

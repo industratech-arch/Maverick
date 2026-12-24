@@ -884,9 +884,41 @@ function drawUniversalSchematicSheet(
     });
   });
 
-  // Wire up EVERY net cleanly (Power flags/drops, GND symbols, and Orthogonal Point-to-Point Signal Wires!)
-  let channelLane = 0;
+  // Wire up EVERY net cleanly with REAL MST Orthogonal Corridor Routing (Zero floating disconnected boxes!)
+  const corridorsX = [207, 420, 635];
+  const corridorCounts = [0, 0, 0];
+  let topHighwayLane = 0;
+  let botHighwayLane = 0;
   let sigIdx = 0;
+
+  const pickCorridorX = (x1: number, x2: number): number => {
+    const mid = (x1 + x2) / 2;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < corridorsX.length; i++) {
+      const d = Math.abs(corridorsX[i] - mid);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    const slot = corridorCounts[bestIdx]++;
+    const offset = ((slot % 9) - 4) * 3.6;
+    return corridorsX[bestIdx] + offset;
+  };
+
+  const getColIdxForX = (x: number): number => {
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < colCenters.length; i++) {
+      const d = Math.abs(colCenters[i] - x);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best;
+  };
 
   for (const net of plan.nets) {
     const anchors: PinAnchor[] = [];
@@ -897,10 +929,9 @@ function drawUniversalSchematicSheet(
     if (anchors.length === 0) continue;
 
     if (isGndNetName(net.name)) {
-      // Every GND pin gets a crisp green ground drop / triangle symbol (cleanest zero-spaghetti schematic standard!)
       for (const a of anchors) {
-        if (a.y - yGndBus <= 44) {
-          drawLine(page, a.x, a.y, a.x, yGndBus, 1.0, gndCol);
+        if (a.y - yGndBus <= 62) {
+          drawLine(page, a.x, a.y, a.x, yGndBus, 1.05, gndCol);
           drawDot(page, a.x, yGndBus, 2.0, gndCol);
         } else {
           drawGndSymbol(page, a.x, a.y, 0.85);
@@ -916,9 +947,15 @@ function drawUniversalSchematicSheet(
       const col = isAux ? rgb(0.82, 0.36, 0.06) : powerCol;
 
       for (const a of anchors) {
-        if (railY != null && railY - a.y <= 52) {
-          drawLine(page, a.x, a.y, a.x, railY, 1.1, col);
+        if (railY != null && railY - a.y <= 78) {
+          drawLine(page, a.x, a.y, a.x, railY, 1.15, col);
           drawDot(page, a.x, railY, 2.0, col);
+        } else if (railY != null) {
+          // Route cleanly via nearest vertical corridor UP to the power rail bus
+          const cx = pickCorridorX(a.x, a.x + (a.dir === "left" ? -45 : 45));
+          drawLine(page, a.x, a.y, cx, a.y, 1.05, col);
+          drawLine(page, cx, a.y, cx, railY, 1.05, col);
+          drawDot(page, cx, railY, 2.0, col);
         } else {
           drawPowerFlag(page, a.x, a.y, net.name, fontBold);
         }
@@ -926,52 +963,131 @@ function drawUniversalSchematicSheet(
       continue;
     }
 
-    // Signal / Gate / Armature / Feedback Net
+    // Signal / Gate / Armature / Feedback Net — REAL MST ORTHOGONAL WIRES!
     const sigCol = sigPalette[sigIdx % sigPalette.length];
     sigIdx += 1;
 
-    // For 2-pin or 3-pin nets connecting adjacent columns or close vertical neighbors, draw REAL ORTHOGONAL WIRES!
-    if (anchors.length === 2) {
-      const [p1, p2] = anchors;
-      const dist = Math.hypot(p1.x - p2.x, p1.y - p2.y);
-      if (dist <= 270) {
-        const midX = (p1.x + p2.x) / 2 + ((channelLane % 5) - 2) * 5;
-        channelLane += 1;
-        drawLine(page, p1.x, p1.y, midX, p1.y, 1.15, sigCol);
-        drawLine(page, midX, p1.y, midX, p2.y, 1.15, sigCol);
-        drawLine(page, midX, p2.y, p2.x, p2.y, 1.15, sigCol);
-        drawDot(page, p1.x, p1.y, 1.7, sigCol);
-        drawDot(page, p2.x, p2.y, 1.7, sigCol);
-        // Net label near midpoint
-        const lx = Math.min(p1.x, p2.x) + Math.abs(p1.x - p2.x) * 0.25;
-        const ly = p1.y + 3.5;
-        page.drawText(safePdfText(net.name.slice(0, 12)), {
-          x: lx,
-          y: ly,
-          size: 5.8,
-          font: fontBold,
-          color: sigCol,
-        });
-        continue;
+    if (anchors.length === 1) {
+      const only = anchors[0];
+      drawNetFlag(page, only.x, only.y, only.dir === "left" ? "left" : "right", net.name, fontMono, sigCol);
+      continue;
+    }
+
+    // Build Minimum Spanning Tree (Prim's algorithm, Manhattan metric) over all pin anchors on this net
+    const nAnch = anchors.length;
+    const inTree = new Array<boolean>(nAnch).fill(false);
+    const parent = new Array<number>(nAnch).fill(-1);
+    const minDist = new Array<number>(nAnch).fill(Infinity);
+    minDist[0] = 0;
+
+    const edges: Array<[PinAnchor, PinAnchor]> = [];
+    const degree = new Array<number>(nAnch).fill(0);
+
+    for (let step = 0; step < nAnch; step++) {
+      let u = -1;
+      for (let i = 0; i < nAnch; i++) {
+        if (!inTree[i] && (u === -1 || minDist[i] < minDist[u])) u = i;
+      }
+      if (u === -1) break;
+      inTree[u] = true;
+      if (parent[u] !== -1) {
+        edges.push([anchors[parent[u]], anchors[u]]);
+        degree[u]++;
+        degree[parent[u]]++;
+      }
+      for (let v = 0; v < nAnch; v++) {
+        if (inTree[v]) continue;
+        const d = Math.abs(anchors[u].x - anchors[v].x) + Math.abs(anchors[u].y - anchors[v].y);
+        if (d < minDist[v]) {
+          minDist[v] = d;
+          parent[v] = u;
+        }
       }
     }
 
-    // For multi-pin or long-span nets (e.g. ON_5V, ARM_POS, ARM_NEG, VB_A), wire close pairs AND place crisp net flag badges!
-    const sorted = [...anchors].sort((a, b) => a.x - b.x || b.y - a.y);
-    for (let i = 0; i < sorted.length; i++) {
-      const cur = sorted[i];
-      const next = sorted[i + 1];
-      if (next && Math.hypot(cur.x - next.x, cur.y - next.y) <= 175) {
-        const midX = (cur.x + next.x) / 2 + ((channelLane % 4) - 1.5) * 4;
-        channelLane += 1;
-        drawLine(page, cur.x, cur.y, midX, cur.y, 1.15, sigCol);
-        drawLine(page, midX, cur.y, midX, next.y, 1.15, sigCol);
-        drawLine(page, midX, next.y, next.x, next.y, 1.15, sigCol);
-        drawDot(page, cur.x, cur.y, 1.8, sigCol);
-        drawDot(page, next.x, next.y, 1.8, sigCol);
+    let labelPos: { x: number; y: number } | null = null;
+    let bestSpan = -1;
+
+    for (const [a, b] of edges) {
+      const colA = getColIdxForX(a.x);
+      const colB = getColIdxForX(b.x);
+      const colDiff = Math.abs(colA - colB);
+
+      if (Math.abs(a.y - b.y) < 1.5 && colDiff <= 1) {
+        // Direct horizontal wire
+        drawLine(page, a.x, a.y, b.x, b.y, 1.15, sigCol);
+        const span = Math.abs(b.x - a.x);
+        if (span > bestSpan) {
+          bestSpan = span;
+          labelPos = { x: (a.x + b.x) / 2 - 14, y: a.y + 3.5 };
+        }
+      } else if (colDiff >= 2) {
+        // Long cross-stage span: route cleanly via top or bottom horizontal highway lane so wires never slice through middle symbols!
+        const corA = pickCorridorX(a.x, a.x < b.x ? a.x + 65 : a.x - 65);
+        const corB = pickCorridorX(b.x, b.x < a.x ? b.x + 65 : b.x - 65);
+        const avgY = (a.y + b.y) / 2;
+        const useTop = avgY >= (topSlotY + botSlotY) / 2;
+        const hwY = useTop
+          ? yPowerAux - 7 - (topHighwayLane++ % 5) * 4.5
+          : yGndBus + 8 + (botHighwayLane++ % 5) * 4.5;
+
+        drawLine(page, a.x, a.y, corA, a.y, 1.1, sigCol);
+        drawLine(page, corA, a.y, corA, hwY, 1.1, sigCol);
+        drawLine(page, corA, hwY, corB, hwY, 1.1, sigCol);
+        drawLine(page, corB, hwY, corB, b.y, 1.1, sigCol);
+        drawLine(page, corB, b.y, b.x, b.y, 1.1, sigCol);
+
+        const span = Math.abs(corB - corA);
+        if (span > bestSpan) {
+          bestSpan = span;
+          labelPos = { x: (corA + corB) / 2 - 16, y: hwY + 2.8 };
+        }
+      } else {
+        // Same-column or adjacent-column 3-segment orthogonal Manhattan wire in open vertical corridor
+        const chanX =
+          colDiff === 0
+            ? pickCorridorX(a.x, a.dir === "left" ? a.x - 55 : a.x + 55)
+            : pickCorridorX(a.x, b.x);
+        drawLine(page, a.x, a.y, chanX, a.y, 1.15, sigCol);
+        drawLine(page, chanX, a.y, chanX, b.y, 1.15, sigCol);
+        drawLine(page, chanX, b.y, b.x, b.y, 1.15, sigCol);
+
+        const span = Math.max(Math.abs(chanX - a.x), Math.abs(b.x - chanX));
+        if (span > bestSpan) {
+          bestSpan = span;
+          const useA = Math.abs(chanX - a.x) >= Math.abs(b.x - chanX);
+          labelPos = useA
+            ? { x: Math.min(a.x, chanX) + 3, y: a.y + 3.2 }
+            : { x: Math.min(b.x, chanX) + 3, y: b.y + 3.2 };
+        }
       }
-      const flagDir: "left" | "right" = cur.dir === "left" ? "left" : "right";
-      drawNetFlag(page, cur.x, cur.y, flagDir, net.name, fontMono, sigCol);
+    }
+
+    // Crisp junction dots at every connected pin & multi-branch node
+    for (let i = 0; i < nAnch; i++) {
+      drawDot(page, anchors[i].x, anchors[i].y, degree[i] >= 2 ? 2.1 : 1.5, sigCol);
+    }
+
+    // ONE clean net label placed neatly on the longest wire segment
+    if (labelPos) {
+      const txt = safePdfText(net.name.slice(0, 14));
+      const tw = fontBold.widthOfTextAtSize(txt, 5.5);
+      const lx = Math.max(44, Math.min(W - 48 - tw, labelPos.x));
+      const ly = Math.max(yGndBus + 4, Math.min(yPowerTop - 8, labelPos.y));
+      page.drawRectangle({
+        x: lx - 1.5,
+        y: ly - 1.2,
+        width: tw + 3,
+        height: 7.4,
+        color: rgb(0.99, 0.995, 1),
+      });
+      page.drawText(txt, {
+        x: lx,
+        y: ly,
+        size: 5.5,
+        font: fontBold,
+        color: sigCol,
+      });
     }
   }
 }
@@ -1497,9 +1613,13 @@ export async function generateDesignPlanPdfDocument(
     }
   }
 
-  const pdfBytes = await pdfDoc.save();
+  // Classic non-object-stream xref table guarantees 100% compatibility with Chrome PDFium, Edge, Adobe, Foxit & Windows Preview
+  const pdfBytes = await pdfDoc.save({ useObjectStreams: false });
   fs.mkdirSync(path.dirname(plan.pdfPath), { recursive: true });
   const pdfBuf = Buffer.from(pdfBytes);
+  if (pdfBuf.length < 512 || pdfBuf.subarray(0, 5).toString("ascii") !== "%PDF-") {
+    throw new Error("Generated PDF bytes failed %PDF- integrity check.");
+  }
   fs.writeFileSync(plan.pdfPath, pdfBuf);
   // Also refresh a canonical latest copy so external shortcuts always point to the newest bytes
   const latestMirrorPath = path.join(path.dirname(plan.pdfPath), `${plan.slug}_Design_Plan.pdf`);

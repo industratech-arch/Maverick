@@ -6,6 +6,15 @@
  */
 
 export const STAGE_ADVANCING_TOOLS = new Set<string>([
+  // Maverick v3.0.0 Hardware-as-Code 7-Phase Pipeline
+  "hac_start_project",
+  "hac_generate_review_pdf",
+  "hac_compile_atopile",
+  "hac_run_layout_outline",
+  "hac_route_and_pour",
+  "hac_audit_and_export_3d",
+  "hac_export_pcbway_package",
+  // Legacy stage tools (kept for backward compatibility)
   "create_design_plan",
   "build_kicad_from_plan",
   "plan_pcb_from_schematic",
@@ -20,6 +29,8 @@ export const STAGE_ADVANCING_TOOLS = new Set<string>([
 ]);
 
 export const SAME_STAGE_ENGINEERING_TOOLS = new Set<string>([
+  "hac_update_phase1",
+  "hac_lock_phase",
   "update_design_plan",
   "update_kicad_project",
   "review_kicad_schematic",
@@ -28,10 +39,23 @@ export const SAME_STAGE_ENGINEERING_TOOLS = new Set<string>([
 ]);
 
 export const STAGE_REVERTING_TOOLS = new Set<string>([
+  "hac_unlock_phase",
+  "hac_rollback_board",
   "revert_workflow_stage",
 ]);
 
 const STAGE_LABELS: Record<string, string> = {
+  hac_start_project: "Phase 1 (Hardware-as-Code Requirements)",
+  hac_update_phase1: "Phase 1 (Python Math & Verified BOM)",
+  hac_generate_review_pdf: "Phase 2 (3-Page Design_Plan PDF)",
+  hac_compile_atopile: "Phase 3 (atopile Compilation)",
+  hac_run_layout_outline: "Phase 4 (Placement & Board Outline)",
+  hac_route_and_pour: "Phase 5 (Copper Pours, Routing & DRC)",
+  hac_audit_and_export_3d: "Phase 6 (3D STEP Audit & Export)",
+  hac_export_pcbway_package: "Phase 7 (PCBWay Manufacturing ZIP)",
+  hac_lock_phase: "Phase Lock Gate",
+  hac_unlock_phase: "Phase Unlock / Iterate",
+  hac_rollback_board: "Board Version Rollback",
   create_design_plan: "Phase 1 (Design Plan PDF)",
   build_kicad_from_plan: "Phase 2 (KiCad Schematic)",
   review_kicad_schematic: "Phase 2B (Independent Schematic Review)",
