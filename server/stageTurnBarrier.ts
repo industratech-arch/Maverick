@@ -44,10 +44,16 @@ export const STAGE_REVERTING_TOOLS = new Set<string>([
   "revert_workflow_stage",
 ]);
 
+export const ARTIFACT_OPEN_TOOLS = new Set<string>([
+  "hac_open_artifact",
+  "open_design_plan_pdf",
+]);
+
 const STAGE_LABELS: Record<string, string> = {
   hac_start_project: "Phase 1 (Hardware-as-Code Requirements)",
   hac_update_phase1: "Phase 1 (Python Math & Verified BOM)",
   hac_generate_review_pdf: "Phase 2 (3-Page Design_Plan PDF)",
+  hac_open_artifact: "Open Review Artifact",
   hac_compile_atopile: "Phase 3 (atopile Compilation)",
   hac_run_layout_outline: "Phase 4 (Placement & Board Outline)",
   hac_route_and_pour: "Phase 5 (Copper Pours, Routing & DRC)",
@@ -91,6 +97,22 @@ export function extractMeaningfulSpeech(raw: string): string {
   return words.join(" ").trim();
 }
 
+/** Detects when a mic transcript is actually Maverick's own speaker output echoing back. */
+function isLikelyAssistantEcho(userText: string, assistantText: string): boolean {
+  const uWords = extractMeaningfulSpeech(userText)
+    .split(/\s+/)
+    .filter((w) => w.length >= 3);
+  if (uWords.length < 2) return false;
+  const aSet = new Set(
+    extractMeaningfulSpeech(assistantText)
+      .split(/\s+/)
+      .filter((w) => w.length >= 3)
+  );
+  if (aSet.size === 0) return false;
+  const matched = uWords.filter((w) => aSet.has(w)).length;
+  return matched / uWords.length >= 0.6;
+}
+
 export interface StageBarrierDecision {
   allowed: boolean;
   reason?: string;
@@ -101,19 +123,41 @@ export class StageTurnBarrier {
   private lastStageTool: string | null = null;
   private lastStageCompletedAt = 0;
   private turnCompletedSinceLock = false;
+  private isAssistantSpeaking = false;
+  private assistantEndedAt = 0;
+  private lastAssistantOutput = "";
   private userSpeechSinceLock = "";
   private userTypedSinceLock = false;
   private readonly postToolCooldownMs: number;
+  private readonly postSpeechEchoCooldownMs: number;
 
-  constructor(options?: { postToolCooldownMs?: number }) {
-    this.postToolCooldownMs = options?.postToolCooldownMs ?? 1200;
+  constructor(options?: { postToolCooldownMs?: number; postSpeechEchoCooldownMs?: number }) {
+    this.postToolCooldownMs = options?.postToolCooldownMs ?? 2500;
+    this.postSpeechEchoCooldownMs = options?.postSpeechEchoCooldownMs ?? 1800;
+  }
+
+  /** Called whenever Maverick emits audio or outputTranscription chunks. */
+  recordAssistantSpeaking(outputTextDelta?: string): void {
+    this.isAssistantSpeaking = true;
+    if (outputTextDelta) {
+      this.lastAssistantOutput = `${this.lastAssistantOutput} ${outputTextDelta}`.slice(-500);
+    }
   }
 
   /** Called when Gemini Live emits `serverContent.inputTranscription.text`. */
   recordUserAudioTranscript(delta: string, now = Date.now()): void {
     if (!delta) return;
+    // Ignore speaker feedback while Maverick is actively speaking or immediately after finishing!
+    if (this.isAssistantSpeaking) {
+      return;
+    }
+    if (this.assistantEndedAt > 0 && now - this.assistantEndedAt < this.postSpeechEchoCooldownMs) {
+      return;
+    }
     if (this.stageLockActive && now - this.lastStageCompletedAt < this.postToolCooldownMs) {
-      // Ignore trailing mic buffer / speaker tail right after a stage tool finishes.
+      return;
+    }
+    if (this.lastAssistantOutput && isLikelyAssistantEcho(delta, this.lastAssistantOutput)) {
       return;
     }
     this.userSpeechSinceLock = `${this.userSpeechSinceLock} ${delta}`.slice(-400);
@@ -125,10 +169,13 @@ export class StageTurnBarrier {
     this.userSpeechSinceLock = `${this.userSpeechSinceLock} ${text.trim()}`.slice(-400);
     this.userTypedSinceLock = true;
     this.turnCompletedSinceLock = true;
+    this.isAssistantSpeaking = false;
   }
 
   /** Called when Gemini Live emits `serverContent.turnComplete`. */
-  recordAssistantTurnComplete(): void {
+  recordAssistantTurnComplete(now = Date.now()): void {
+    this.isAssistantSpeaking = false;
+    this.assistantEndedAt = now;
     if (this.stageLockActive) {
       this.turnCompletedSinceLock = true;
     }
@@ -136,29 +183,45 @@ export class StageTurnBarrier {
 
   /**
    * Checks whether a tool call is allowed right now.
-   * For any stage-advancing tool, strictly allows at most ONE execution per real spoken user turn.
-   * Reverse navigation (`revert_workflow_stage`) is ALWAYS allowed on user request and resets the lock to the target stage.
+   * For any stage-advancing tool (and duplicate artifact-open calls right after a stage tool),
+   * strictly allows at most ONE execution per real non-echo spoken/typed user turn.
    */
   checkAndConsume(toolName: string, now = Date.now()): StageBarrierDecision {
     if (STAGE_REVERTING_TOOLS.has(toolName)) {
-      // Reverting backward is always permitted so the user can move in reverse and modify any earlier phase,
-      // then locks until the user speaks again so Maverick doesn't immediately jump forward again!
       this.stageLockActive = true;
       this.lastStageTool = toolName;
       this.lastStageCompletedAt = now;
       this.turnCompletedSinceLock = false;
       this.userSpeechSinceLock = "";
       this.userTypedSinceLock = false;
+      this.lastAssistantOutput = "";
       return { allowed: true };
     }
 
     if (SAME_STAGE_ENGINEERING_TOOLS.has(toolName)) {
-      // Same-stage edits/reviews consume the user's speech so Maverick cannot edit AND auto-advance in the same turn.
       if (this.stageLockActive) {
         this.userSpeechSinceLock = "";
         this.userTypedSinceLock = false;
         this.lastStageCompletedAt = now;
         this.turnCompletedSinceLock = false;
+      }
+      return { allowed: true };
+    }
+
+    // Prevent Maverick from auto-calling hac_open_artifact / open_design_plan_pdf right after
+    // hac_generate_review_pdf / hac_run_layout_outline / hac_route_and_pour already opened Chrome!
+    if (ARTIFACT_OPEN_TOOLS.has(toolName)) {
+      if (this.stageLockActive) {
+        const meaningful = extractMeaningfulSpeech(this.userSpeechSinceLock);
+        const userAsked = this.userTypedSinceLock || (this.turnCompletedSinceLock && meaningful.length >= 2);
+        if (!userAsked) {
+          return {
+            allowed: false,
+            reason:
+              `STOP — the file is ALREADY open in Chrome! Do NOT call ${toolName} again. ` +
+              `Stay silent and wait for the engineer to review and respond.`,
+          };
+        }
       }
       return { allowed: true };
     }
@@ -170,10 +233,8 @@ export class StageTurnBarrier {
     if (this.stageLockActive) {
       const meaningful = extractMeaningfulSpeech(this.userSpeechSinceLock);
       const hasRealSpeech = meaningful.length >= 2;
-      const hasClearBargeIn = meaningful.length >= 6;
       const userActuallyReplied =
-        this.userTypedSinceLock ||
-        (hasRealSpeech && (this.turnCompletedSinceLock || hasClearBargeIn));
+        this.userTypedSinceLock || (hasRealSpeech && this.turnCompletedSinceLock);
 
       if (!userActuallyReplied) {
         const prevLabel =
@@ -185,7 +246,7 @@ export class StageTurnBarrier {
           allowed: false,
           reason:
             `STOP — DO NOT CALL ${toolName} YET! You already finished ${prevLabel} and the engineer has NOT spoken a reply yet. ` +
-            `Do NOT advance to ${nextLabel}, and DO NOT repeat or re-summarize what you already spoke. Stay silent and wait for the engineer to respond.`,
+            `Do NOT repeat ${nextLabel} or re-open files, and DO NOT repeat what you already spoke. Stay silent and wait for the engineer.`,
         };
       }
     }
@@ -197,15 +258,17 @@ export class StageTurnBarrier {
     this.turnCompletedSinceLock = false;
     this.userSpeechSinceLock = "";
     this.userTypedSinceLock = false;
+    this.lastAssistantOutput = "";
     return { allowed: true };
   }
 
-  /** Refreshes the cooldown timestamp right when a stage tool finishes executing (e.g. after KiCad reloads). */
+  /** Refreshes the cooldown timestamp right when a stage tool finishes executing. */
   markStageToolFinished(toolName: string, now = Date.now()): void {
     if (
       STAGE_ADVANCING_TOOLS.has(toolName) ||
       SAME_STAGE_ENGINEERING_TOOLS.has(toolName) ||
-      STAGE_REVERTING_TOOLS.has(toolName)
+      STAGE_REVERTING_TOOLS.has(toolName) ||
+      ARTIFACT_OPEN_TOOLS.has(toolName)
     ) {
       this.lastStageCompletedAt = now;
       this.userSpeechSinceLock = "";
@@ -219,6 +282,9 @@ export class StageTurnBarrier {
     this.lastStageTool = null;
     this.lastStageCompletedAt = 0;
     this.turnCompletedSinceLock = false;
+    this.isAssistantSpeaking = false;
+    this.assistantEndedAt = 0;
+    this.lastAssistantOutput = "";
     this.userSpeechSinceLock = "";
     this.userTypedSinceLock = false;
   }
@@ -227,6 +293,7 @@ export class StageTurnBarrier {
     return {
       stageLockActive: this.stageLockActive,
       lastStageTool: this.lastStageTool,
+      isAssistantSpeaking: this.isAssistantSpeaking,
       turnCompletedSinceLock: this.turnCompletedSinceLock,
       meaningfulSpeech: extractMeaningfulSpeech(this.userSpeechSinceLock),
     };

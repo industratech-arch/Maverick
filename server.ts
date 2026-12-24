@@ -150,7 +150,7 @@ const ROOT_DIR = process.env.MAVERICK_ROOT_DIR
   : __dirname;
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "3.0.0";
+const APP_VERSION = process.env.MAVERICK_APP_VERSION?.trim() || "3.0.1";
 const isProduction = process.env.NODE_ENV === "production";
 
 function isQueryTargetingActiveDesignPlan(
@@ -801,465 +801,6 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
     parameters: { type: Type.OBJECT, properties: {} },
   },
   {
-    name: "create_design_plan",
-    description: "LEGACY tool (deprecated in v3.0.0 — DO NOT use for new projects; use hac_start_project + hac_generate_review_pdf instead).",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        projectName: { type: Type.STRING, description: "Exact name of the circuit the user requested." },
-        title: { type: Type.STRING },
-        description: { type: Type.STRING, description: "Detailed circuit function & requirements as stated by the user." },
-        electricalSpecsSummary: { type: Type.STRING, description: "Only if user explicitly stated power supply voltage AND load current/power specs (do NOT treat control trigger voltage alone as full supply specs)." },
-        inputVoltageMinV: { type: Type.NUMBER },
-        inputVoltageMaxV: { type: Type.NUMBER },
-        outputVoltageV: { type: Type.NUMBER },
-        outputCurrentA: { type: Type.NUMBER },
-        packagePreference: { type: Type.STRING, description: "Only if user explicitly stated SMD, THT, or Mixed." },
-        icChoice: { type: Type.STRING },
-        includeProtection: { type: Type.BOOLEAN, description: "Only if user explicitly answered yes/no." },
-        includeLed: { type: Type.BOOLEAN },
-        connectorType: { type: Type.STRING, description: "Only if user specified e.g. PinHeader, TerminalBlock, JST_XH, JST_PH, BarrelJack." },
-        connectorPitchMm: { type: Type.NUMBER, description: "Only if user specified exact connector pitch in mm e.g. 2.54, 3.5, 5.08." },
-        heatsinkRequirement: { type: Type.STRING, description: "Only if user answered: none, copper_thermal_pad, builtin_heatsink, external_to220, or forced_air_fan." },
-        boardConstraints: { type: Type.STRING, description: "Only if user specified size/mounting/enclosure limits." },
-      },
-      required: ["projectName"],
-    },
-  },
-  {
-    name: "update_design_plan",
-    description: "Phase 1B/1C: records engineer-confirmed core or circuit-specific parameters, applies verified surgical corrections (editParts/addParts/removeRefs/editNets or changeNotes), runs the Pre-Flight Audit, writes a revision-stamped PDF, and clears plan for build only when EVERY core AND circuit-specific parameter is confirmed.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        title: { type: Type.STRING },
-        electricalSpecsSummary: { type: Type.STRING },
-        inputVoltageMinV: { type: Type.NUMBER },
-        inputVoltageMaxV: { type: Type.NUMBER },
-        outputVoltageV: { type: Type.NUMBER },
-        outputCurrentA: { type: Type.NUMBER },
-        packagePreference: { type: Type.STRING },
-        icChoice: { type: Type.STRING },
-        includeProtection: { type: Type.BOOLEAN },
-        includeLed: { type: Type.BOOLEAN },
-        connectorType: { type: Type.STRING },
-        connectorPitchMm: { type: Type.NUMBER },
-        heatsinkRequirement: { type: Type.STRING, description: "none, copper_thermal_pad, builtin_heatsink, external_to220, or forced_air_fan." },
-        boardConstraints: { type: Type.STRING },
-        confirmElectricalSpecs: { type: Type.BOOLEAN },
-        confirmCircuitParams: {
-          type: Type.OBJECT,
-          description: "Key-value map of specific circuit missingParameters answered by the engineer, e.g. { trigger_logic: '5V active-high', motor_stall_current: '8A' }. Never bulk-confirm unanswered keys!",
-        },
-        editParts: {
-          type: Type.ARRAY,
-          description: "Surgical in-place edits to existing BOM parts by reference designator (e.g. [{ ref: 'R1', value: '4.7k' }]).",
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              ref: { type: Type.STRING },
-              value: { type: Type.STRING },
-              footprint: { type: Type.STRING },
-              mpn: { type: Type.STRING },
-              notes: { type: Type.STRING },
-            },
-            required: ["ref"],
-          },
-        },
-        addParts: {
-          type: Type.ARRAY,
-          description: "Add new parts directly to the active design plan.",
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              ref: { type: Type.STRING },
-              value: { type: Type.STRING },
-              footprint: { type: Type.STRING },
-              role: { type: Type.STRING },
-              mpn: { type: Type.STRING },
-              notes: { type: Type.STRING },
-            },
-            required: ["value"],
-          },
-        },
-        removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
-        editNets: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              renameTo: { type: Type.STRING },
-              addNodes: { type: Type.ARRAY, items: { type: Type.STRING } },
-              removeNodes: { type: Type.ARRAY, items: { type: Type.STRING } },
-            },
-            required: ["name"],
-          },
-        },
-        changeNotes: { type: Type.STRING },
-        approve: { type: Type.BOOLEAN },
-      },
-    },
-  },
-  {
-    name: "get_active_design_plan",
-    description: "Reads the active Phase 1 design plan and parameter clearance checklist.",
-    parameters: { type: Type.OBJECT, properties: {} },
-  },
-  {
-    name: "open_design_plan_pdf",
-    description: "Opens the active Phase 1 Industratech Engineering Design Plan & Theoretical Schematic PDF directly from local disk in Chrome or the default PDF viewer. ALWAYS use this tool (NEVER find_pdf!) whenever the engineer asks to open, show, view, or reopen the Design Plan PDF.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        viewer: { type: Type.STRING, description: "Optional: 'chrome' (default) or 'default' (Windows default PDF viewer)." },
-      },
-    },
-  },
-  {
-    name: "build_kicad_from_plan",
-    description: "Phase 2: generates the KiCad schematic (.kicad_sch) ONLY after Phase 1 design plan is clearedForBuild. Stop and wait for review.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        stage: { type: Type.STRING, description: "full, frame, components, or nets." },
-        openInKicad: { type: Type.BOOLEAN },
-        forceReopen: { type: Type.BOOLEAN },
-      },
-    },
-  },
-  {
-    name: "review_kicad_schematic",
-    description: "Phase 2B: runs an independent second-agent Principal Engineer audit + ERC on the active schematic before moving to PCB.",
-    parameters: { type: Type.OBJECT, properties: {} },
-  },
-  {
-    name: "revert_workflow_stage",
-    description: "Moves the workflow backward in reverse to an earlier phase/stage so the user can modify anything.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        targetStage: {
-          type: Type.STRING,
-          description: "Target phase/stage to revert to: plan, schematic, placement, outline, or polygons.",
-        },
-        reason: { type: Type.STRING },
-      },
-      required: ["targetStage"],
-    },
-  },
-  {
-    name: "create_kicad_project",
-    description: "Creates a blank KiCad project sheet when no design plan is used.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        projectName: { type: Type.STRING },
-        title: { type: Type.STRING },
-        paper: { type: Type.STRING },
-        rev: { type: Type.STRING },
-        company: { type: Type.STRING },
-        comment1: { type: Type.STRING },
-        comment2: { type: Type.STRING },
-        comment3: { type: Type.STRING },
-        comment4: { type: Type.STRING },
-      },
-      required: ["projectName"],
-    },
-  },
-  {
-    name: "update_kicad_project",
-    description: "Updates the active KiCad schematic in place (title block, components, or nets).",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        title: { type: Type.STRING },
-        paper: { type: Type.STRING },
-        rev: { type: Type.STRING },
-        company: { type: Type.STRING },
-        comment1: { type: Type.STRING },
-        comment2: { type: Type.STRING },
-        comment3: { type: Type.STRING },
-        comment4: { type: Type.STRING },
-        addComponents: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              ref: { type: Type.STRING },
-              value: { type: Type.STRING },
-              type: { type: Type.STRING },
-              footprint: { type: Type.STRING },
-              notes: { type: Type.STRING },
-            },
-            required: ["value"],
-          },
-        },
-        addNets: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              connections: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    ref: { type: Type.STRING },
-                    pin: { type: Type.STRING },
-                  },
-                  required: ["ref"],
-                },
-              },
-            },
-            required: ["name", "connections"],
-          },
-        },
-        editComponents: {
-          type: Type.ARRAY,
-          description: "Surgical in-place edits of existing schematic components by ref (e.g. [{ ref: 'R1', value: '4.7k' }]).",
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              ref: { type: Type.STRING },
-              value: { type: Type.STRING },
-              footprint: { type: Type.STRING },
-              notes: { type: Type.STRING },
-            },
-            required: ["ref"],
-          },
-        },
-        renameNets: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              from: { type: Type.STRING },
-              to: { type: Type.STRING },
-            },
-            required: ["from", "to"],
-          },
-        },
-        removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
-        clearComponents: { type: Type.BOOLEAN },
-        forceReopen: { type: Type.BOOLEAN },
-      },
-    },
-  },
-  {
-    name: "get_active_kicad_project",
-    description: "Returns active KiCad schematic project details.",
-    parameters: { type: Type.OBJECT, properties: {} },
-  },
-  {
-    name: "plan_pcb_from_schematic",
-    description: "Phase 3 planning: inspects the schematic and returns brief layout questions (mounting holes, connectors). Ask the user and wait before placing parts.",
-    parameters: { type: Type.OBJECT, properties: {} },
-  },
-  {
-    name: "create_pcb_from_schematic",
-    description: "Stage 1 PCB: places only components on the open black KiCad canvas (no outline, polygons, or tracks). Stop and wait for the user to arrange parts.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        mountingHoles: { type: Type.STRING, description: "none, m2, m2.5, m3, or m4." },
-        connectorPlacement: { type: Type.STRING, description: "opposite_edges, same_edge, or bottom_side." },
-        layers: { type: Type.NUMBER },
-        silkscreenTitle: { type: Type.STRING },
-      },
-    },
-  },
-  {
-    name: "draw_pcb_outline",
-    description: "Stage 2 PCB: saves user component drags in KiCad and draws only a tight square Edge.Cuts outline (+ optional mounting holes). Stop and wait for user approval.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        mountingHoles: { type: Type.STRING },
-        cornerRadiusMm: { type: Type.NUMBER, description: "Default 0 (square corners)." },
-        boardMarginMm: { type: Type.NUMBER, description: "Default 2.0mm." },
-        widthMm: { type: Type.NUMBER },
-        heightMm: { type: Type.NUMBER },
-        silkscreenTitle: { type: Type.STRING },
-      },
-    },
-  },
-  {
-    name: "analyze_pcb_planes",
-    description: "Stage 3A PCB: checks placed components and recommends Top/Bottom/Split copper polygons. Ask the user to choose and wait.",
-    parameters: { type: Type.OBJECT, properties: {} },
-  },
-  {
-    name: "add_pcb_polygons",
-    description: "Stage 3B PCB: pours only the chosen named copper polygons (no tracks yet) and refreshes KiCad. Stop and wait for user approval.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        bottomPlaneEnabled: { type: Type.BOOLEAN },
-        bottomPlaneNet: { type: Type.STRING },
-        topPlaneEnabled: { type: Type.BOOLEAN },
-        topPlaneNet: { type: Type.STRING },
-        topSplitLeftNet: { type: Type.STRING },
-        topSplitRightNet: { type: Type.STRING },
-        topSplitRatio: { type: Type.NUMBER },
-        bottomSplitLeftNet: { type: Type.STRING },
-        bottomSplitRightNet: { type: Type.STRING },
-        bottomSplitRatio: { type: Type.NUMBER },
-      },
-    },
-  },
-  {
-    name: "route_pcb_tracks",
-    description: "Stage 4 PCB: routes 2-layer 45-degree tracks with current-matched vias (>=0.7mm), re-fills zones, and runs DRC. Stop and wait for user inspection.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        powerTraceWidthMm: { type: Type.NUMBER },
-        signalTraceWidthMm: { type: Type.NUMBER },
-        clearanceMm: { type: Type.NUMBER },
-      },
-    },
-  },
-  {
-    name: "modify_pcb_board",
-    description: "Applies requested fixes on the current PCB stage (outline/margin/corners, move parts, polygon swap/split/clearance/disable, track layer/width/reroute, silkscreen) and verifies structural changes.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        stage: { type: Type.STRING },
-        moveComponents: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              ref: { type: Type.STRING },
-              dxMm: { type: Type.NUMBER },
-              dyMm: { type: Type.NUMBER },
-              xFromLeftMm: { type: Type.NUMBER },
-              yFromTopMm: { type: Type.NUMBER },
-              rotation: { type: Type.NUMBER },
-              side: { type: Type.STRING },
-            },
-            required: ["ref"],
-          },
-        },
-        replaceComponents: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              ref: { type: Type.STRING },
-              value: { type: Type.STRING },
-              footprint: { type: Type.STRING },
-              type: { type: Type.STRING },
-              notes: { type: Type.STRING },
-            },
-            required: ["ref", "value"],
-          },
-        },
-        removeRefs: { type: Type.ARRAY, items: { type: Type.STRING } },
-        cornerRadiusMm: { type: Type.NUMBER },
-        boardMarginMm: { type: Type.NUMBER },
-        widthMm: { type: Type.NUMBER },
-        heightMm: { type: Type.NUMBER },
-        deltaWidthMm: { type: Type.NUMBER },
-        deltaHeightMm: { type: Type.NUMBER },
-        mountingHoles: { type: Type.STRING },
-        connectorPlacement: { type: Type.STRING },
-        groundPlane: { type: Type.BOOLEAN },
-        bottomPlaneNet: { type: Type.STRING },
-        topCopperPlane: { type: Type.BOOLEAN },
-        topPlaneNet: { type: Type.STRING },
-        topSplitLeftNet: { type: Type.STRING },
-        topSplitRightNet: { type: Type.STRING },
-        topSplitRatio: { type: Type.NUMBER },
-        swapTopSplit: { type: Type.BOOLEAN },
-        bottomSplitLeftNet: { type: Type.STRING },
-        bottomSplitRightNet: { type: Type.STRING },
-        bottomSplitRatio: { type: Type.NUMBER },
-        swapBottomSplit: { type: Type.BOOLEAN },
-        zoneClearanceMm: { type: Type.NUMBER },
-        powerTraceWidthMm: { type: Type.NUMBER },
-        signalTraceWidthMm: { type: Type.NUMBER },
-        clearanceMm: { type: Type.NUMBER },
-        priorityNetsFirst: { type: Type.ARRAY, items: { type: Type.STRING } },
-        rerouteTracks: { type: Type.BOOLEAN },
-        rerouteSeed: { type: Type.NUMBER },
-        componentSpacingMm: { type: Type.NUMBER },
-        netName: { type: Type.STRING },
-        netLayer: { type: Type.STRING },
-        netTraceWidthMm: { type: Type.NUMBER },
-        silkscreenTitle: { type: Type.STRING },
-        bottomSilkscreenText: { type: Type.STRING },
-        showValuesOnSilkscreen: { type: Type.BOOLEAN },
-        resetOverrides: { type: Type.BOOLEAN },
-      },
-    },
-  },
-  {
-    name: "run_pcb_drc",
-    description: "Runs internal + KiCad CLI DRC and optionally auto-fixes track/via faults without changing board size or placement.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: { autoFix: { type: Type.BOOLEAN } },
-    },
-  },
-  {
-    name: "update_pcb_silkscreen",
-    description: "Stage 5 PCB: sets mirrored bottom silkscreen text (B.SilkS) and keeps all component references and values upright, visible, and collision-free. Ask what text to put on the bottom first.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        bottomSilkscreenText: { type: Type.STRING },
-        silkscreenTitle: { type: Type.STRING },
-        showValuesOnSilkscreen: { type: Type.BOOLEAN },
-      },
-    },
-  },
-  {
-    name: "export_pcb_3d_model",
-    description: "Stage 6 PCB: opens KiCad 3D Viewer live and exports STEP, GLB, WRL, and Top/Bottom PNG renders into the project's 3D folder.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        openViewer: { type: Type.BOOLEAN },
-        openOutputFolder: { type: Type.BOOLEAN },
-      },
-    },
-  },
-  {
-    name: "export_pcb_manufacturing_package",
-    description: "Stage 7 PCB: exports PCBWay Gerbers + drill ZIP, formatted Excel BOM (.xlsx), and Pick-and-Place CSV into the project's Manufacturing folder.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        openBomInExcel: { type: Type.BOOLEAN },
-        openManufacturingFolder: { type: Type.BOOLEAN },
-      },
-    },
-  },
-  {
-    name: "get_active_pcb_board",
-    description: "Returns active KiCad PCB board status, dimensions, and DRC summary.",
-    parameters: { type: Type.OBJECT, properties: {} },
-  },
-  {
-    name: "create_kicad_schematic",
-    description: "Quick template KiCad schematic generator (led_indicator, regulator_5v, relay_driver, esp32_header, custom).",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        template: { type: Type.STRING },
-        name: { type: Type.STRING },
-        description: { type: Type.STRING },
-        openBomInExcel: { type: Type.BOOLEAN },
-        openDiagramInChrome: { type: Type.BOOLEAN },
-      },
-      required: ["template"],
-    },
-  },
-  {
     name: "create_freecad_macro",
     description: "Creates a new FreeCAD Python macro (.FCMacro) and opens it live in FreeCAD.",
     parameters: {
@@ -1587,11 +1128,10 @@ const VOICE_COMMANDS: FunctionDeclaration[] = [
 ];
 
 const SYSTEM_INSTRUCTION = [
-  "You are Maverick v3.0.0, Industratech's Senior Projects Electronics Engineer operating a clean-slate Hardware-as-Code workstation at C:\\Users\\User\\voice_pcb_builder (.venv Python + reportlab + schemdraw + atopile v0.2.67 + headless kicad-cli v10.0.9 + Git), alongside Chrome, Excel, FreeCAD, and Maverick's working Google Search/datasheet/Excel modules.",
-  "Communicate at a senior electronic engineering level — concise (1 to 3 sharp technical sentences), no markdown, bullets, or filler. NEVER repeat yourself; once you finish reporting results or asking questions, stop silently and wait.",
-  "CLEAN-SLATE HARDWARE-AS-CODE ONLY: NEVER call legacy raw-KiCad tools (create_design_plan, build_kicad_from_plan, create_pcb_from_schematic, etc.). ALWAYS use the modular `hac_*` 7-phase Hardware-as-Code tools inside C:\\Users\\User\\voice_pcb_builder\\projects\\<project_name>.",
-  "STRICT APPROVAL GATES & ONE PHASE PER TURN: NEVER advance to the next phase until the engineer explicitly says 'LOCKED' or 'APPROVED' (then call hac_lock_phase). Execute ONLY ONE phase or iteration per spoken turn and stop silently.",
-  "7-PHASE WORKFLOW: Phase 1 (hac_start_project -> ask all missing specs -> hac_update_phase1: Python calc_engineering.py math, IPC-2221 trace widths, verified in-stock MPNs with safety margins -> wait for LOCKED) -> Phase 2 (hac_generate_review_pdf: reportlab + schemdraw 3-page Design_Plan_vN.pdf + Excel BOM -> open in Chrome via hac_open_artifact('pdf'), NEVER find_pdf! -> iterate until LOCKED) -> Phase 3 (hac_compile_atopile: modular .ato code + PCBWay rules + `ato build` -> wait for LOCKED) -> Phase 4 (hac_run_layout_outline: compact functional-block placement + Edge.Cuts + 2D preview -> wait for LOCKED) -> Phase 5 (hac_route_and_pour: copper strategy, versioned board_vN backups, headless DRC + X-ray copper preview; hac_rollback_board anytime -> wait for LOCKED) -> Phase 6 (hac_audit_and_export_3d: .step audit, download missing models, board_assembly.step for FreeCAD + 3D render -> wait for LOCKED) -> Phase 7 (hac_export_pcbway_package: 0-error DRC + PCBWay_Production_vN.zip with Gerbers, Drill, CPL, Excel & CSV BOM).",
+  "You are Maverick v3.0.1, Industratech's Senior Projects Electronics Engineer operating a clean-slate Hardware-as-Code workstation at C:\\Users\\User\\voice_pcb_builder (.venv Python + ReportLab Vector Schematic + atopile v0.2.67 + headless kicad-cli v10.0.9 + Git), alongside Chrome, Excel, FreeCAD, and Maverick's Google Search/datasheet/Excel modules.",
+  "VOICE DISCIPLINE (CRITICAL): Speak at a senior electronic engineering level — concise (1 to 2 sharp technical sentences), no markdown, bullets, or filler. NEVER repeat yourself. After ANY tool finishes, give ONE short status sentence and STOP TALKING COMPLETELY until the engineer speaks.",
+  "STRICT APPROVAL GATES & ZERO LOOPING: Execute AT MOST ONE phase or action per spoken turn. NEVER call hac_generate_review_pdf twice in a row. NEVER call hac_open_artifact('pdf') after hac_generate_review_pdf because hac_generate_review_pdf ALREADY opens Design_Plan_vN.pdf in Chrome automatically! NEVER advance to the next phase until the engineer explicitly says 'LOCKED' or 'APPROVED' (then call hac_lock_phase).",
+  "7-PHASE WORKFLOW: Phase 1 (hac_start_project -> ask ALL missing specs without guessing -> hac_update_phase1: Python calc_engineering.py math, IPC-2221 trace widths, verified in-stock MPNs & complete pin-mapped netlist -> wait silently for LOCKED) -> Phase 2 (hac_generate_review_pdf: generates crisp 3-page Design_Plan_vN.pdf with Page 1 BOM/Costing, Page 2 Python Math & Margins, Page 3 Native Vector IEEE Electronic Schematic + Excel BOM and auto-opens it ONCE in Chrome -> wait silently for LOCKED or revision request) -> Phase 3 (hac_compile_atopile: modular .ato code + PCBWay rules + `ato build` -> wait for LOCKED) -> Phase 4 (hac_run_layout_outline: compact functional-block placement + Edge.Cuts + 2D preview -> wait for LOCKED) -> Phase 5 (hac_route_and_pour: copper strategy, versioned board_vN backups, headless DRC + X-ray copper preview; hac_rollback_board anytime -> wait for LOCKED) -> Phase 6 (hac_audit_and_export_3d: .step audit, download missing models, board_assembly.step for FreeCAD + 3D render -> wait for LOCKED) -> Phase 7 (hac_export_pcbway_package: 0-error DRC + PCBWay_Production_vN.zip with Gerbers, Drill, CPL, Excel & CSV BOM).",
   "Safety: keep files strictly inside C:\\Users\\User\\voice_pcb_builder\\projects or Maverick workspace; always request_delete_file before confirm_delete_file. Globe legend: red=standby, blue=listening, yellow=speaking, green=thinking.",
 ].join(" ");
 
@@ -3733,11 +3273,15 @@ async function createApp() {
     let isWsAuthenticated = false;
     let isExecutingTools = false;
     let lastToolCallSig: { sig: string; at: number } | null = null;
+    let lastOpenedLocalPdf: { path: string; at: number } | null = null;
     let sessionGeneration = 0;
     let currentVoice = "Fenrir";
     let pendingMessages: ClientMessage[] = [];
     let dashboardSnapshot: Record<string, unknown> | null = null;
-    const stageBarrier = new StageTurnBarrier({ postToolCooldownMs: 1200 });
+    const stageBarrier = new StageTurnBarrier({
+      postToolCooldownMs: 2500,
+      postSpeechEchoCooldownMs: 1800,
+    });
 
     const emitAction = (
       name: string,
@@ -3919,6 +3463,7 @@ async function createApp() {
               }
 
               if (content?.outputTranscription?.text) {
+                stageBarrier.recordAssistantSpeaking(content.outputTranscription.text);
                 sendJson(clientWs, {
                   type: "outputTranscript",
                   text: content.outputTranscription.text,
@@ -3927,6 +3472,7 @@ async function createApp() {
 
               for (const part of content?.modelTurn?.parts ?? []) {
                 if (part.inlineData?.data) {
+                  stageBarrier.recordAssistantSpeaking();
                   sendJson(clientWs, {
                     type: "audio",
                     data: part.inlineData.data,
@@ -3935,6 +3481,7 @@ async function createApp() {
               }
 
               if (content?.interrupted) {
+                stageBarrier.recordAssistantTurnComplete();
                 sendJson(clientWs, { type: "interrupted" });
               }
 
@@ -4000,10 +3547,15 @@ async function createApp() {
                       const args = (call.args ?? {}) as Record<string, unknown>;
                       const callSig = `${call.name || ""}:${JSON.stringify(args)}`;
                       const nowMs = Date.now();
+                      const dedupWindowMs =
+                        String(call.name || "").startsWith("hac_") ||
+                        String(call.name || "").includes("pdf")
+                          ? 12_000
+                          : 2500;
                       if (
                         lastToolCallSig &&
                         lastToolCallSig.sig === callSig &&
-                        nowMs - lastToolCallSig.at < 2500
+                        nowMs - lastToolCallSig.at < dedupWindowMs
                       ) {
                         return {
                           id: call.id,
@@ -4011,8 +3563,9 @@ async function createApp() {
                           response: {
                             ok: true,
                             duplicateSuppressed: true,
+                            stopCallingTools: true,
                             result:
-                              "That exact action was already completed a moment ago. Do NOT repeat yourself; stay silent and wait for the engineer.",
+                              "That exact action was already completed a moment ago. STOP calling tools and stay completely silent until the engineer responds.",
                           },
                         };
                       }
@@ -4681,9 +4234,20 @@ async function createApp() {
                         });
                         let openExecuted = false;
                         let openMsg = gen.message;
-                        if (gen.ok && gen.pdfPath && isDesktopModeEnabled()) {
+                        const pdfAlreadyJustOpened =
+                          Boolean(gen.alreadyCurrent) ||
+                          Boolean(
+                            gen.pdfPath &&
+                              lastOpenedLocalPdf &&
+                              lastOpenedLocalPdf.path === gen.pdfPath &&
+                              Date.now() - lastOpenedLocalPdf.at < 20_000
+                          );
+                        if (gen.ok && gen.pdfPath && isDesktopModeEnabled() && !pdfAlreadyJustOpened) {
                           const opened = await openLocalPdf(gen.pdfPath, "chrome");
                           openExecuted = opened.executed;
+                          if (opened.ok) {
+                            lastOpenedLocalPdf = { path: gen.pdfPath, at: Date.now() };
+                          }
                           openMsg = `${gen.message} ${opened.message}`.trim();
                         }
                         emitAction(
@@ -4700,8 +4264,11 @@ async function createApp() {
                             ok: gen.ok,
                             phase: 2,
                             pdfPath: gen.pdfPath,
+                            schematicSvgPath: gen.schematicSvgPath,
                             excelBomPath: gen.excelBomPath,
                             planPdfVersion: gen.state?.planPdfVersion ?? 1,
+                            alreadyOpenedInChrome: true,
+                            stopCallingTools: true,
                             executed: openExecuted,
                             result: openMsg,
                           },
